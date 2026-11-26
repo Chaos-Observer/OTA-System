@@ -18,17 +18,26 @@ type_template_schema:
   required_script_entrypoints: [precheck]
 
 task_state_machine:
-  states: [PENDING, RUNNING, SUCCESS, FAILED, RETRYING, WAIT_CONFIRM]
+  states: [PENDING, RUNNING, RETRYING, SUCCESS, FAILED, WAIT_CONFIRM, REJECTED, CANCELLED]
+  terminal: [SUCCESS, WAIT_CONFIRM, REJECTED, CANCELLED]   # 终态不再接受回传
   transitions:
-    PENDING: [RUNNING, WAIT_CONFIRM]
-    RUNNING: [SUCCESS, RETRYING, FAILED]
+    PENDING: [RUNNING, REJECTED, CANCELLED]   # precheck 通过/拒绝；中止时取消
+    RUNNING: [SUCCESS, RETRYING, FAILED]      # 自验收失败/版本不符 -> FAILED；超时 -> RETRYING
     RETRYING: [RUNNING, FAILED]
-    FAILED: [WAIT_CONFIRM]
-    WAIT_CONFIRM: [PENDING]
+    FAILED: [WAIT_CONFIRM]                    # 瞬态，立即告警待确认
+    # 终态无出边；人工回退生成新的切换单，而不是改写旧任务
 
 script_result_schema:
   required_fields: [task_id, status, self_accept_result, timestamp, nonce]
-  status_enum: [SUCCESS, FAILED, RETRYING]
+  status_enum: [RUNNING, SUCCESS, FAILED, RETRYING]   # RUNNING = 过程帧（阶段/进度/心跳）
+  success_requires: [self_accept_passed, current_version_equals_target]
+  timestamp_monotonic: true                           # 早于已接受时间戳的旧帧拒收
+
+run_lifecycle:
+  view_status: [RUNNING, SUCCESS, DEGRADED, ABORTED]  # 视图状态，在途即可变化
+  close_when: all_tasks_terminal                      # 关闭才解锁实例、才允许回退
+  on_success_close: advance_target_pointer
+  create_requires: [archive_published, hash_matches_archive, downgrade_allowed_or_rollback, devices_not_in_open_run]
 
 audit_event_schema:
   required_fields: [event_id, prev_hash, event_type, actor, target, payload, timestamp, hash]

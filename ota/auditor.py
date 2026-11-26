@@ -22,6 +22,17 @@ def fnv1a64(s: str) -> str:
     return format(h, "016x")
 
 
+def event_hash(e: AuditEvent) -> str:
+    """事件哈希覆盖全部语义字段（含前序哈希），用于链式防篡改校验。"""
+    material = "|".join([
+        e.prev_hash, e.event_type, e.actor,
+        json.dumps(e.target, sort_keys=True, ensure_ascii=False),
+        json.dumps(e.payload, sort_keys=True, ensure_ascii=False),
+        e.timestamp, str(e.origin_level),
+    ])
+    return fnv1a64(material)
+
+
 class AuditLog:
     """append-only 审计日志，带前序哈希。"""
 
@@ -68,14 +79,7 @@ class AuditLog:
                 timestamp=timestamp or "T",
                 origin_level=origin_level,
             )
-            # 哈希覆盖全部语义字段
-            material = "|".join([
-                e.prev_hash, e.event_type, e.actor,
-                json.dumps(e.target, sort_keys=True, ensure_ascii=False),
-                json.dumps(e.payload, sort_keys=True, ensure_ascii=False),
-                e.timestamp, str(e.origin_level),
-            ])
-            e.hash = fnv1a64(material)
+            e.hash = event_hash(e)
             self._events.append(e)
             with open(self.wal_path, "a", encoding="utf-8") as f:
                 f.write(json.dumps({
@@ -91,12 +95,22 @@ class AuditLog:
                 }, ensure_ascii=False, sort_keys=True) + "\n")
         return e
 
+    def verify(self) -> int:
+        """校验哈希链。返回首个异常事件的下标，全部有效返回 -1。
+
+        v1.1 缺口修复：原先只比对 prev_hash 与上一条记录的 hash 字段，
+        攻击者改 payload 不改 hash 字段即可通过。现在逐条重算哈希。
+        """
+        prev = "GENESIS"
+        for i, e in enumerate(self._events):
+            if e.prev_hash != prev or e.hash != event_hash(e):
+                return i
+            prev = e.hash
+        return -1
+
     def chain_valid(self) -> bool:
-        """校验哈希链连续性。"""
-        for i in range(1, len(self._events)):
-            if self._events[i].prev_hash != self._events[i - 1].hash:
-                return False
-        return True
+        """哈希链完整（链接连续且每条内容与哈希一致）。"""
+        return self.verify() == -1
 
     def events(self, event_type: Optional[str] = None) -> List[AuditEvent]:
         if event_type is None:

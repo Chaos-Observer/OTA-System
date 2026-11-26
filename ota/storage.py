@@ -55,6 +55,11 @@ class Store:
                 data TEXT NOT NULL
             );
             CREATE INDEX IF NOT EXISTS idx_tasks_run ON tasks(run_id);
+            CREATE TABLE IF NOT EXISTS child_views (
+                node_id TEXT PRIMARY KEY,
+                level INTEGER NOT NULL,
+                status TEXT NOT NULL
+            );
             """)
             self.conn.commit()
 
@@ -138,6 +143,19 @@ class Store:
             return None
         return row["run_id"], self._load_data(row, DeviceTask)
 
+    # ---- 级联子视图（v1.1：按子节点 ID 持久化，同层多台互不覆盖） ----
+    def save_child_view(self, node_id: str, level: int, status: str) -> None:
+        with self._lock:
+            self.conn.execute(
+                "INSERT OR REPLACE INTO child_views(node_id, level, status) VALUES(?, ?, ?)",
+                (node_id, level, status))
+            self.conn.commit()
+
+    def load_child_views(self) -> Dict[str, str]:
+        with self._lock:
+            rows = self.conn.execute("SELECT node_id, status FROM child_views").fetchall()
+        return {r["node_id"]: r["status"] for r in rows}
+
     # ---- 内部 ----
     @staticmethod
     def _to_plain(value):
@@ -168,6 +186,10 @@ class Store:
             d["rollout"] = Rollout(**d.get("rollout", {}))
         if cls is DeviceTask:
             d["state"] = TaskState(d["state"])
+        # 兼容：丢弃模型中已不存在的旧字段（旧库升级后仍可加载）
+        known = getattr(cls, "__dataclass_fields__", {})
+        if known:
+            d = {k: v for k, v in d.items() if k in known}
         if cls is Instance:
             from .models import (
                 DeviceSelector, ScriptRef, Strategy, TargetVersionPtr,

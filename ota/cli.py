@@ -11,6 +11,9 @@
   status            查询切换单状态
   audit             查询审计链
   cascade-report    向上级框架上报汇总视图
+  dispatch          查询当前可调度任务（波次/并发）
+  tick              超时扫描
+  abort             人工中止切换单
 
 用法见 python -m ota.cli --help
 """
@@ -35,11 +38,11 @@ CONFIG_ROOT = "config"
 STATE_ROOT = ".ota-state"
 
 
-def make_framework(level: int = 1) -> Framework:
+def make_framework(level: int = 1, node_id: str = "") -> Framework:
     os.makedirs(STATE_ROOT, exist_ok=True)
     store = Store(os.path.join(STATE_ROOT, "ota.db"))
     audit = AuditLog(os.path.join(STATE_ROOT, "audit.wal"))
-    return Framework(level, store, audit)
+    return Framework(level, store, audit, node_id=node_id)
 
 
 def cmd_init(args) -> int:
@@ -60,7 +63,11 @@ def cmd_init(args) -> int:
         for e in errors:
             print("  - " + e)
         return 1
-    fw.register_instance(inst)
+    try:
+        fw.register_instance(inst)
+    except ValueError as e:
+        print("注册实例失败: " + str(e))
+        return 1
     print("已注册实例 %s（%d 台设备）" % (inst.instance_id,
                                     len(inst.device_selector.member_snapshot)))
     # 发布配置目录下所有 manifest
@@ -69,9 +76,15 @@ def cmd_init(args) -> int:
     for fn in sorted(os.listdir(mdir)):
         if fn.endswith(".json"):
             arc = load_archive(os.path.join(mdir, fn))
-            if not validate_archive(arc, tt):
+            errs = validate_archive(arc, tt)
+            if errs:
+                print("  跳过版本档 %s: %s" % (fn, "; ".join(errs)))
+                continue
+            try:
                 fw.publish_archive(arc)
                 count += 1
+            except ValueError as e:
+                print("  拒绝版本档 %s: %s" % (fn, e))
     print("已发布版本档 %d 个" % count)
     print("规则版本 %s，类型模板 %s" % (rules.rule_version, tt.type_id))
     return 0
@@ -133,8 +146,12 @@ def cmd_run(args) -> int:
 
 def cmd_precheck(args) -> int:
     fw = make_framework()
-    passed = fw.precheck(args.run, args.task, args.hw_model,
-                         args.allowed.split(","))
+    try:
+        passed = fw.precheck(args.run, args.task, args.hw_model,
+                             args.allowed.split(","))
+    except ValueError as e:
+        print("precheck 无法执行: " + str(e))
+        return 2
     print("precheck %s: %s" % (args.task, "通过" if passed else "拒绝"))
     return 0 if passed else 1
 
@@ -182,12 +199,13 @@ def cmd_status(args) -> int:
     print("切换单 %s" % run.run_id)
     print("  实例=%s 操作者=%s 方向=%s" %
           (run.instance_id, run.operator, run.direction))
-    print("  目标版本=%s 来源版本=%s 状态=%s" %
-          (run.target_version, run.from_version, run.status.value))
+    print("  类型=%s 目标版本=%s 来源版本=%s 状态=%s 已关闭=%s" %
+          (run.kind, run.target_version, run.from_version, run.status.value, run.closed))
     print("  汇总=%s" % json.dumps(run.summary, ensure_ascii=False))
     for t in run.tasks:
-        print("    %s %s state=%s attempts=%d precheck=%s" %
-              (t.task_id, t.device_id, t.state.value, t.attempts, t.precheck_passed))
+        print("    %s %s state=%s attempts=%d precheck=%s stage=%s progress=%s err=%s" %
+              (t.task_id, t.device_id, t.state.value, t.attempts, t.precheck_passed,
+               t.stage or "-", t.progress, t.error_code or "-"))
     return 0
 
 
@@ -203,7 +221,7 @@ def cmd_audit(args) -> int:
 
 
 def cmd_cascade_report(args) -> int:
-    fw = make_framework(args.level)
+    fw = make_framework(args.level, args.node)
     aggregate = fw.sync_view_from_run(args.run)
     print("本级 %d 汇总视图 = %s" % (args.level, aggregate))
     # 上报到上级框架实例（同进程演示，真实部署走 MQTT）
@@ -211,6 +229,32 @@ def cmd_cascade_report(args) -> int:
     fw.report_up(upper, aggregate)
     print("上级 %d 视图 = %s, degraded 上报数 = %d" %
           (args.level - 1, upper.view_status, upper.degraded_reports))
+    return 0
+
+
+def cmd_dispatch(args) -> int:
+    fw = make_framework()
+    ids = fw.dispatchable(args.run)
+    print("可调度任务 %d: %s" % (len(ids), " ".join(ids) or "-"))
+    return 0
+
+
+def cmd_tick(args) -> int:
+    fw = make_framework()
+    hit = fw.tick()
+    print("超时任务 %d: %s" % (len(hit), " ".join(hit) or "-"))
+    return 0
+
+
+def cmd_abort(args) -> int:
+    fw = make_framework()
+    try:
+        run = fw.abort_run(args.run, args.operator)
+    except ValueError as e:
+        print("中止失败: " + str(e))
+        return 1
+    print("切换单 %s 已中止，已关闭=%s 汇总=%s" %
+          (run.run_id, run.closed, json.dumps(run.summary, ensure_ascii=False)))
     return 0
 
 
@@ -230,7 +274,8 @@ def build_parser() -> argparse.ArgumentParser:
     sp.add_argument("--instance", required=True)
     sp.add_argument("--operator", required=True)
     sp.add_argument("--version", required=True)
-    sp.add_argument("--hash", dest="hash_value", required=True)
+    sp.add_argument("--hash", dest="hash_value", default="",
+                    help="可选；缺省取版本档 manifest_hash，给出则必须一致")
     sp.add_argument("--rollout", choices=["all", "canary", "staged"], default="all")
     sp.add_argument("--canary-count", type=int, default=1)
     sp.add_argument("--batch-size", type=int, default=1)
@@ -266,7 +311,20 @@ def build_parser() -> argparse.ArgumentParser:
     sp = sub.add_parser("cascade-report", help="向上级上报汇总视图")
     sp.add_argument("--run", required=True)
     sp.add_argument("--level", type=int, default=2)
+    sp.add_argument("--node", default="", help="本节点 ID（同层多台区分），缺省 L<level>")
     sp.set_defaults(func=cmd_cascade_report)
+
+    sp = sub.add_parser("dispatch", help="查询当前可调度任务")
+    sp.add_argument("--run", required=True)
+    sp.set_defaults(func=cmd_dispatch)
+
+    sp = sub.add_parser("tick", help="超时扫描")
+    sp.set_defaults(func=cmd_tick)
+
+    sp = sub.add_parser("abort", help="人工中止切换单")
+    sp.add_argument("--run", required=True)
+    sp.add_argument("--operator", required=True)
+    sp.set_defaults(func=cmd_abort)
     return p
 
 

@@ -18,10 +18,18 @@ class TaskState(str, Enum):
     RETRYING = "RETRYING"
     FAILED = "FAILED"
     WAIT_CONFIRM = "WAIT_CONFIRM"
+    REJECTED = "REJECTED"    # v1.1：precheck 拒绝（设备不适用），终态
+    CANCELLED = "CANCELLED"  # v1.1：中止/回退时未启动的任务被取消，终态
 
     @classmethod
     def terminal(cls) -> set:
-        return {cls.SUCCESS, cls.WAIT_CONFIRM}
+        """终态：不再接受脚本回传。FAILED 是瞬态，立即转 WAIT_CONFIRM。"""
+        return {cls.SUCCESS, cls.WAIT_CONFIRM, cls.REJECTED, cls.CANCELLED}
+
+    @classmethod
+    def active(cls) -> set:
+        """在途：已占用调度槽位、正在由脚本执行。"""
+        return {cls.RUNNING, cls.RETRYING}
 
 
 class RunStatus(str, Enum):
@@ -153,6 +161,10 @@ class DeviceTask:
     error_code: str = ""
     log_ref: str = ""
     confirmed: bool = False
+    last_ts: str = ""        # v1.1：最近一次被接受的回传时间戳，旧帧拒收
+    updated_at: float = 0.0  # v1.1：框架时钟（epoch 秒），用于超时判定
+    stage: str = ""
+    progress: int = -1
 
 
 @dataclass
@@ -180,13 +192,17 @@ class Run:
     tasks: List[DeviceTask] = field(default_factory=list)
     rollout: Rollout = field(default_factory=Rollout)
     summary: Dict = field(default_factory=dict)
+    kind: str = "switch"     # v1.1：switch / rollback（回退切换单豁免 allow_downgrade）
+    closed: bool = False     # v1.1：全部任务进入终态才关闭；关闭才解锁实例
+    rollback_of: str = ""    # v1.1：回退单指向被回退的切换单
+    waves_done: int = 0      # v1.1：已完成并通过评估的灰度波次数
 
 
 @dataclass
 class ScriptResult:
     """脚本回传结果 - 对应设计说明 3.2 节 + stage/progress 增强。"""
     task_id: str
-    status: str  # SUCCESS / FAILED / RETRYING
+    status: str  # SUCCESS / FAILED / RETRYING / RUNNING(v1.1：过程帧，仅进度+心跳)
     current_version: str = ""
     self_accept_result: Optional[Dict] = None
     error_code: str = ""

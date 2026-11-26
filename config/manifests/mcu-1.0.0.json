@@ -1,0 +1,21 @@
+{
+  "version_set_id": "vs-robot-mcu",
+  "version": "1.0.0",
+  "type_id": "mcu_firmware",
+  "immutable": true,
+  "artifact_list": [
+    {
+      "name": "firmware.bin",
+      "size": 491520,
+      "hash": "sha256:2c26b46b68ffc68ff99b453c1d30413413422d706483bfa0f98a5e886266e7ae"
+    }
+  ],
+  "manifest_hash": "sha256:baseline",
+  "compatibility": {
+    "hardware_models": ["robot-mcu-v2", "robot-mcu-v3"],
+    "min_current_version": "0.0.0"
+  },
+  "dependencies": [],
+  "security_version": 10,
+  "published_at": "2026-11-20T10:00:00+08:00"
+}

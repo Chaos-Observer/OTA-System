@@ -1,12 +1,26 @@
 # -*- coding: utf-8 -*-
-"""框架内核 - 管理编排层的核心逻辑（设计说明第 2、3、6 节）。
+"""框架内核 - 管理编排层的核心逻辑（设计说明第 2、3、6、9 节）。
 
 职责：切换单生命周期、任务状态机、执行期锁定、幂等去重、有限重试、
-人工确认回退、并发聚合、级联上报。不解析脚本内容、不碰设备内部。
+超时、灰度波次、人工确认回退、级联上报。不解析脚本内容、不碰设备内部。
+
+v1.1 语义（设计说明第 9 节，缺口编号 G1-G12）：
+- 切换单"状态"与"关闭"分离：status 是当前视图（可在途 DEGRADED），
+  closed 表示全部任务进入终态；只有关闭才解锁实例、才允许回退（G2）。
+- precheck 拒绝 -> REJECTED 终态（G1）；终态任务不再接受回传（G3）。
+- 回传时间戳单调：早于已接受时间戳的旧帧拒收（G3）。
+- 建单校验：版本档必须存在且哈希一致、降级受 allow_downgrade 约束、
+  设备不得同时属于两张未关闭切换单（G4/G6）。
+- 成功关闭后推进实例目标版本指针（G5）。
+- 级联视图按子节点 ID 区分，同层多台互不覆盖（G7）。
+- 锁定期间禁止重新注册实例（G9）。
+- 自验收失败或版本不符视为失败（G10/G11）。
+- tick() 按 strategy.timeout_sec 判超时（G12）。
 """
 
+import time
 from datetime import datetime, timezone
-from typing import Dict, List, Optional, Tuple
+from typing import Callable, Dict, List, Optional, Tuple
 
 from .auditor import AuditLog
 from .models import (
@@ -20,42 +34,78 @@ def _now() -> str:
     return datetime.now(timezone.utc).astimezone().isoformat(timespec="seconds")
 
 
+def _parse_ver(v: str) -> tuple:
+    try:
+        return tuple(int(x) for x in v.split("."))
+    except ValueError:
+        return (0,)
+
+
 class Framework:
     """单进程框架内核。
 
     参数：
-      level - 级联层级（1 = 顶层）。上级把下级当整体设备管理。
-      store - 持久化
-      audit - 审计日志
+      level   - 级联层级（1 = 顶层）
+      store   - 持久化
+      audit   - 审计日志
+      node_id - 本节点 ID（级联上报时区分同层多个子节点），缺省 "L<level>"
+      clock   - 框架时钟（epoch 秒），可注入以便验证超时
     """
 
-    def __init__(self, level: int, store: Store, audit: AuditLog):
+    def __init__(self, level: int, store: Store, audit: AuditLog,
+                 node_id: str = "", clock: Callable[[], float] = time.time):
         self.level = level
         self.store = store
         self.audit = audit
-        self.child_views: Dict[int, str] = {}  # 下级层级 -> 汇总状态
+        self.node_id = node_id or ("L%d" % level)
+        self.clock = clock
+        self.child_views: Dict[str, str] = {}  # 子节点 ID -> 汇总状态
         self.view_status: str = "UNKNOWN"
         self.degraded_reports: int = 0
-        self._upload_cursor: int = 0  # 审计上报游标
 
     # ---------------- 实例与版本档 ----------------
     def register_instance(self, inst: Instance) -> None:
+        """注册/更新实例配置。锁定期间拒绝（G9：执行期锁定不可被重新注册绕过）。"""
+        old = self.store.load_instance(inst.instance_id)
+        if old is not None and old.locked_by is not None:
+            self._audit("instance_update_rejected", "operator", {
+                "instance_id": inst.instance_id, "locked_by": old.locked_by})
+            raise ValueError("实例配置已锁定，在途切换单: " + old.locked_by)
+        if old is not None:
+            # 目标版本指针只能由切换单推进，不能由配置文件覆盖
+            inst.target_version_ptr = old.target_version_ptr
+        inst.locked_by = None
         self.store.save_instance(inst)
-        self._audit("instance_created", "operator",
-                          {"instance_id": inst.instance_id, "device_type": inst.device_type})
+        self._audit("instance_registered" if old else "instance_created", "operator",
+                    {"instance_id": inst.instance_id, "device_type": inst.device_type,
+                     "members": len(inst.device_selector.member_snapshot)})
 
     def publish_archive(self, arc: VersionArchive) -> None:
+        """发布版本档。已存在同版本且内容哈希不同则拒绝（不可变）。"""
+        old = self.store.load_archive(arc.version_set_id, arc.version)
+        if old is not None:
+            if old.manifest_hash != arc.manifest_hash:
+                raise ValueError("版本档不可变，同版本哈希不同: %s %s" %
+                                 (arc.version_set_id, arc.version))
+            return  # 幂等重复发布
         self.store.save_archive(arc)
         self._audit("archive_published", "operator",
-                          {"version_set": arc.version_set_id, "version": arc.version})
+                    {"version_set": arc.version_set_id, "version": arc.version,
+                     "manifest_hash": arc.manifest_hash})
 
     # ---------------- 切换单生命周期 ----------------
     def create_run(self, instance_id: str, operator: str,
-                   target_version: str, target_hash: str,
-                   rollout: Optional[Rollout] = None) -> Run:
+                   target_version: str, target_hash: str = "",
+                   rollout: Optional[Rollout] = None,
+                   kind: str = "switch", rollback_of: str = "") -> Run:
         """创建切换单并锁定实例配置。
 
-        执行期锁定（审查 hawkBit 后采纳）：实例有在途切换单时禁止改配置。
+        建单前置校验（v1.1）：
+          1. 实例存在且未锁定
+          2. 目标版本档已发布；target_hash 为空则取版本档 manifest_hash，
+             非空则必须一致（G6）
+          3. 降级须 strategy.allow_downgrade，回退单（kind=rollback）豁免（G6）
+          4. 成员设备不得属于其他未关闭切换单（G4：设备级互斥）
         """
         inst = self.store.load_instance(instance_id)
         if inst is None:
@@ -63,62 +113,182 @@ class Framework:
         if inst.locked_by is not None:
             raise ValueError("实例配置已锁定，在途切换单: " + inst.locked_by)
 
-        direction = "upgrade" if self._is_upgrade(inst.target_version_ptr.version,
-                                                   target_version) else "downgrade"
+        arc = self.store.load_archive(inst.target_version_ptr.version_set, target_version)
+        if arc is None:
+            raise ValueError("目标版本档未发布: %s %s" %
+                             (inst.target_version_ptr.version_set, target_version))
+        if not target_hash:
+            target_hash = arc.manifest_hash
+        elif target_hash != arc.manifest_hash:
+            raise ValueError("目标哈希与版本档不一致: %s vs %s" %
+                             (target_hash, arc.manifest_hash))
+
+        from_version = inst.target_version_ptr.version
+        upgrade = _parse_ver(target_version) >= _parse_ver(from_version)
+        direction = "upgrade" if upgrade else "downgrade"
+        if not upgrade and kind != "rollback" and not inst.strategy.allow_downgrade:
+            raise ValueError("策略禁止降级: %s -> %s（allow_downgrade=false，回退请走 rollback）"
+                             % (from_version, target_version))
+
+        members = list(inst.device_selector.member_snapshot)
+        excluded = set(inst.device_selector.exclude_device_ids)
+        members = [d for d in members if d not in excluded]
+        busy = self._busy_devices()
+        clash = [d for d in members if d in busy]
+        if clash:
+            raise ValueError("设备已属于未关闭切换单: " +
+                             ", ".join("%s@%s" % (d, busy[d]) for d in clash))
+
+        seq = len(self.store.list_runs()) + 1
         run = Run(
-            run_id="RUN-" + datetime.now().strftime("%Y%m%d%H%M%S") + "-" + instance_id[-6:],
+            run_id="RUN-%s-%04d" % (datetime.now().strftime("%Y%m%d%H%M%S"), seq),
             instance_id=instance_id,
             operator=operator,
             direction=direction,
-            from_version=inst.target_version_ptr.version,
+            from_version=from_version,
             target_version=target_version,
             target_hash=target_hash,
             created_at=_now(),
-            rollout=rollout or Rollout(mode=inst.strategy.default_rollout_mode,
-                                       abort_threshold=self._default_threshold(inst)),
+            rollout=rollout or Rollout(mode=inst.strategy.default_rollout_mode),
+            kind=kind,
+            rollback_of=rollback_of,
         )
-        for i, device_id in enumerate(inst.device_selector.member_snapshot, 1):
+        now = self.clock()
+        for i, device_id in enumerate(members, 1):
             run.tasks.append(DeviceTask(
                 task_id=run.run_id + "-T" + str(i),
                 device_id=device_id,
                 max_retry=inst.strategy.retry_count,
+                updated_at=now,
             ))
         self._refresh_summary(run)
 
-        # 锁定实例
         inst.locked_by = run.run_id
         self.store.save_instance(inst)
         self.store.save_run(run)
         self._audit("run_created", operator, {
-            "run_id": run.run_id, "instance_id": instance_id,
-            "target_version": target_version, "direction": direction,
+            "run_id": run.run_id, "instance_id": instance_id, "kind": kind,
+            "from_version": from_version, "target_version": target_version,
+            "target_hash": target_hash, "direction": direction,
+            "devices": len(run.tasks), "rollout": run.rollout.mode,
         })
         self._audit("instance_locked", "framework",
-                          {"instance_id": instance_id, "run_id": run.run_id})
+                    {"instance_id": instance_id, "run_id": run.run_id})
+        if not run.tasks:
+            self._close_if_done(run)
+            self.store.save_run(run)
         return run
 
-    @staticmethod
-    def _is_upgrade(old: str, new: str) -> bool:
-        def parse(v: str) -> tuple:
-            try:
-                return tuple(int(x) for x in v.split("."))
-            except ValueError:
-                return (0,)
-        return parse(new) >= parse(old)
-
-    @staticmethod
-    def _default_threshold(inst: Instance) -> float:
-        # 全清单执行默认阈值 1.0（即不因失败中止）；灰度时调用方显式给阈值
-        return 1.0 if inst.strategy.default_rollout_mode == "all" else 0.9
+    def _busy_devices(self) -> Dict[str, str]:
+        """未关闭切换单中尚未终态的设备 -> run_id。"""
+        busy: Dict[str, str] = {}
+        for r in self.store.list_runs():
+            if r.closed:
+                continue
+            for t in r.tasks:
+                if t.state not in TaskState.terminal():
+                    busy[t.device_id] = r.run_id
+        return busy
 
     def get_run(self, run_id: str) -> Optional[Run]:
         return self.store.load_run(run_id)
+
+    # ---------------- 灰度波次与调度 ----------------
+    @staticmethod
+    def _chunks(items: List[int], size: int) -> List[List[int]]:
+        if size <= 0:
+            return [items] if items else []
+        return [items[i:i + size] for i in range(0, len(items), size)]
+
+    def waves(self, run: Run) -> List[List[str]]:
+        """按 rollout 把任务划分为波次（task_id 列表）。
+
+        all    : 一波全部
+        canary : 先 canary_count 台，其余按 batch_size 分波（0 = 其余一波）
+        staged : 按 batch_size 分波
+        """
+        idx = list(range(len(run.tasks)))
+        ro = run.rollout
+        if ro.mode == "canary":
+            c = max(1, ro.canary_count)
+            groups = [idx[:c]] + self._chunks(idx[c:], ro.batch_size)
+        elif ro.mode == "staged":
+            groups = self._chunks(idx, ro.batch_size)
+        else:
+            groups = [idx] if idx else []
+        return [[run.tasks[i].task_id for i in g] for g in groups if g]
+
+    def current_wave(self, run: Run) -> List[str]:
+        ws = self.waves(run)
+        return ws[run.waves_done] if run.waves_done < len(ws) else []
+
+    def dispatchable(self, run_id: str) -> List[str]:
+        """当前允许启动（可执行 precheck）的任务：本波次内 PENDING，且受并发上限约束。"""
+        run = self.store.load_run(run_id)
+        if run is None or run.closed or run.status == RunStatus.ABORTED:
+            return []
+        inst = self.store.load_instance(run.instance_id)
+        limit = inst.strategy.concurrency if inst else 0
+        active = sum(1 for t in run.tasks if t.state in TaskState.active())
+        wave = set(self.current_wave(run))
+        cands = [t.task_id for t in run.tasks
+                 if t.task_id in wave and t.state == TaskState.PENDING]
+        if limit > 0:
+            cands = cands[:max(0, limit - active)]
+        return cands
+
+    # ---------------- precheck ----------------
+    def precheck(self, run_id: str, task_id: str, hw_model: str,
+                 allowed_models: List[str]) -> bool:
+        """安装前校验硬件型号。
+
+        通过 -> RUNNING（占用并发槽位）；不匹配 -> REJECTED 终态（G1）。
+        任务不在当前波次或并发已满时抛 ValueError（调度问题，不是设备问题）。
+        """
+        run = self.store.load_run(run_id)
+        if run is None:
+            raise ValueError("切换单不存在: " + run_id)
+        task = self._task(run, task_id)
+        if task.state != TaskState.PENDING:
+            raise ValueError("任务不在 PENDING: %s %s" % (task_id, task.state.value))
+        if task_id not in self.dispatchable(run_id):
+            raise ValueError("任务未到调度时机（波次/并发上限）: " + task_id)
+        passed = hw_model in allowed_models
+        task.precheck_passed = passed
+        task.updated_at = self.clock()
+        if passed:
+            task.state = TaskState.RUNNING
+            self._audit("precheck_passed", "script", {"task_id": task_id, "hw": hw_model})
+        else:
+            task.state = TaskState.REJECTED
+            task.error_code = "PRECHECK_REJECTED"
+            self._audit("precheck_rejected", "script", {
+                "task_id": task_id, "hw": hw_model, "allowed": allowed_models})
+        self._after_change(run)
+        return passed
+
+    def _task(self, run: Run, task_id: str) -> DeviceTask:
+        task = next((t for t in run.tasks if t.task_id == task_id), None)
+        if task is None:
+            raise ValueError("任务不存在: " + task_id)
+        return task
 
     # ---------------- 脚本回传 ----------------
     def handle_result(self, run_id: str, result: ScriptResult) -> Tuple[bool, str]:
         """处理脚本回传。返回 (是否接受, 说明)。
 
-        幂等：key = timestamp ~ nonce（~ 与持久化字段分隔隔离，见验证报告 3.1）。
+        拒收规则（按顺序）：
+          1. 切换单/任务不存在
+          2. 任务已终态（G3：终态不可被迟到帧改写）
+          3. 幂等键重复（timestamp ~ nonce，~ 与持久化分隔隔离）
+          4. 时间戳早于已接受的最新时间戳（G3：旧帧）
+          5. precheck 未通过
+        判定规则：
+          RUNNING  过程帧：只更新阶段/进度/心跳
+          SUCCESS  自验收通过且 current_version == 目标版本 才算成功，
+                   否则按失败处理（G10/G11）
+          RETRYING 有限重试，超限转 WAIT_CONFIRM
+          FAILED   转 WAIT_CONFIRM
         """
         run = self.store.load_run(run_id)
         if run is None:
@@ -127,210 +297,305 @@ class Framework:
         if task is None:
             return False, "任务不存在: " + result.task_id
 
+        if task.state in TaskState.terminal():
+            self._audit("late_result_dropped", "framework", {
+                "task_id": task.task_id, "state": task.state.value,
+                "status": result.status, "timestamp": result.timestamp})
+            return False, "任务已终态，丢弃: " + task.state.value
+
         key = result.timestamp + "~" + result.nonce
         if key == task.last_nonce:
             self._audit("duplicate_dropped", "framework",
-                              {"task_id": result.task_id, "key": key})
+                        {"task_id": result.task_id, "key": key})
             return False, "幂等丢弃"
-
-        task.last_nonce = key
-        # precheck 未通过的任务不允许进入安装
+        if result.timestamp and task.last_ts and result.timestamp < task.last_ts:
+            self._audit("stale_result_dropped", "framework", {
+                "task_id": task.task_id, "timestamp": result.timestamp,
+                "last_ts": task.last_ts})
+            return False, "旧帧丢弃"
         if not task.precheck_passed:
             self._audit("result_rejected_no_precheck", "framework",
-                              {"task_id": result.task_id})
-            self.store.save_run(run)
+                        {"task_id": result.task_id})
             return False, "precheck 未通过"
-
-        if result.status == "SUCCESS" and result.self_accept_result and \
-                result.self_accept_result.get("passed"):
-            task.state = TaskState.SUCCESS
-            task.current_version = result.current_version
-            task.self_accept_result = result.self_accept_result
-            task.log_ref = result.log_ref
-            self._audit("task_success", "script", {
-                "task_id": task.task_id, "version": result.current_version,
-                "verification": result.verification_result,
-            })
-        elif result.status == "RETRYING":
-            task.attempts += 1
-            if task.attempts <= task.max_retry:
-                task.state = TaskState.RETRYING
-                self._audit("task_retry", "script",
-                                  {"task_id": task.task_id, "attempt": task.attempts})
-            else:
-                task.state = TaskState.FAILED
-                self._to_wait_confirm(run, task, "retry_exhausted")
-        elif result.status == "FAILED":
-            task.state = TaskState.FAILED
-            task.error_code = result.error_code
-            self._to_wait_confirm(run, task, result.error_code)
-        else:
-            self.store.save_run(run)
+        if result.status not in ("RUNNING", "SUCCESS", "RETRYING", "FAILED"):
             return False, "未知状态: " + result.status
 
+        task.last_nonce = key
+        if result.timestamp:
+            task.last_ts = result.timestamp
+        task.updated_at = self.clock()
+        if result.stage:
+            task.stage = result.stage
+        if result.progress >= 0:
+            task.progress = result.progress
+        if result.log_ref:
+            task.log_ref = result.log_ref
         if result.stage or result.progress >= 0:
             self._audit("progress_reported", "script", {
-                "task_id": task.task_id, "stage": result.stage, "progress": result.progress,
-            })
+                "task_id": task.task_id, "stage": result.stage, "progress": result.progress})
 
-        self._refresh_run(run)
-        self._refresh_summary(run)  # 每次状态变更后同步汇总（集成验证发现的缺口）
-        self.store.save_run(run)
+        if result.status == "RUNNING":
+            if task.state == TaskState.RETRYING:
+                task.state = TaskState.RUNNING
+        elif result.status == "SUCCESS":
+            accepted = bool(result.self_accept_result and
+                            result.self_accept_result.get("passed"))
+            if not accepted:
+                self._fail(run, task, "SELF_ACCEPT_FAILED", result.current_version)
+            elif result.current_version != run.target_version:
+                self._fail(run, task, "VERSION_MISMATCH", result.current_version)
+            else:
+                task.state = TaskState.SUCCESS
+                task.current_version = result.current_version
+                task.self_accept_result = result.self_accept_result
+                self._audit("task_success", "script", {
+                    "task_id": task.task_id, "version": result.current_version,
+                    "verification": result.verification_result})
+        elif result.status == "RETRYING":
+            self._retry_or_fail(run, task, result.error_code or "RETRY")
+        else:  # FAILED
+            self._fail(run, task, result.error_code or "FAILED", result.current_version)
+
+        self._after_change(run)
         return True, "已接受"
+
+    def _fail(self, run: Run, task: DeviceTask, code: str, version: str = "") -> None:
+        task.state = TaskState.FAILED
+        task.error_code = code
+        if version:
+            task.current_version = version
+        self._audit("task_failed", "framework", {"task_id": task.task_id, "error_code": code})
+        self._to_wait_confirm(run, task, code)
+
+    def _retry_or_fail(self, run: Run, task: DeviceTask, code: str) -> None:
+        task.attempts += 1
+        if task.attempts <= task.max_retry:
+            task.state = TaskState.RETRYING
+            task.error_code = code
+            self._audit("task_retry", "framework", {
+                "task_id": task.task_id, "attempt": task.attempts, "reason": code})
+        else:
+            self._fail(run, task, "RETRY_EXHAUSTED:" + code)
 
     def _to_wait_confirm(self, run: Run, task: DeviceTask, reason: str) -> None:
         task.state = TaskState.WAIT_CONFIRM
         self._audit("wait_confirm", "framework", {
-            "run_id": run.run_id, "task_id": task.task_id, "reason": reason,
-        })
+            "run_id": run.run_id, "task_id": task.task_id, "reason": reason})
         self._audit("alert_raised", "framework", {
-            "run_id": run.run_id, "task_id": task.task_id, "channel": "external_im",
-        })
+            "run_id": run.run_id, "task_id": task.task_id, "channel": "external_im"})
 
-    def _refresh_run(self, run: Run) -> None:
-        """全部成功才 SUCCESS；出现失败/待确认即 DEGRADED。
+    # ---------------- 超时 ----------------
+    def tick(self) -> List[str]:
+        """超时扫描（G12）：在途任务超过 strategy.timeout_sec 无回传即按超时处理。
 
-        集成验证发现的缺口：原先要求"无在途任务"才降级，但全清单执行下
-        某台失败进入 WAIT_CONFIRM、其余仍 PENDING 时整单卡在 RUNNING，
-        导致人工确认回退被拒（回退只允许 DEGRADED/ABORTED）。
+        超时等同一次 RETRYING；重试用尽转 WAIT_CONFIRM。返回超时的 task_id。
+        由守护循环或 CLI 定期调用，框架时钟可注入。
         """
-        states = [t.state for t in run.tasks]
-        if all(s == TaskState.SUCCESS for s in states):
-            run.status = RunStatus.SUCCESS
-            self._audit("run_success", "framework", {"run_id": run.run_id})
-            self._unlock_instance(run)
-        elif any(s in (TaskState.FAILED, TaskState.WAIT_CONFIRM) for s in states):
-            run.status = RunStatus.DEGRADED
-            self._audit("run_degraded", "framework",
-                        {"run_id": run.run_id, "reason": "task_failed"})
-            self._unlock_instance(run)
+        hit: List[str] = []
+        now = self.clock()
+        for run in self.store.list_runs():
+            if run.closed:
+                continue
+            inst = self.store.load_instance(run.instance_id)
+            limit = inst.strategy.timeout_sec if inst else 60
+            changed = False
+            for t in run.tasks:
+                if t.state in TaskState.active() and now - t.updated_at > limit:
+                    self._audit("task_timeout", "framework", {
+                        "task_id": t.task_id, "idle_sec": round(now - t.updated_at, 1),
+                        "timeout_sec": limit})
+                    t.updated_at = now
+                    self._retry_or_fail(run, t, "TIMEOUT")
+                    hit.append(t.task_id)
+                    changed = True
+            if changed:
+                self._after_change(run)
+        return hit
 
-    def _unlock_instance(self, run: Run) -> None:
-        inst = self.store.load_instance(run.instance_id)
-        if inst and inst.locked_by == run.run_id:
-            inst.locked_by = None
-            self.store.save_instance(inst)
-            self._audit("instance_unlocked", "framework",
-                              {"instance_id": inst.instance_id, "run_id": run.run_id})
+    # ---------------- 状态推进：波次评估 / 视图 / 关闭 ----------------
+    def _after_change(self, run: Run) -> None:
+        """任何任务状态变化后统一推进：波次评估 -> 视图状态 -> 关闭 -> 落库。"""
+        self._evaluate_waves(run)
+        self._refresh_status(run)
+        self._close_if_done(run)
+        self._refresh_summary(run)
+        self.store.save_run(run)
 
-    def _refresh_summary(self, run: Run) -> None:
-        run.summary = {
-            "total": len(run.tasks),
-            "success": sum(1 for t in run.tasks if t.state == TaskState.SUCCESS),
-            "failed": sum(1 for t in run.tasks if t.state == TaskState.FAILED),
-            "retrying": sum(1 for t in run.tasks if t.state == TaskState.RETRYING),
-            "wait_confirm": sum(1 for t in run.tasks if t.state == TaskState.WAIT_CONFIRM),
-        }
+    def _evaluate_waves(self, run: Run) -> None:
+        """当前波次全部终态时评估失败率；超阈值中止，未启动任务转 CANCELLED。
 
-    # ---------------- precheck ----------------
-    def precheck(self, run_id: str, task_id: str, hw_model: str,
-                 allowed_models: List[str]) -> bool:
-        """安装前校验硬件型号，不匹配拒绝且任务不启动。"""
+        失败 = WAIT_CONFIRM（REJECTED 是设备不适用，不计入失败率，但计入整单非成功）。
+        """
+        if run.status == RunStatus.ABORTED:
+            return
+        ws = self.waves(run)
+        by_id = {t.task_id: t for t in run.tasks}
+        while run.waves_done < len(ws):
+            wave = [by_id[i] for i in ws[run.waves_done]]
+            if any(t.state not in TaskState.terminal() for t in wave):
+                return
+            fails = sum(1 for t in wave if t.state == TaskState.WAIT_CONFIRM)
+            rate = fails / len(wave)
+            last = run.waves_done == len(ws) - 1
+            self._audit("wave_evaluated", "framework", {
+                "run_id": run.run_id, "wave": run.waves_done + 1, "size": len(wave),
+                "fail": fails, "rate": round(rate, 3),
+                "threshold": run.rollout.abort_threshold})
+            run.waves_done += 1
+            if not last and rate > run.rollout.abort_threshold:
+                self._abort(run, "wave_threshold_exceeded")
+                return
+
+    def _abort(self, run: Run, reason: str) -> None:
+        cancelled = 0
+        for t in run.tasks:
+            if t.state == TaskState.PENDING:
+                t.state = TaskState.CANCELLED
+                cancelled += 1
+        run.status = RunStatus.ABORTED
+        self._audit("run_aborted", "framework", {
+            "run_id": run.run_id, "reason": reason, "cancelled": cancelled})
+
+    def abort_run(self, run_id: str, operator: str) -> Run:
+        """人工中止：未启动任务取消，在途任务继续到终态后关闭。"""
         run = self.store.load_run(run_id)
         if run is None:
-            return False
-        task = next((t for t in run.tasks if t.task_id == task_id), None)
-        if task is None:
-            return False
-        passed = hw_model in allowed_models
-        task.precheck_passed = passed
-        if passed:
-            if task.state == TaskState.PENDING:
-                task.state = TaskState.RUNNING
-            self._audit("precheck_passed", "script",
-                              {"task_id": task_id, "hw": hw_model})
+            raise ValueError("切换单不存在: " + run_id)
+        if run.closed:
+            raise ValueError("切换单已关闭: " + run_id)
+        self._audit("abort_requested", operator, {"run_id": run_id})
+        self._abort(run, "manual:" + operator)
+        self._after_change(run)
+        return run
+
+    def _refresh_status(self, run: Run) -> None:
+        """视图状态：ABORTED 保持；有失败/不适用/取消即 DEGRADED（在途也立即可见）；
+        全部 SUCCESS 为 SUCCESS；其余 RUNNING。视图变化不等于关闭（G2）。"""
+        if run.status == RunStatus.ABORTED:
+            return
+        states = [t.state for t in run.tasks]
+        old = run.status
+        if any(s in (TaskState.WAIT_CONFIRM, TaskState.REJECTED, TaskState.CANCELLED)
+               for s in states):
+            run.status = RunStatus.DEGRADED
+        elif states and all(s == TaskState.SUCCESS for s in states):
+            run.status = RunStatus.SUCCESS
         else:
-            self._audit("precheck_rejected", "script", {
-                "task_id": task_id, "hw": hw_model, "allowed": allowed_models,
-            })
-        self.store.save_run(run)
-        return passed
+            run.status = RunStatus.RUNNING
+        if run.status != old and run.status == RunStatus.DEGRADED:
+            self._audit("run_degraded", "framework", {"run_id": run.run_id})
+
+    def _close_if_done(self, run: Run) -> None:
+        """全部任务终态才关闭；关闭时解锁实例，成功则推进目标版本指针（G5）。"""
+        if run.closed:
+            return
+        if any(t.state not in TaskState.terminal() for t in run.tasks):
+            return
+        if not run.tasks:
+            run.status = RunStatus.SUCCESS
+        run.closed = True
+        self._audit("run_closed", "framework", {
+            "run_id": run.run_id, "status": run.status.value})
+        inst = self.store.load_instance(run.instance_id)
+        if inst is None or inst.locked_by != run.run_id:
+            return
+        if run.status == RunStatus.SUCCESS:
+            old = inst.target_version_ptr.version
+            inst.target_version_ptr.version = run.target_version
+            inst.target_version_ptr.artifact_hash = run.target_hash
+            self._audit("target_pointer_advanced", "framework", {
+                "instance_id": inst.instance_id, "from": old, "to": run.target_version})
+        inst.locked_by = None
+        self.store.save_instance(inst)
+        self._audit("instance_unlocked", "framework",
+                    {"instance_id": inst.instance_id, "run_id": run.run_id})
+
+    def _refresh_summary(self, run: Run) -> None:
+        count = lambda st: sum(1 for t in run.tasks if t.state == st)
+        run.summary = {
+            "total": len(run.tasks),
+            "pending": count(TaskState.PENDING),
+            "running": count(TaskState.RUNNING),
+            "retrying": count(TaskState.RETRYING),
+            "success": count(TaskState.SUCCESS),
+            "wait_confirm": count(TaskState.WAIT_CONFIRM),
+            "rejected": count(TaskState.REJECTED),
+            "cancelled": count(TaskState.CANCELLED),
+            "waves": "%d/%d" % (run.waves_done, len(self.waves(run))),
+            "closed": run.closed,
+        }
 
     # ---------------- 人工确认回退 ----------------
     def confirm_rollback(self, run_id: str, operator: str) -> Optional[Run]:
-        """人工确认后发起回退切换单（切回 from_version）。"""
+        """人工确认后发起回退切换单：切回原切换单的 from_version。
+
+        仅允许对已关闭且 DEGRADED/ABORTED 的切换单回退（G2：在途不可回退）。
+        回退单 kind=rollback，豁免 allow_downgrade；回退档必须已发布。
+        """
         run = self.store.load_run(run_id)
         if run is None:
             return None
         if run.status not in (RunStatus.DEGRADED, RunStatus.ABORTED):
             raise ValueError("仅在 DEGRADED/ABORTED 状态可回退: " + run.status.value)
+        if not run.closed:
+            raise ValueError("切换单仍有在途任务，关闭后才能回退: " + run_id)
         new_run = self.create_run(
-            instance_id=run.instance_id,
-            operator=operator,
-            target_version=run.from_version,
-            target_hash="",  # 回退档由调用方按版本解析
-        )
+            instance_id=run.instance_id, operator=operator,
+            target_version=run.from_version, kind="rollback", rollback_of=run_id)
+        new_run.from_version = run.target_version
         new_run.direction = "downgrade"
         self.store.save_run(new_run)
         self._audit("rollback_confirmed", operator, {
             "from_run": run_id, "to_run": new_run.run_id,
-            "target_version": run.from_version,
-        })
+            "target_version": run.from_version})
         return new_run
-
-    # ---------------- 并发聚合（灰度） ----------------
-    def evaluate_batch(self, run_id: str, batch_task_ids: List[str]) -> bool:
-        """评估一批任务的失败率，超阈值则中止切换单。返回是否继续。"""
-        run = self.store.load_run(run_id)
-        if run is None:
-            return False
-        batch = [t for t in run.tasks if t.task_id in batch_task_ids]
-        if not batch:
-            return True
-        failures = sum(1 for t in batch
-                       if t.state in (TaskState.FAILED, TaskState.WAIT_CONFIRM))
-        rate = failures / len(batch)
-        self._audit("batch_evaluated", "framework", {
-            "run_id": run_id, "size": len(batch), "fail": failures,
-            "rate": round(rate, 3), "threshold": run.rollout.abort_threshold,
-        })
-        if rate > run.rollout.abort_threshold:
-            run.status = RunStatus.ABORTED
-            self._audit("run_aborted", "framework", {"run_id": run_id})
-            self._unlock_instance(run)
-            self.store.save_run(run)
-            return False
-        self.store.save_run(run)
-        return True
 
     # ---------------- 级联上报 ----------------
     def report_up(self, upper: "Framework", aggregate: Optional[str] = None) -> None:
         """向上一级上报本级汇总状态视图。
 
-        实测（验证报告 7.1）：不携带 run_id，中间层不重新计算，
-        由调用方显式给出汇总状态（最底层从切换单算，中间层转发）。
+        不携带 run_id，中间层不重算（转发自己的 view_status）。
+        v1.1（G7）：按 node_id 记录，同层多个子节点互不覆盖；视图持久化。
         """
         if aggregate is None:
             aggregate = self.view_status
-        upper.child_views[self.level] = aggregate
+        upper.child_views[self.node_id] = aggregate
+        upper.store.save_child_view(self.node_id, self.level, aggregate)
         upper.append_audit("child_status_reported", "framework", {
-            "from_level": self.level, "status": aggregate,
+            "from_node": self.node_id, "from_level": self.level, "status": aggregate,
         }, origin_level=self.level)
         if aggregate in ("DEGRADED", "ABORTED"):
             upper.degraded_reports += 1
-        bad = any(v in ("DEGRADED", "ABORTED") for v in upper.child_views.values())
-        upper.view_status = "DEGRADED" if bad else "SUCCESS"
+        upper.recompute_view()
+
+    def recompute_view(self) -> str:
+        """子视图合成：任一 DEGRADED/ABORTED -> DEGRADED；任一未完成 -> RUNNING；否则 SUCCESS。"""
+        views = dict(self.store.load_child_views())
+        views.update(self.child_views)
+        self.child_views = views
+        vals = list(views.values())
+        if any(v in ("DEGRADED", "ABORTED") for v in vals):
+            self.view_status = "DEGRADED"
+        elif any(v not in ("SUCCESS",) for v in vals):
+            self.view_status = "RUNNING"
+        elif vals:
+            self.view_status = "SUCCESS"
+        return self.view_status
 
     def sync_view_from_run(self, run_id: str) -> str:
         """最底层：从切换单状态计算本级视图。"""
         run = self.store.load_run(run_id)
-        if run is None:
-            self.view_status = "UNKNOWN"
-        else:
-            self.view_status = run.status.value
+        self.view_status = run.status.value if run else "UNKNOWN"
         return self.view_status
 
+    # ---------------- 审计 ----------------
     def _audit(self, event_type: str, actor: str,
-               detail: Dict, origin_level: int = 1) -> AuditEvent:
-        """内部审计入口：事件细节统一放 payload（集成验证发现的缺口）。
-
-        原先调用点把 dict 作为位置参数传给 AuditLog.append 的 target，
-        导致 payload 全为空、审计丢失关键证据。
-        """
-        return self.audit.append(event_type, actor, payload=detail,
-                                 timestamp=_now(), origin_level=origin_level)
+               detail: Dict, origin_level: int = 0) -> AuditEvent:
+        """内部审计入口：事件细节统一放 payload。origin_level 缺省为本级。"""
+        return self.audit.append(event_type, actor, payload=detail, timestamp=_now(),
+                                 origin_level=origin_level or self.level)
 
     def append_audit(self, event_type: str, actor: str,
-                     payload: Dict, origin_level: int = 1) -> AuditEvent:
+                     payload: Dict, origin_level: int = 0) -> AuditEvent:
         """级联上报用：语义同 _audit。"""
         return self._audit(event_type, actor, payload, origin_level)
