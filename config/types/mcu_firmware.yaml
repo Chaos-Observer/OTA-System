@@ -1,0 +1,40 @@
+# MCU 固件类型模板
+type_id: mcu_firmware
+based_on_rule_version: "1.0.0"
+
+artifact_format: signed_bin
+hash_algorithm: sha256
+
+preconditions:
+  hardware_models: [robot-mcu-v2, robot-mcu-v3]
+  min_current_version: "1.0.0"
+  monotonic_version_required: true
+
+apply_method:
+  mode: slot_switch
+  atomic: true
+
+rollback_method:
+  mode: switch_to_previous_archive
+  guarantee: atomic
+
+self_accept_probe:
+  type: heartbeat_and_self_check
+  timeout_sec: 30
+
+allowed_strategy_range:
+  timeout_sec:   { min: 10, max: 300, default: 60 }
+  retry_count:   { min: 0, max: 3, default: 1 }
+  concurrency:   { min: 0, max: 1000, default: 0 }   # 0 = 全并发
+
+verification:
+  method: hash
+
+script_entrypoints:
+  - precheck
+  - fetch_artifacts
+  - build_manifest
+  - apply_update
+  - self_accept
+  - handle_failure
+  - handle_rollback

@@ -1,0 +1,38 @@
+# 元规则模板 - 全局唯一，纯规则、不含实际文件
+rule_version: "1.0.0"
+
+instance_schema:
+  required_fields: [instance_id, device_type, strategy, script_ref, target_version_ptr, device_selector]
+
+type_template_schema:
+  required_declarations:
+    - artifact_format
+    - hash_algorithm
+    - preconditions
+    - apply_method
+    - rollback_method
+    - self_accept_probe
+    - allowed_strategy_range
+    - script_entrypoints
+  # 前置条件声明必须有人执行
+  required_script_entrypoints: [precheck]
+
+task_state_machine:
+  states: [PENDING, RUNNING, SUCCESS, FAILED, RETRYING, WAIT_CONFIRM]
+  transitions:
+    PENDING: [RUNNING, WAIT_CONFIRM]
+    RUNNING: [SUCCESS, RETRYING, FAILED]
+    RETRYING: [RUNNING, FAILED]
+    FAILED: [WAIT_CONFIRM]
+    WAIT_CONFIRM: [PENDING]
+
+script_result_schema:
+  required_fields: [task_id, status, self_accept_result, timestamp, nonce]
+  status_enum: [SUCCESS, FAILED, RETRYING]
+
+audit_event_schema:
+  required_fields: [event_id, prev_hash, event_type, actor, target, payload, timestamp, hash]
+  hash_chain: true
+
+manifest_semantics:
+  required_fields: [target_version, artifact_list, hash, device_scope]

@@ -1,0 +1,87 @@
+# -*- coding: utf-8 -*-
+"""脚本集接口 - 框架与脚本的边界（设计说明 3 节）。
+
+框架只生成调用上下文、接收结构化回传，不解析脚本内容、不提供运行环境。
+脚本由运维独立维护（source=ops_maintained），不经版本档上传接口。
+"""
+
+import json
+import os
+import subprocess
+from typing import Dict, List, Optional
+
+from .models import Instance, Run, ScriptResult, VersionArchive
+
+
+def build_context(run: Run, task_id: str, inst: Instance,
+                  archive: Optional[VersionArchive],
+                  manifest: Dict) -> Dict:
+    """生成框架→脚本的调用上下文（设计说明 3.1 节）。"""
+    return {
+        "instance_id": inst.instance_id,
+        "run_id": run.run_id,
+        "task_id": task_id,
+        "device_id": next((t.device_id for t in run.tasks if t.task_id == task_id), ""),
+        "target_version": {
+            "version": run.target_version,
+            "hash": run.target_hash,
+            "download_url": "",  # 由运维脚本集自行解析存储位置
+        },
+        "script_version": inst.script_ref.script_version,
+        "strategy": {
+            "timeout_sec": inst.strategy.timeout_sec,
+            "retry_count": inst.strategy.retry_count,
+        },
+        "manifest": manifest,
+        "archive": {
+            "artifact_list": archive.artifact_list if archive else [],
+            "compatibility": archive.compatibility if archive else {},
+        } if archive else {},
+    }
+
+
+def parse_result(raw: Dict) -> ScriptResult:
+    """解析脚本→框架的回传（设计说明 3.2 节 + 增强字段）。"""
+    sa = raw.get("self_accept_result")
+    if isinstance(sa, bool):
+        sa = {"passed": sa}
+    return ScriptResult(
+        task_id=raw["task_id"],
+        status=raw["status"],
+        current_version=raw.get("current_version", ""),
+        self_accept_result=sa,
+        error_code=raw.get("error_code", ""),
+        log_ref=raw.get("log_ref", ""),
+        timestamp=raw.get("timestamp", ""),
+        nonce=raw.get("nonce", ""),
+        stage=raw.get("stage", ""),
+        progress=raw.get("progress", -1),
+        verification_result=raw.get("verification_result", "hash:ok"),
+    )
+
+
+def invoke_script(script_dir: str, entrypoint: str, context: Dict,
+                  timeout_sec: int = 60) -> Dict:
+    """调用脚本集入口（示例实现：执行目录下同名可执行文件/脚本）。
+
+    框架不解释脚本内容，只把上下文以 JSON 通过 stdin 传入，
+    并期望 stdout 返回 JSON 结果。真实部署可替换为任何 RPC/消息机制。
+    """
+    path = os.path.join(script_dir, entrypoint)
+    if not os.path.exists(path):
+        raise FileNotFoundError("脚本入口不存在: " + path)
+    proc = subprocess.run(
+        [path],
+        input=json.dumps(context, ensure_ascii=False),
+        text=True,
+        capture_output=True,
+        timeout=timeout_sec,
+    )
+    if proc.returncode != 0:
+        return {
+            "task_id": context.get("task_id", ""),
+            "status": "FAILED",
+            "error_code": "SCRIPT_EXIT_" + str(proc.returncode),
+            "log_ref": proc.stderr[:500],
+        }
+    return json.loads(proc.stdout.strip() or "{}")

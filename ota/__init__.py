@@ -1,0 +1,34 @@
+# -*- coding: utf-8 -*-
+"""OTA 管理框架 - 管理编排层（非设备运行时）。
+
+职责：实例、版本档、策略、清单、切换单、任务、审计。
+脚本集由运维独立维护，框架只通过引用调用，不解析脚本内容。
+"""
+
+from .engine import Framework
+from .auditor import AuditLog
+from .storage import Store
+from .models import (
+    AuditEvent,
+    DeviceSelector,
+    DeviceTask,
+    Instance,
+    Rollout,
+    RuleTemplate,
+    Run,
+    RunStatus,
+    ScriptRef,
+    ScriptResult,
+    Strategy,
+    TaskState,
+    TypeTemplate,
+    VersionArchive,
+    VersionSet,
+)
+
+__all__ = [
+    "AuditEvent", "DeviceSelector", "DeviceTask", "Instance", "Rollout",
+    "RuleTemplate", "Run", "RunStatus", "ScriptRef", "ScriptResult",
+    "Strategy", "TaskState", "TypeTemplate", "VersionArchive", "VersionSet",
+    "Framework", "AuditLog", "Store",
+]

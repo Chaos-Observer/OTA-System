@@ -1,0 +1,33 @@
+# OTA 实例 - 同类型设备共享一份
+instance_id: inst-robot-mcu-v2
+device_type: robot-mcu-v2
+type_id: mcu_firmware
+rule_version: "1.0.0"
+
+target_version_ptr:
+  version_set: vs-robot-mcu
+  version: "1.0.0"
+  artifact_hash: "sha256:baseline"
+
+script_ref:
+  script_set_id: scripts-mcu-v2
+  script_version: "1.0.0"
+  script_hash: "sha256:ops-maintained"
+  source: ops_maintained
+
+strategy:
+  timeout_sec: 60
+  retry_count: 1
+  concurrency: 0
+  allow_downgrade: false
+  rollback_mode: manual_confirm
+  default_rollout_mode: all
+
+device_selector:
+  match_labels:
+    model: robot-mcu-v2
+  exclude_device_ids: []
+
+member_snapshot:
+  captured_at: "2026-11-25T20:00:00+08:00"
+  device_ids: [DEV-001, DEV-002, DEV-003]

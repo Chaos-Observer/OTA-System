@@ -1,0 +1,167 @@
+# -*- coding: utf-8 -*-
+"""配置加载与规则校验（设计说明 2.2/2.3、4 节）。
+
+元规则模板校验类型模板，类型模板校验实例策略与脚本入口。
+审查 SWUpdate 后强化了 precheck 必需入口：前置条件声明必须有人执行。
+"""
+
+import json
+import os
+from typing import Dict, List, Tuple
+
+import yaml
+
+from .models import (
+    DeviceSelector, Instance, RuleTemplate, ScriptRef, Strategy,
+    TargetVersionPtr, TypeTemplate, VersionArchive,
+)
+
+
+class ConfigError(ValueError):
+    """配置校验失败。"""
+
+
+def _load_file(path: str) -> Dict:
+    if not os.path.exists(path):
+        raise ConfigError("配置文件不存在: " + path)
+    with open(path, "r", encoding="utf-8") as f:
+        if path.endswith((".yaml", ".yml")):
+            return yaml.safe_load(f) or {}
+        if path.endswith(".json"):
+            return json.load(f)
+        raise ConfigError("不支持的配置格式: " + path)
+
+
+def load_rule_template(path: str) -> RuleTemplate:
+    d = _load_file(path)
+    return RuleTemplate(
+        rule_version=d.get("rule_version", "1.0.0"),
+        instance_schema=d.get("instance_schema", {}),
+        type_template_schema=d.get("type_template_schema", {}),
+        task_state_machine=d.get("task_state_machine", {}),
+        script_result_schema=d.get("script_result_schema", {}),
+        audit_event_schema=d.get("audit_event_schema", {}),
+        manifest_semantics=d.get("manifest_semantics", {}),
+        required_script_entrypoints=d.get("required_script_entrypoints", []),
+    )
+
+
+def load_type_template(path: str) -> TypeTemplate:
+    d = _load_file(path)
+    return TypeTemplate(
+        type_id=d["type_id"],
+        based_on_rule_version=d.get("based_on_rule_version", "1.0.0"),
+        artifact_format=d["artifact_format"],
+        hash_algorithm=d["hash_algorithm"],
+        preconditions=d.get("preconditions", {}),
+        apply_method=d.get("apply_method", {}),
+        rollback_method=d.get("rollback_method", {}),
+        self_accept_probe=d.get("self_accept_probe", {}),
+        allowed_strategy_range=d.get("allowed_strategy_range", {}),
+        script_entrypoints=d.get("script_entrypoints", []),
+        verification=d.get("verification", {"method": "hash"}),
+    )
+
+
+def load_instance(path: str) -> Instance:
+    d = _load_file(path)
+    return Instance(
+        instance_id=d["instance_id"],
+        device_type=d["device_type"],
+        type_id=d["type_id"],
+        target_version_ptr=TargetVersionPtr(**d["target_version_ptr"]),
+        script_ref=ScriptRef(**d["script_ref"]),
+        strategy=Strategy(**d.get("strategy", {})),
+        device_selector=DeviceSelector(
+            match_labels=d.get("device_selector", {}).get("match_labels", {}),
+            exclude_device_ids=d.get("device_selector", {}).get("exclude_device_ids", []),
+            member_snapshot=d.get("member_snapshot", {}).get("device_ids", []),
+            captured_at=d.get("member_snapshot", {}).get("captured_at", ""),
+        ),
+        rule_version=d.get("rule_version", "1.0.0"),
+    )
+
+
+def load_archive(path: str) -> VersionArchive:
+    d = _load_file(path)
+    return VersionArchive(
+        version_set_id=d["version_set_id"],
+        version=d["version"],
+        type_id=d["type_id"],
+        artifact_list=d.get("artifact_list", []),
+        manifest_hash=d.get("manifest_hash", ""),
+        compatibility=d.get("compatibility", {}),
+        dependencies=d.get("dependencies", []),
+        security_version=d.get("security_version", 0),
+        published_at=d.get("published_at", ""),
+        signature=d.get("signature"),
+    )
+
+
+def validate_type_template(tt: TypeTemplate, rules: RuleTemplate) -> List[str]:
+    """元规则模板校验类型模板。返回错误列表。"""
+    errors: List[str] = []
+    if tt.based_on_rule_version != rules.rule_version:
+        errors.append("类型模板基于的规则版本与元规则模板不一致: %s vs %s" %
+                      (tt.based_on_rule_version, rules.rule_version))
+    required = rules.type_template_schema.get("required_declarations", [])
+    fields = {
+        "artifact_format": tt.artifact_format,
+        "hash_algorithm": tt.hash_algorithm,
+        "preconditions": tt.preconditions,
+        "apply_method": tt.apply_method,
+        "rollback_method": tt.rollback_method,
+        "self_accept_probe": tt.self_accept_probe,
+        "allowed_strategy_range": tt.allowed_strategy_range,
+        "script_entrypoints": tt.script_entrypoints,
+    }
+    for key in required:
+        if key in fields and not fields[key]:
+            errors.append("类型模板缺少必需声明: " + key)
+    # 强制 precheck（审查 SWUpdate 后加入）
+    for entry in rules.required_script_entrypoints:
+        if entry not in tt.script_entrypoints:
+            errors.append("类型模板缺少必需脚本入口: " + entry)
+    return errors
+
+
+def validate_instance(inst: Instance, tt: TypeTemplate,
+                      rules: RuleTemplate) -> List[str]:
+    """类型模板校验实例。返回错误列表。"""
+    errors: List[str] = []
+    if inst.rule_version != rules.rule_version:
+        errors.append("实例记录规则版本与元规则模板不一致: %s vs %s" %
+                      (inst.rule_version, rules.rule_version))
+    if inst.type_id != tt.type_id:
+        errors.append("实例类型与类型模板不一致: %s vs %s" %
+                      (inst.type_id, tt.type_id))
+    rng = tt.allowed_strategy_range
+    s = inst.strategy
+    for field, value in [("timeout_sec", s.timeout_sec),
+                         ("retry_count", s.retry_count),
+                         ("concurrency", s.concurrency)]:
+        bounds = rng.get(field, {})
+        if bounds:
+            lo, hi = bounds.get("min"), bounds.get("max")
+            # concurrency=0 表示全并发，是合法值，校验时不得因 min>0 拒绝
+            if field == "concurrency" and value == 0:
+                continue
+            if lo is not None and value < lo:
+                errors.append("策略 %s=%s 低于下限 %s" % (field, value, lo))
+            if hi is not None and value > hi:
+                errors.append("策略 %s=%s 高于上限 %s" % (field, value, hi))
+    if not inst.device_selector.member_snapshot:
+        errors.append("实例设备清单缺少成员快照")
+    return errors
+
+
+def validate_archive(arc: VersionArchive, tt: TypeTemplate) -> List[str]:
+    """校验版本档与类型模板一致。"""
+    errors: List[str] = []
+    if arc.type_id != tt.type_id:
+        errors.append("版本档类型与类型模板不一致")
+    if not arc.manifest_hash:
+        errors.append("版本档缺少 manifest 哈希")
+    if tt.verification.get("method") == "signature" and arc.signature is None:
+        errors.append("类型模板要求验签，但版本档无签名")
+    return errors

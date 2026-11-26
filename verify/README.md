@@ -1,0 +1,67 @@
+# OTA 最小闭环验证
+
+提供以下验证程序：
+- `ota_min.cpp` / `ota_min.py` — 核心闭环，逻辑等价互为交叉验证，19 项断言
+- `ota_edge.py` — 边界验证（脚本契约充分性、多批次聚合、三层级联、借鉴机制适配），29 项断言
+
+三份程序合计 48 项断言全部通过，结果见 `docs/最小闭环验证报告.md`。
+
+## 目的
+
+用可复现的实测证据验证设计文档中四个纸面假设：
+
+| 场景 | 验证的假设 |
+|---|---|
+| S1 | 自验收通过 -> 切换单 SUCCESS；审计哈希链连续 |
+| S2 | 部分失败 -> DEGRADED -> WAIT_CONFIRM -> 人工确认回退 -> 新切换单 SUCCESS |
+| S3 | 状态入库后重启可恢复；幂等键丢弃重复回传；在途任务续跑完成 |
+| S4 | 下级 degraded 向级联上级汇总；重试次数上限生效 |
+
+## 运行 Python 版（推荐，无需编译器）
+
+```bash
+python ota_min.py          # 核心闭环全部场景（S1-S4）
+python ota_min.py s1       # 单个核心场景
+python ota_edge.py         # 边界验证全部场景（S5-S7）
+python ota_edge.py s7      # 单个边界场景
+```
+
+## 运行 C++ 版
+
+需要 C++17 编译器：
+
+```bash
+g++ -std=c++17 -O2 -Wall -o ota_min.exe ota_min.cpp
+# 或使用项目内 MinGW-w64：
+../../.tools/mingw_extract/mingw64/bin/g++.exe -std=c++17 -O2 -Wall -o ota_min.exe ota_min.cpp
+```
+
+MinGW 编译的程序需要运行时 DLL，把 bin 目录加入 PATH：
+
+```bash
+cmd.exe //c "set PATH=<项目>/.tools/mingw_extract/mingw64/bin;%PATH% && ota_min.exe"
+```
+
+实测结果见 `docs/最小闭环验证报告.md`。
+
+## 输出格式
+
+每个断言输出 `[PASS]` 或 `[FAIL]` 加实测证据，最后输出 PASS/FAIL 计数。
+退出码：全部通过为 0，有失败为 1。
+
+## 设计对应关系
+
+| 代码实体 | 对应设计文档 |
+|---|---|
+| `Framework` | 框架内核（管理编排层） |
+| `ScriptResult` | 脚本集回传结果契约（设计说明 3.2 节） |
+| `Run` / `Task` | 切换单 / 设备任务（设计说明 2.6 节） |
+| `AuditEvent` + `simple_hash` | 本地 WAL + 哈希链（设计说明 2.7 节） |
+| `persist` / `restore` | 状态入库 + 重启续跑（决策表） |
+| `report_up` | 级联汇总（设计说明 1.3 节） |
+
+## 注意
+
+- `simple_hash` 仅用于生成确定性证据链，不是安全用途的密码学哈希。
+- 场景 S3 会在当前目录生成 `verify_state_s3.dat`，运行结束后可删除。
+- 验证程序不访问网络、不修改系统状态，只写本地状态文件。
