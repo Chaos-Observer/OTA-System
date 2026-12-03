@@ -26,7 +26,8 @@ python -m ota.cli serve --interval 5 --stale-after 120 --upper-level 1   # 常�
 |---|---|
 | `ota/` | 框架包：模型、规则校验、SQLite 存储、审计链、引擎、脚本接口、CLI、守护循环 |
 | `config/` | 元规则模板、类型模板、实例配置、版本档 manifest |
-| `verify/` | 可复现验证程序（闭环、边界、v1.1 设计、v1.2 可靠性） |
+| `sim/` | 离散事件模拟层：虚拟时钟、虚拟设备、分区网络、级联节点、场景运行器 |
+| `verify/` | 可复现验证程序（闭环、边界、v1.1 设计、v1.2 可靠性、离散事件模拟） |
 | `tests/` | 标准单元测试（`python -m unittest discover -s tests`） |
 | `docs/` | 设计说明、数据模型、验证报告、运维手册 |
 
@@ -38,16 +39,17 @@ python verify/ota_min.py          # 19 项：核心闭环
 python verify/ota_edge.py         # 29 项：边界
 python verify/ota_design_v11.py   # 51 项：执行语义
 python verify/ota_design_v12.py   # v1.2 可靠性
+python verify/sim_scenarios.py    # 离散事件模拟：设备故障/网络分区/五层级联
 ```
 
-合计 99+ 项断言，全部以实测状态/审计事件为证据。
+合计 143 项断言，全部以实测状态/审计事件为证据。
 
 ## 文档
 
 - [设计说明](docs/OTA管理系统设计说明.md) — 对象模型、边界、v1.1/v1.2 修订
 - [配置文件与数据模型](docs/配置文件与数据模型.md) — 字段格式与对象关系
 - [部署与运维手册](docs/部署与运维手册.md) — 安装、级联部署、故障处理
-- [验证报告](docs/最小闭环验证报告.md)、[生产实现集成验证报告](docs/生产实现集成验证报告.md)
+- [验证报告](docs/最小闭环验证报告.md)、[生产实现集成验证报告](docs/生产实现集成验证报告.md)、[模拟验证报告](docs/模拟验证报告.md)
 
 ## 已知边界
 
