@@ -171,8 +171,41 @@ def s7():
           "多台守护不导致状态被重复推进", "status=%s closed=%s" % (r.status.value, r.closed))
 
 
+def s8():
+    banner("S8", "边界反馈：mock 结果、设备掉线、网络分区、时间上限与未关闭单")
+    sc = SimScenario("s8", levels=2)
+    bs = [
+        DeviceBehavior(device_id="MOCK-FAIL", mock_status="FAILED", fail_code="MOCK_ERR"),
+        DeviceBehavior(device_id="OFFLINE-01", offline_until=100.0),
+        DeviceBehavior(device_id="MOCK-OK", mock_status="SUCCESS"),
+    ]
+    sc.start_run("2.0.0", bs)
+    sc.network.partition("L2", "L1")
+    sc.report("DEGRADED")
+    # 故意在设备恢复前截断：触发时间上限、未关闭、任务卡住三类边界
+    sc.run_until(6.0)
+    b = sc.boundary
+    check(b.count("MOCK_RESULT") >= 2 and b.count("DEVICE_OFFLINE") >= 1,
+          "mock 结果与设备掉线均产生边界反馈",
+          "mock=%d offline=%d" % (b.count("MOCK_RESULT"), b.count("DEVICE_OFFLINE")))
+    check(b.count("NETWORK_PARTITION") == 1 and b.count("NETWORK_DROP") >= 1,
+          "分区与丢包均产生边界反馈",
+          "partition=%d drop=%d" % (b.count("NETWORK_PARTITION"), b.count("NETWORK_DROP")))
+    check(b.count("CLOCK_LIMIT_REACHED") >= 1,
+          "模拟到时间上限时明确反馈而非静默结束",
+          "events=%d" % b.count("CLOCK_LIMIT_REACHED"))
+    check(b.count("RUN_NOT_CLOSED") == 1 and b.count("TASK_STUCK") >= 1,
+          "未关闭切换单与卡住任务被识别为 CRITICAL",
+          "not_closed=%d stuck=%d" % (b.count("RUN_NOT_CLOSED"), b.count("TASK_STUCK")))
+    rep = sc.boundary_report()
+    check(rep["by_severity"].get("CRITICAL", 0) >= 2 and all(
+          e.get("evidence") for e in rep["recent"]),
+          "反馈摘要按级别统计且每条事件带证据",
+          "summary=%s" % rep["by_severity"])
+
+
 def main():
-    for f in (s1, s2, s3, s4, s5, s6, s7):
+    for f in (s1, s2, s3, s4, s5, s6, s7, s8):
         f()
     print("\n===== 汇总 =====")
     print("PASS=%d  FAIL=%d" % (g_pass, g_fail))

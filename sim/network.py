@@ -17,8 +17,9 @@ class Link:
 
 
 class Network:
-    def __init__(self, clock: SimClock):
+    def __init__(self, clock: SimClock, boundary=None):
         self.clock = clock
+        self.boundary = boundary
         self.links: Dict[Tuple[str, str], Link] = {}
         self.dropped: List[dict] = []
         self.delivered: List[dict] = []
@@ -34,11 +35,17 @@ class Network:
         """双向分区。"""
         self.set_link(a, b, False)
         self.set_link(b, a, False)
+        if self.boundary:
+            self.boundary.emit("NETWORK_PARTITION", "network",
+                               {"a": a, "b": b}, evidence="双向链路已断开")
 
     def heal(self, a: str, b: str) -> None:
         """双向恢复。"""
         self.set_link(a, b, True)
         self.set_link(b, a, True)
+        if self.boundary:
+            self.boundary.emit("NETWORK_HEAL", "network",
+                               {"a": a, "b": b}, evidence="双向链路已恢复")
 
     def send(self, src: str, dst: str, payload: dict,
              on_deliver: Callable[[dict], None]) -> bool:
@@ -47,6 +54,10 @@ class Network:
         if not link.up:
             self.dropped.append({"t": self.clock.t, "src": src, "dst": dst,
                                  "payload": payload})
+            if self.boundary:
+                self.boundary.emit("NETWORK_DROP", "network",
+                                   {"src": src, "dst": dst, "status": payload.get("status")},
+                                   evidence="分区期间消息丢弃，累计 %d 次" % len(self.dropped))
             return False
 
         def deliver():

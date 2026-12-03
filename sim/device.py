@@ -29,6 +29,7 @@ class DeviceBehavior:
     fail_code: str = "DEVICE_FAIL"
     accept_fail: bool = False       # 回 SUCCESS 但自验收不通过
     wrong_version: bool = False     # 回 SUCCESS 但版本与目标不符
+    mock_status: str = ""           # mock 模式：跳过阶段链，直接回该状态（SUCCESS/FAILED）
 
 
 class VirtualDevice:
@@ -36,9 +37,10 @@ class VirtualDevice:
 
     def __init__(self, clock: SimClock, behavior: DeviceBehavior,
                  on_precheck: Callable[[str], bool],
-                 on_result: Callable[[ScriptResult], tuple]):
+                 on_result: Callable[[ScriptResult], tuple], boundary=None):
         self.clock = clock
         self.b = behavior
+        self.boundary = boundary
         self.on_precheck = on_precheck
         self.on_result = on_result
         self.started = False
@@ -53,13 +55,29 @@ class VirtualDevice:
         self.task_id = task_id
         self.target = target_version
         d = self.b.stage_delay
+        if self.b.mock_status:
+            self.clock.after(d, self._mock_emit, "device.%s.mock" % self.b.device_id)
+            return
         self.clock.after(d / 2, self._do_precheck, "device.%s.precheck" % self.b.device_id)
+
+    def _mock_emit(self) -> None:
+        """mock 模式：不模拟脚本过程，直接给一个预设结果。"""
+        self._emit(self.b.mock_status, 100, passed=not self.b.accept_fail,
+                   error_code=self.b.fail_code if self.b.mock_status == "FAILED" else "")
+        if self.boundary:
+            self.boundary.emit("MOCK_RESULT", "device",
+                               {"device": self.b.device_id, "status": self.b.mock_status},
+                               evidence="跳过阶段链，直接回传 %s" % self.b.mock_status)
 
     # ---------- 内部阶段 ----------
     def _do_precheck(self) -> None:
         passed = self.on_precheck(self.b.hw_model)
         self.results.append(("precheck", passed))
         if not passed:
+            if self.boundary:
+                self.boundary.emit("DEVICE_PRECHECK_REJECT", "device",
+                                   {"device": self.b.device_id, "hw": self.b.hw_model},
+                                   evidence="precheck 拒绝，任务进入 REJECTED")
             return
         self._run_stage("fetch", 20, self._do_apply)
 
@@ -68,6 +86,12 @@ class VirtualDevice:
             # 掉线：不回传，等到 offline_until 再继续本阶段
             if self.b.offline_until > self.clock.t:
                 self.results.append(("offline", stage))
+                if self.boundary:
+                    self.boundary.emit("DEVICE_OFFLINE", "device",
+                                       {"device": self.b.device_id, "stage": stage,
+                                        "until": self.b.offline_until},
+                                       evidence="%s 阶段掉线，%s 秒后恢复" %
+                                       (stage, round(self.b.offline_until - self.clock.t, 2)))
                 self.clock.at(self.b.offline_until + 0.01, run,
                               "device.%s.resume" % self.b.device_id)
                 return
@@ -111,3 +135,7 @@ class VirtualDevice:
         )
         accepted, msg = self.on_result(r)
         self.results.append((status, stage or "final", accepted, msg))
+        if not accepted and self.boundary:
+            self.boundary.emit("DEVICE_RESULT_REJECTED", "device",
+                               {"device": self.b.device_id, "status": status, "reason": msg},
+                               evidence="框架拒收回传：%s" % msg)

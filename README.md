@@ -42,7 +42,7 @@ python verify/ota_design_v12.py   # v1.2 可靠性
 python verify/sim_scenarios.py    # 离散事件模拟：设备故障/网络分区/五层级联
 ```
 
-合计 143 项断言，全部以实测状态/审计事件为证据。
+合计 148 项断言，全部以实测状态/审计事件为证据。
 
 ## 文档
 

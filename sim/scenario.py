@@ -12,6 +12,7 @@ from ota import AuditLog, Framework, Rollout, Store
 from ota.models import Run, ScriptResult, TaskState
 from ota.rules import load_archive, load_instance
 
+from .boundary import BoundaryLog
 from .clock import SimClock
 from .device import DeviceBehavior, VirtualDevice
 from .network import Network
@@ -35,7 +36,9 @@ class SimScenario:
         self.name = name
         self.timeout_sec = timeout_sec
         self.clock = SimClock()
-        self.network = Network(self.clock)
+        self.boundary = BoundaryLog(self.clock)
+        self.clock.boundary = self.boundary
+        self.network = Network(self.clock, self.boundary)
         self.root = os.path.join(ROOT, ".ota-state", "sim_%s_%d" % (name, os.getpid()))
         os.makedirs(self.root, exist_ok=True)
         self.nodes: List[SimNode] = []
@@ -104,7 +107,8 @@ class SimScenario:
             dev = VirtualDevice(
                 self.clock, b,
                 on_precheck=lambda hw, tid=tid: self._precheck(tid, hw),
-                on_result=lambda r: self.fw.handle_result(run.run_id, r))
+                on_result=lambda r: self.fw.handle_result(run.run_id, r),
+                boundary=self.boundary)
             self.devices[tid] = dev
         self._dispatch_tick()
 
@@ -156,7 +160,40 @@ class SimScenario:
         return self.leaf.report(status)
 
     def run_until(self, max_time: float = 120.0) -> int:
-        return self.clock.run_until(max_time, self.trace)
+        n = self.clock.run_until(max_time, self.trace)
+        self._final_boundaries()
+        return n
+
+    def _final_boundaries(self) -> None:
+        """终态边界检查：未关闭、卡住、级联异常都必须有反馈。"""
+        if self.run is None:
+            return
+        r = self.fw.get_run(self.run.run_id)
+        if r is None:
+            return
+        if not r.closed:
+            self.boundary.emit("RUN_NOT_CLOSED", "scenario",
+                               {"run_id": r.run_id, "status": r.status.value,
+                                "summary": r.summary},
+                               evidence="模拟结束时切换单仍非终态，任务可能卡住")
+        stuck = [t.task_id for t in r.tasks if t.state not in TaskState.terminal()]
+        if stuck:
+            self.boundary.emit("TASK_STUCK", "scenario",
+                               {"run_id": r.run_id, "tasks": stuck},
+                               evidence="%d 个任务未进入终态" % len(stuck))
+        bad = {n.node_id: n.fw.view_status for n in self.nodes
+               if n.fw.view_status == "DEGRADED"}
+        if bad:
+            self.boundary.emit("CASCADE_DEGRADED", "scenario",
+                               {"views": bad}, evidence="级联视图存在 DEGRADED")
+
+    def boundary_report(self) -> dict:
+        """边界反馈摘要 + 最近 10 条事件，可直接用于断言或日志。"""
+        s = self.boundary.summary()
+        s["recent"] = [{"t": e.t, "kind": e.kind, "severity": e.severity,
+                        "source": e.source, "evidence": e.evidence}
+                       for e in self.boundary.events[-10:]]
+        return s
 
     def closed_run(self) -> Run:
         return self.fw.get_run(self.run.run_id)

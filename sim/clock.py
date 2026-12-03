@@ -18,6 +18,7 @@ class SimClock:
         self._q: list = []
         self._seq = 0
         self.processed = 0
+        self.boundary = None   # 由场景注入，用于"时间上限"边界反馈
 
     def __call__(self) -> float:
         """作为 Framework/Daemon 的 clock 参数直接传入。"""
@@ -46,6 +47,11 @@ class SimClock:
             if trace is not None:
                 trace.append({"t": round(when, 3), "event": name})
             cb(*args, **kwargs)
+        if self._q and self.boundary is not None:
+            self.boundary.emit("CLOCK_LIMIT_REACHED", "clock",
+                               {"max_time": max_time, "pending_events": len(self._q),
+                                "next_event": self._q[0][2]},
+                               evidence="事件队列仍有 %d 个事件未触发" % len(self._q))
         return self.processed
 
     def run_idle(self, max_time: float = 100000.0) -> int:
