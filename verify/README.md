@@ -8,8 +8,9 @@
 - `ota_design_v12.py` — v1.2 可靠性验证：子视图过期、集中审计、守护循环、规则强制入口、类型模板扩展，25 项断言
 - `sim_scenarios.py` — 离散事件模拟（依赖 `sim/` 包）：虚拟设备故障、网络分区恢复、五层级联、多守护幂等，24 项断言
 - `ota_design_v13.py` — v1.3 架构补全：执行器链路、版本集、审批、错误码、通知、租约、热加载、契约校验，33 项断言
+- `sim_infra.py` — 基础设施仿真：MQTT QoS/重连重放、插件路由与故障隔离、配置广播、跨实例租约 CAS，16 项断言
 
-合计 181 项断言全部通过。另有 `tests/` 标准单元测试 15 项（`python -m unittest discover -s tests`）。前两份结果见 `docs/最小闭环验证报告.md`，v1.1 见设计说明第 9 节。
+合计 197 项断言全部通过。另有 `tests/` 标准单元测试 15 项（`python -m unittest discover -s tests`）。前两份结果见 `docs/最小闭环验证报告.md`，v1.1 见设计说明第 9 节。
 
 ## 目的
 
@@ -33,6 +34,7 @@ python ota_design_v11.py   # v1.1 设计验证（在项目根或 verify 目录�
 python ota_design_v12.py   # v1.2 可靠性验证
 python sim_scenarios.py    # 离散事件模拟（虚拟设备 + 网络分区）
 python ota_design_v13.py   # v1.3 架构补全
+python sim_infra.py        # 基础设施仿真（MQTT/插件/广播/CAS）
 ```
 
 ## 运行 C++ 版

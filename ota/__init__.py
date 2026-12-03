@@ -12,6 +12,8 @@ from .executor import CallableRunner, Executor, ScriptRunner
 from .notifier import (AuditNotifier, LoggingNotifier, Notifier, NotifierChain,
                        WebhookNotifier)
 from .version_set import VersionSetService
+from .plugin import DevicePlugin, PluginRegistry
+from .transport import InProcessTransport, Transport
 from .engine import Framework
 from .auditor import AuditLog
 from .storage import Store
@@ -40,5 +42,6 @@ __all__ = [
     "Framework", "AuditLog", "Store", "Daemon", "Executor", "ScriptRunner",
     "CallableRunner", "ErrorCode", "classify", "Notifier", "AuditNotifier",
     "LoggingNotifier", "WebhookNotifier", "NotifierChain", "VersionSetService",
-    "ConfigWatcher",
+    "ConfigWatcher", "DevicePlugin", "PluginRegistry", "Transport",
+    "InProcessTransport",
 ]

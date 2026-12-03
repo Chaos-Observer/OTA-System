@@ -52,6 +52,8 @@ class Store:
                 max_retry INTEGER NOT NULL,
                 current_version TEXT,
                 last_nonce TEXT,
+                claimed_by TEXT NOT NULL DEFAULT '',
+                lease_until REAL NOT NULL DEFAULT 0,
                 data TEXT NOT NULL
             );
             CREATE INDEX IF NOT EXISTS idx_tasks_run ON tasks(run_id);
@@ -65,6 +67,7 @@ class Store:
             """)
             self.conn.commit()
             self._migrate_child_views()
+            self._migrate_task_lease()
 
     def _migrate_child_views(self) -> None:
         """v1.0 旧库升级：child_views 增加 last_seen/stale 列。"""
@@ -74,6 +77,16 @@ class Store:
                 self.conn.execute("ALTER TABLE child_views ADD COLUMN last_seen REAL NOT NULL DEFAULT 0")
             if "stale" not in cols:
                 self.conn.execute("ALTER TABLE child_views ADD COLUMN stale INTEGER NOT NULL DEFAULT 0")
+            self.conn.commit()
+
+    def _migrate_task_lease(self) -> None:
+        """v1.4 旧库升级：tasks 增加租约列。"""
+        with self._lock:
+            cols = {r["name"] for r in self.conn.execute("PRAGMA table_info(tasks)")}
+            if "claimed_by" not in cols:
+                self.conn.execute("ALTER TABLE tasks ADD COLUMN claimed_by TEXT NOT NULL DEFAULT ''")
+            if "lease_until" not in cols:
+                self.conn.execute("ALTER TABLE tasks ADD COLUMN lease_until REAL NOT NULL DEFAULT 0")
             self.conn.commit()
 
     def close(self) -> None:
@@ -132,10 +145,11 @@ class Store:
                 self.conn.execute(
                     """INSERT OR REPLACE INTO tasks
                        (task_id, run_id, device_id, state, attempts, max_retry,
-                        current_version, last_nonce, data)
-                       VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                        current_version, last_nonce, claimed_by, lease_until, data)
+                       VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
                     (t.task_id, run.run_id, t.device_id, t.state.value, t.attempts,
-                     t.max_retry, t.current_version, t.last_nonce, self._dump(t)))
+                     t.max_retry, t.current_version, t.last_nonce,
+                     t.claimed_by, t.lease_until, self._dump(t)))
             self.conn.commit()
 
     def load_run(self, run_id: str) -> Optional[Run]:

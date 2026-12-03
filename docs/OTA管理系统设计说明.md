@@ -614,3 +614,65 @@ dispatchable() → claim_task() → precheck → fetch_artifacts → build_manif
 跨机传输（MQTT/HTTP）、边缘↔设备插件适配、配置变更的跨进程广播、
 数据库级乐观锁（当前租约是进程内锁，多机部署需外部选主或分布式锁）。
 这些不改变领域模型，属于部署层选型。
+
+---
+
+## 14. v1.4 基础设施可仿真化
+
+### 14.1 回答"都可以仿真吗"
+
+可以，但要区分**仿真的粒度**。能仿真的是编排层可观察的行为与时序：消息顺序、QoS 重放、
+插件路由、配置最终一致、租约竞争。不能仿真的是真实串口/CAN 电气特性、真实 MQTT broker
+实现、真实数据库驱动的线程竞争性能——这些必须通过部署层选型与真实环境验证。
+
+要做到可仿真，生产代码必须有可注入的接口，否则仿真只能绕着走。v1.4 抽出三个接口：
+
+| 接口 | 生产默认 | 仿真实现 |
+|---|---|---|
+| `ota/transport.py` Transport | `InProcessTransport`（同进程） | `sim/mqtt.py`（主题/QoS/离线缓存/重连重放） |
+| `ota/plugin.py` DevicePlugin | 无插件时直接脚本调用 | `sim/plugins.py`（串口/CAN/SSH mock） |
+| 任务租约 | `Store` 上的 SQLite CAS | 两个 Framework 实例共享同一数据库竞争 |
+
+### 14.2 MQTT 仿真语义
+
+基于 `sim/network` 的延迟与分区，仿真客户端↔broker↔订阅者两段链路：
+
+- QoS0：分区即丢，不缓存
+- QoS1：链路发送失败时缓存，重连后重放；重复投递由上层 `batch_hash` 幂等吸收
+- 订阅表由所有客户端共享（模拟 broker），否则发布者看不到订阅者——这是仿真层自身
+  暴露并修正的问题
+
+`Daemon` 提供 transport 时审计批次经 `publish(topic, batch, qos=1)` 发送；
+未提供时保持 v1.2 的同进程直调行为。
+
+### 14.3 插件仿真语义
+
+插件只做两件事：`probe()` 探测设备身份、`translate()` 把协议回传翻译成统一结构。
+`PluginRegistry` 按 `type_id` 路由。`Executor` 在 precheck 时可用插件覆盖 hw_model，
+在每个入口回传后调用翻译；翻译异常被转成 `PLUGIN_ERROR` 任务失败，不摧毁执行器。
+mock 插件验证了串口 ACK 文本到 SUCCESS 的翻译、三类设备的路由、故障隔离。
+
+### 14.4 配置广播仿真
+
+每个节点独立运行 `ConfigWatcher` 计算内容指纹，变更时经传输层广播
+`ota/config/change`（QoS1）。分区期间广播丢失并缓存，恢复后重放；
+接收方只记录来源不是自己的事件，验证传播与最终一致。
+
+### 14.5 租约升级为数据库 CAS
+
+v1.3 的租约依赖进程内锁，多机部署不成立。v1.4 改为 SQLite 条件更新：
+
+```
+UPDATE tasks SET claimed_by=?, lease_until=?
+WHERE task_id=? AND state='PENDING'
+  AND (claimed_by='' OR claimed_by=? OR lease_until<=?)
+```
+
+`rowcount=0` 表示未领取成功。两个 Framework 实例共享同一数据库时实测：
+同一任务只有一个实例领到，不同任务可分别领取，租约过期后另一实例可接管（崩溃恢复）。
+旧库缺列时自动补 `claimed_by/lease_until`。
+
+### 14.6 边界
+
+仿真验证的是"逻辑与时序正确"，不验证 MQTT broker 的实际吞吐、串口波特率、
+SQLite 在真实并发压力下的锁竞争表现。这些属于部署验收。

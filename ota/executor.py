@@ -8,6 +8,7 @@
 from typing import Callable, Dict, List, Optional, Tuple
 
 from .models import Instance, Run, RuleTemplate, ScriptResult, TypeTemplate, VersionArchive
+from .plugin import PluginRegistry
 from .scripts import build_context, invoke_script, parse_result
 from .engine import Framework
 
@@ -50,12 +51,14 @@ class Executor:
       lease_ttl_sec  - 任务租约时长
       type_template  - 可选，用于从前置条件推导 allowed_models
       rules          - 可选元规则模板，用于回传契约校验
+      plugins        - 可选插件注册表，按 type_id 路由设备协议适配
     """
 
     def __init__(self, fw: Framework, script_dir: str = "", runner=None,
                  owner: str = "executor-1", lease_ttl_sec: float = 60.0,
                  type_template: Optional[TypeTemplate] = None,
-                 rules: Optional[RuleTemplate] = None):
+                 rules: Optional[RuleTemplate] = None,
+                 plugins: Optional[PluginRegistry] = None):
         self.fw = fw
         self.script_dir = script_dir
         self.runner = runner or ScriptRunner()
@@ -63,6 +66,7 @@ class Executor:
         self.lease_ttl_sec = lease_ttl_sec
         self.type_template = type_template
         self.rules = rules
+        self.plugins = plugins
         self.executed: List[dict] = []
 
     def execute_ready(self, run_id: Optional[str] = None) -> List[dict]:
@@ -100,9 +104,17 @@ class Executor:
             "device_scope": [t.device_id for t in run.tasks if t.task_id == tid],
         }
         ctx = build_context(run, tid, inst, archive, manifest)
+        plugin = self.plugins.for_type(inst.type_id) if self.plugins else None
 
-        # 1) precheck：脚本读硬件型号并回传
+        # 1) precheck：脚本读硬件型号并回传；插件可覆盖探测结果
         pre = self.runner.run(script_dir, "precheck", dict(ctx), timeout)
+        if plugin:
+            try:
+                probe = plugin.probe(dict(ctx))
+                if probe.get("hw_model"):
+                    pre["hw_model"] = probe["hw_model"]
+            except Exception:
+                pre.setdefault("hw_model", inst.device_type)
         hw = pre.get("hw_model", inst.device_type)
         allowed = ((archive.compatibility or {}).get("hardware_models", []) if archive else [])
         if not allowed and self.type_template:
@@ -116,6 +128,12 @@ class Executor:
         # 2) 过程阶段：强制标记为 RUNNING 进度帧，终态由 self_accept 决定
         for entry, stage, progress in STAGE_ENTRIES:
             raw = self.runner.run(script_dir, entry, dict(ctx), timeout)
+            if plugin:
+                try:
+                    raw = plugin.translate(entry, raw)
+                except Exception:
+                    raw = {"task_id": tid, "status": "FAILED", "error_code": "PLUGIN_ERROR",
+                           "timestamp": raw.get("timestamp", ""), "nonce": raw.get("nonce", "")}
             r = parse_result(raw, self.rules)
             r.stage = stage
             r.progress = progress if r.progress < 0 else r.progress
@@ -129,6 +147,12 @@ class Executor:
 
         # 3) 自验收：唯一的终态来源
         raw = self.runner.run(script_dir, FINAL_ENTRY, dict(ctx), timeout)
+        if plugin:
+            try:
+                raw = plugin.translate(FINAL_ENTRY, raw)
+            except Exception:
+                raw = {"task_id": tid, "status": "FAILED", "error_code": "PLUGIN_ERROR",
+                       "timestamp": raw.get("timestamp", ""), "nonce": raw.get("nonce", "")}
         r = parse_result(raw, self.rules)
         accepted, msg = self.fw.handle_result(run.run_id, r)
         if r.status == "FAILED":

@@ -611,34 +611,45 @@ class Framework:
     def claim_task(self, run_id: str, task_id: str, owner: str,
                    ttl_sec: float = 60.0) -> bool:
         """原子领取任务（进程内锁 + 租约过期）。返回是否领取成功。"""
+        now = self.clock()
         with self.store._lock:
+            # 数据库级 CAS：跨进程也互斥（不再只靠进程内锁）。
+            # 条件：任务 PENDING 且租约为空 / 自己持有 / 已过期。
+            cur = self.store.conn.execute(
+                """UPDATE tasks SET claimed_by=?, lease_until=?
+                   WHERE task_id=? AND state='PENDING'
+                     AND (claimed_by='' OR claimed_by=? OR lease_until<=?)""",
+                (owner, now + ttl_sec, task_id, owner, now))
+            if cur.rowcount == 0:
+                return False
             run = self.store.load_run(run_id)
             if run is None:
                 return False
             task = next((t for t in run.tasks if t.task_id == task_id), None)
-            if task is None or task.state != TaskState.PENDING:
-                return False
-            now = self.clock()
-            if task.claimed_by and task.claimed_by != owner and task.lease_until > now:
+            if task is None:
                 return False
             task.claimed_by = owner
             task.lease_until = now + ttl_sec
-            self.store.save_run(run)
+            self.store.save_run(run)   # 同时提交 CAS 与数据 JSON
             self._audit("task_claimed", owner, {
                 "run_id": run_id, "task_id": task_id, "ttl_sec": ttl_sec})
             return True
 
     def release_task(self, run_id: str, task_id: str, owner: str) -> bool:
-        run = self.store.load_run(run_id)
-        if run is None:
-            return False
-        task = next((t for t in run.tasks if t.task_id == task_id), None)
-        if task is None or task.claimed_by != owner:
-            return False
-        task.claimed_by, task.lease_until = "", 0.0
-        self.store.save_run(run)
-        self._audit("task_released", owner, {"run_id": run_id, "task_id": task_id})
-        return True
+        with self.store._lock:
+            cur = self.store.conn.execute(
+                "UPDATE tasks SET claimed_by='', lease_until=0 WHERE task_id=? AND claimed_by=?",
+                (task_id, owner))
+            if cur.rowcount == 0:
+                return False
+            run = self.store.load_run(run_id)
+            if run:
+                task = next((t for t in run.tasks if t.task_id == task_id), None)
+                if task:
+                    task.claimed_by, task.lease_until = "", 0.0
+                    self.store.save_run(run)
+            self._audit("task_released", owner, {"run_id": run_id, "task_id": task_id})
+            return True
 
     # ---------------- 版本集服务（v1.3） ----------------
     def resolve_version(self, version_set_id: str, policy: str = "latest",

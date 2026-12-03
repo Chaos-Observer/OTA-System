@@ -43,9 +43,10 @@ python verify/ota_design_v11.py   # 51 项：执行语义
 python verify/ota_design_v12.py   # v1.2 可靠性
 python verify/sim_scenarios.py    # 离散事件模拟：设备故障/网络分区/五层级联
 python verify/ota_design_v13.py   # v1.3：执行器/版本集/审批/租约/热加载
+python verify/sim_infra.py        # 基础设施仿真：MQTT/插件/广播/租约 CAS
 ```
 
-合计 181 项断言，全部以实测状态/审计事件为证据。
+合计 197 项断言，全部以实测状态/审计事件为证据。
 
 ## 文档
 

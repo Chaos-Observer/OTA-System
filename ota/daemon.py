@@ -21,6 +21,7 @@ from typing import Dict, Optional
 
 from .auditor import batch_digest
 from .engine import Framework
+from .transport import Transport
 
 
 def _now() -> str:
@@ -38,12 +39,14 @@ class Daemon:
       audit_batch_size  - 单次最多上传事件数（0 = 不限）
       executor          - 可选执行器；提供时每轮驱动脚本执行链路
       config_watcher    - 可选配置监视器，变更时回调 on_config_change
+      transport         - 可选传输层；提供时审计批次经 publish 发送
     """
 
     def __init__(self, fw: Framework, upper: Optional[Framework] = None,
                  interval: float = 5.0, cursor_path: str = "",
                  audit_batch_size: int = 0, executor=None,
-                 config_watcher=None, on_config_change=None):
+                 config_watcher=None, on_config_change=None,
+                 transport: Transport = None, audit_topic: str = "ota/audit"):
         self.fw = fw
         self.upper = upper
         self.interval = max(0.1, float(interval))
@@ -52,6 +55,8 @@ class Daemon:
         self.executor = executor
         self.config_watcher = config_watcher
         self.on_config_change = on_config_change
+        self.transport = transport
+        self.audit_topic = audit_topic
         self.cursor = self._load_cursor()
         self.rounds = 0
 
@@ -85,6 +90,9 @@ class Daemon:
                 "events": events, "batch_hash": batch_digest(events),
                 "next_index": self.cursor + len(events), "count": len(events),
             }
+        if self.transport is not None:
+            sent = self.transport.publish(self.audit_topic, batch, qos=1)
+            return sent, "transport:%s" % ("sent" if sent else "offline_queued")
         ok, msg = self.upper.import_audit_batch(batch, actor="daemon")
         if ok:
             self.cursor = batch["next_index"]
