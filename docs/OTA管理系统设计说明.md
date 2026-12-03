@@ -538,3 +538,79 @@ CRITICAL 边界组合。
 `late_result_dropped`、`child_view_stale`、`run_aborted`）、视图状态（DEGRADED）、
 切换单汇总（wait_confirm / cancelled / closed）。模拟层的边界反馈与这些通道一一对应，
 便于把模拟发现的问题映射到生产可观察信号。
+
+---
+
+## 13. v1.3 架构补全：从"对象声明"到"行为闭环"
+
+### 13.1 审查结论
+
+对生产包做逐模块审查，把承诺与实现分成三类：
+
+- **已实现**：实例锁定、建单四项校验、任务状态机、终态拒收、幂等、灰度波次、超时、
+  回退、级联、审计链、持久化、守护循环
+- **部分实现**：版本集（只有对象与存储，缺行为）、签名（只校验元数据）、
+  回传契约（只解析不校验）、标签选择器（只存不用）
+- **完全缺失**：执行器、审批流、版本集六项功能中的四项、错误码目录、通知通道、
+  插件/协议适配、MQTT 传输、配置热加载、多实例选主
+
+其中**最关键的架构缺口**是执行链路断在 `dispatchable()` 之后：框架能回答"谁可以启动"，
+但 `build_context()` / `invoke_script()` 在仓库里没有任何调用者，完整闭环只能靠人工串
+三条命令，或在非生产的模拟层里实现。
+
+### 13.2 执行器（`ota/executor.py`）
+
+执行器是框架与脚本集之间的标准执行环节，不进入领域模型：
+
+```
+dispatchable() → claim_task() → precheck → fetch_artifacts → build_manifest
+              → apply_update → self_accept → handle_result → release_task()
+```
+
+- 三个过程入口的结果**强制标记为 RUNNING 进度帧**，只有 `self_accept` 能产生终态；
+  避免中间入口提前报 SUCCESS 导致自验收被绕过
+- 失败时调用 `handle_failure` 入口给脚本清理机会
+- `ScriptRef.script_dir` 提供脚本定位；`ScriptRunner` 默认走 stdin/stdout JSON 协议，
+  `CallableRunner` 可注入用于验证与模拟
+- 守护循环提供 executor 时，每轮自动执行可调度任务（CLI `serve --script-dir`）
+
+### 13.3 版本集六项功能落地
+
+`ota/version_set.py` 让 VersionSet 从数据结构变成服务：
+
+| 功能 | 实现 |
+|---|---|
+| 版本登记排序 | `versions()` 按语义版本升序 |
+| 目标版本解析 | `resolve()` 支持 latest / exact，可按设备类型过滤 |
+| 兼容性矩阵 | `check_compatibility()` 交叉校验版本档、实例设备类型、类型模板前置条件 |
+| 依赖基线 | `check_dependencies()` 校验 `<type>@<version>` 依赖已发布 |
+| 生命周期 GC | `gc()` 保留最近 N 个与保护版本，其余回收 |
+| 哈希绑定 | 仍在 `create_run()`：目标哈希与版本档 manifest 一致 |
+
+**安全版本号**：`check_security_version()` 阻止安全版本倒退，比语义版本更严格；
+人工回退单（`kind=rollback`）豁免，因为回退本来就是显式例外。
+
+### 13.4 审批、错误码与通知
+
+- **审批门禁**：`Strategy.require_approval` / `approval_level`；切换单 `approval_state`
+  为 PENDING 时 `dispatchable()` 返回空；`approve_run()` 校验级别、`reject_run()` 永久阻止执行
+- **错误码目录**：`ota/errors.py` 把框架内判定收敛为 `E0000–E9999` 稳定编码，
+  每个码声明严重级别和是否可重试；脚本自由字符串原样保留但可归类
+- **通知抽象**：`ota/notifier.py` 提供审计（默认）、日志、Webhook 三种通道与组合器；
+  引擎在告警/中止时调用 `notify()`，单通道失败不影响其他通道
+
+### 13.5 多执行器互斥与热加载
+
+- **任务租约**：`claim_task()` 在进程内锁下领取任务并记录持有者与到期时间；
+  未过期时其他执行器领取失败，过期后可重新领取；`release_task()` 释放
+- **配置热加载**：`ConfigWatcher` 对配置文件算内容指纹，`Daemon` 每轮检测变更；
+  CLI `reload` 重新校验并注册实例，**执行期锁定的实例自动跳过**
+- **规则驱动校验**：`validate_result()` 按元规则模板检查回传必填字段与状态枚举
+  （过程帧不要求自验收字段）；`transition_valid()` 让状态迁移表可被校验；
+  CLI `status` 现在显示 `log_ref`、审批状态与租约持有者
+
+### 13.6 仍需在真实环境落地的部分
+
+跨机传输（MQTT/HTTP）、边缘↔设备插件适配、配置变更的跨进程广播、
+数据库级乐观锁（当前租约是进程内锁，多机部署需外部选主或分布式锁）。
+这些不改变领域模型，属于部署层选型。

@@ -107,6 +107,14 @@ class Store:
                 (arc.version_set_id, arc.version, self._dump(arc)))
             self.conn.commit()
 
+    def delete_archive(self, version_set_id: str, version: str) -> bool:
+        with self._lock:
+            cur = self.conn.execute(
+                "DELETE FROM archives WHERE version_set_id=? AND version=?",
+                (version_set_id, version))
+            self.conn.commit()
+            return cur.rowcount > 0
+
     def load_archive(self, version_set_id: str, version: str) -> Optional[VersionArchive]:
         with self._lock:
             row = self.conn.execute(

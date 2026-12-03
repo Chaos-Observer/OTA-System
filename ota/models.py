@@ -111,6 +111,7 @@ class ScriptRef:
     script_version: str
     script_hash: str
     source: str = "ops_maintained"  # 运维独立维护，不经档上传接口
+    script_dir: str = ""            # 执行器定位脚本目录（相对项目根或绝对路径）
 
 
 @dataclass
@@ -121,6 +122,8 @@ class Strategy:
     concurrency: int = 0  # 0 = 全并发
     allow_downgrade: bool = False
     rollback_mode: str = "manual_confirm"
+    require_approval: bool = False   # 切换单是否需要审批才能执行
+    approval_level: int = 1          # 需要的审批级别
     default_rollout_mode: str = "all"  # 可选增强：all/canary/staged
 
 
@@ -163,6 +166,8 @@ class DeviceTask:
     confirmed: bool = False
     last_ts: str = ""        # v1.1：最近一次被接受的回传时间戳，旧帧拒收
     updated_at: float = 0.0  # v1.1：框架时钟（epoch 秒），用于超时判定
+    claimed_by: str = ""     # v1.3：执行器租约持有者
+    lease_until: float = 0.0  # 租约到期时间（框架时钟）
     stage: str = ""
     progress: int = -1
 
@@ -195,6 +200,9 @@ class Run:
     kind: str = "switch"     # v1.1：switch / rollback（回退切换单豁免 allow_downgrade）
     closed: bool = False     # v1.1：全部任务进入终态才关闭；关闭才解锁实例
     rollback_of: str = ""    # v1.1：回退单指向被回退的切换单
+    approval_state: str = "APPROVED"  # APPROVED / PENDING / REJECTED
+    approver: str = ""
+    approval_level: int = 0
     waves_done: int = 0      # v1.1：已完成并通过评估的灰度波次数
 
 

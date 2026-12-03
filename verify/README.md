@@ -7,8 +7,9 @@
 - `ota_design_v11.py` — v1.1 设计验证（直接验证 `ota/` 生产包），G1–G12 语义缺口 + 灰度/并发/中止/续跑/兼容，51 项断言
 - `ota_design_v12.py` — v1.2 可靠性验证：子视图过期、集中审计、守护循环、规则强制入口、类型模板扩展，25 项断言
 - `sim_scenarios.py` — 离散事件模拟（依赖 `sim/` 包）：虚拟设备故障、网络分区恢复、五层级联、多守护幂等，24 项断言
+- `ota_design_v13.py` — v1.3 架构补全：执行器链路、版本集、审批、错误码、通知、租约、热加载、契约校验，33 项断言
 
-合计 148 项断言全部通过。另有 `tests/` 标准单元测试 15 项（`python -m unittest discover -s tests`）。前两份结果见 `docs/最小闭环验证报告.md`，v1.1 见设计说明第 9 节。
+合计 181 项断言全部通过。另有 `tests/` 标准单元测试 15 项（`python -m unittest discover -s tests`）。前两份结果见 `docs/最小闭环验证报告.md`，v1.1 见设计说明第 9 节。
 
 ## 目的
 
@@ -31,6 +32,7 @@ python ota_edge.py s7      # 单个边界场景
 python ota_design_v11.py   # v1.1 设计验证（在项目根或 verify 目录均可运行）
 python ota_design_v12.py   # v1.2 可靠性验证
 python sim_scenarios.py    # 离散事件模拟（虚拟设备 + 网络分区）
+python ota_design_v13.py   # v1.3 架构补全
 ```
 
 ## 运行 C++ 版

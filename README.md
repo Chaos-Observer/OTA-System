@@ -14,6 +14,8 @@ python -m ota.cli run --instance inst-robot-mcu-v2 --operator ops --version 2.0.
 python -m ota.cli dispatch --run <RUN_ID>          # 当前可启动的设备
 python -m ota.cli precheck --run <RUN_ID> --task <TASK_ID> --hw-model robot-mcu-v2 --allowed robot-mcu-v2
 python -m ota.cli report --run <RUN_ID> --result-file result.json
+python -m ota.cli execute --run <RUN_ID> --script-dir /path/to/scripts   # 自动执行可调度任务
+python -m ota.cli approve --run <RUN_ID> --operator boss --level 2       # 需审批时
 python -m ota.cli status --run <RUN_ID>
 python -m ota.cli serve --interval 5 --stale-after 120 --upper-level 1   # 常驻编排
 ```
@@ -24,7 +26,7 @@ python -m ota.cli serve --interval 5 --stale-after 120 --upper-level 1   # 常�
 
 | 目录 | 内容 |
 |---|---|
-| `ota/` | 框架包：模型、规则校验、SQLite 存储、审计链、引擎、脚本接口、CLI、守护循环 |
+| `ota/` | 框架包：模型、规则校验、SQLite 存储、审计链、引擎、执行器、版本集、审批、租约、通知、CLI、守护循环 |
 | `config/` | 元规则模板、类型模板、实例配置、版本档 manifest |
 | `sim/` | 离散事件模拟层：虚拟时钟、虚拟设备、分区网络、级联节点、场景运行器 |
 | `verify/` | 可复现验证程序（闭环、边界、v1.1 设计、v1.2 可靠性、离散事件模拟） |
@@ -40,9 +42,10 @@ python verify/ota_edge.py         # 29 项：边界
 python verify/ota_design_v11.py   # 51 项：执行语义
 python verify/ota_design_v12.py   # v1.2 可靠性
 python verify/sim_scenarios.py    # 离散事件模拟：设备故障/网络分区/五层级联
+python verify/ota_design_v13.py   # v1.3：执行器/版本集/审批/租约/热加载
 ```
 
-合计 148 项断言，全部以实测状态/审计事件为证据。
+合计 181 项断言，全部以实测状态/审计事件为证据。
 
 ## 文档
 

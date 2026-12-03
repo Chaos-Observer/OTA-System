@@ -23,6 +23,9 @@ from datetime import datetime, timezone
 from typing import Callable, Dict, List, Optional, Tuple
 
 from .auditor import AuditLog, batch_digest
+from .errors import ErrorCode, classify
+from .notifier import AuditNotifier, Notifier
+from .version_set import VersionSetService
 from .models import (
     AuditEvent, DeviceTask, Instance, Rollout, Run, RunStatus,
     ScriptResult, TaskState, VersionArchive,
@@ -55,7 +58,8 @@ class Framework:
 
     def __init__(self, level: int, store: Store, audit: AuditLog,
                  node_id: str = "", clock: Callable[[], float] = time.time,
-                 stale_after: float = 0.0):
+                 stale_after: float = 0.0,
+                 notifier: Optional[Notifier] = None):
         self.level = level
         self.store = store
         self.audit = audit
@@ -65,6 +69,8 @@ class Framework:
         self.view_status: str = "UNKNOWN"
         self.degraded_reports: int = 0
         self.stale_after: float = stale_after  # v1.2：子节点心跳过期阈值
+        self.versions = VersionSetService(store)   # v1.3：版本集六项能力
+        self.notifier = notifier or AuditNotifier()
 
     # ---------------- 实例与版本档 ----------------
     def register_instance(self, inst: Instance) -> None:
@@ -127,6 +133,13 @@ class Framework:
                              (target_hash, arc.manifest_hash))
 
         from_version = inst.target_version_ptr.version
+        # v1.3：版本集策略校验（兼容性矩阵 / 依赖基线 / 安全版本号）
+        problems = self.versions.check_compatibility(arc, inst)
+        problems += self.versions.check_dependencies(arc)
+        if kind != "rollback":   # 人工确认的回退单豁免安全版本号门禁
+            problems += self.versions.check_security_version(arc, from_version)
+        if problems:
+            raise ValueError("; ".join(problems))
         upgrade = _parse_ver(target_version) >= _parse_ver(from_version)
         direction = "upgrade" if upgrade else "downgrade"
         if not upgrade and kind != "rollback" and not inst.strategy.allow_downgrade:
@@ -155,6 +168,8 @@ class Framework:
             rollout=rollout or Rollout(mode=inst.strategy.default_rollout_mode),
             kind=kind,
             rollback_of=rollback_of,
+            approval_state="PENDING" if inst.strategy.require_approval else "APPROVED",
+            approval_level=inst.strategy.approval_level,
         )
         now = self.clock()
         for i, device_id in enumerate(members, 1):
@@ -229,6 +244,8 @@ class Framework:
         """当前允许启动（可执行 precheck）的任务：本波次内 PENDING，且受并发上限约束。"""
         run = self.store.load_run(run_id)
         if run is None or run.closed or run.status == RunStatus.ABORTED:
+            return []
+        if run.approval_state != "APPROVED":  # v1.3：审批门禁
             return []
         inst = self.store.load_instance(run.instance_id)
         limit = inst.strategy.concurrency if inst else 0
@@ -385,7 +402,11 @@ class Framework:
         self._audit("wait_confirm", "framework", {
             "run_id": run.run_id, "task_id": task.task_id, "reason": reason})
         self._audit("alert_raised", "framework", {
-            "run_id": run.run_id, "task_id": task.task_id, "channel": "external_im"})
+            "run_id": run.run_id, "task_id": task.task_id, "channel": "external_im",
+            "error_code": reason})
+        self.notifier.notify({"event_type": "wait_confirm", "run_id": run.run_id,
+                              "task_id": task.task_id, "reason": reason,
+                              "severity": classify(reason).severity})
 
     # ---------------- 超时 ----------------
     def tick(self) -> List[str]:
@@ -458,6 +479,8 @@ class Framework:
         run.status = RunStatus.ABORTED
         self._audit("run_aborted", "framework", {
             "run_id": run.run_id, "reason": reason, "cancelled": cancelled})
+        self.notifier.notify({"event_type": "run_aborted", "run_id": run.run_id,
+                              "reason": reason, "cancelled": cancelled})
 
     def abort_run(self, run_id: str, operator: str) -> Run:
         """人工中止：未启动任务取消，在途任务继续到终态后关闭。"""
@@ -552,6 +575,85 @@ class Framework:
             "from_run": run_id, "to_run": new_run.run_id,
             "target_version": run.from_version})
         return new_run
+
+    # ---------------- 审批门禁（v1.3） ----------------
+    def approve_run(self, run_id: str, operator: str, level: int = 1) -> Run:
+        """批准切换单。级别不足拒绝；批准后任务才可被调度。"""
+        run = self.store.load_run(run_id)
+        if run is None:
+            raise ValueError("切换单不存在: " + run_id)
+        if run.approval_state == "REJECTED":
+            raise ValueError("切换单已被拒绝: " + run_id)
+        if level < run.approval_level:
+            raise ValueError("审批级别不足: %d < %d" % (level, run.approval_level))
+        run.approval_state = "APPROVED"
+        run.approver = operator
+        self.store.save_run(run)
+        self._audit("run_approved", operator, {
+            "run_id": run_id, "level": level, "required": run.approval_level})
+        return run
+
+    def reject_run(self, run_id: str, operator: str, reason: str = "") -> Run:
+        """拒绝切换单：不产生任何设备任务执行。"""
+        run = self.store.load_run(run_id)
+        if run is None:
+            raise ValueError("切换单不存在: " + run_id)
+        if run.approval_state == "APPROVED" and run.tasks and                 any(t.state != TaskState.PENDING for t in run.tasks):
+            raise ValueError("切换单已执行，不能拒绝: " + run_id)
+        run.approval_state = "REJECTED"
+        run.approver = operator
+        self.store.save_run(run)
+        self._audit("run_rejected", operator, {
+            "run_id": run_id, "reason": reason})
+        return run
+
+    # ---------------- 任务租约（v1.3：多执行器互斥） ----------------
+    def claim_task(self, run_id: str, task_id: str, owner: str,
+                   ttl_sec: float = 60.0) -> bool:
+        """原子领取任务（进程内锁 + 租约过期）。返回是否领取成功。"""
+        with self.store._lock:
+            run = self.store.load_run(run_id)
+            if run is None:
+                return False
+            task = next((t for t in run.tasks if t.task_id == task_id), None)
+            if task is None or task.state != TaskState.PENDING:
+                return False
+            now = self.clock()
+            if task.claimed_by and task.claimed_by != owner and task.lease_until > now:
+                return False
+            task.claimed_by = owner
+            task.lease_until = now + ttl_sec
+            self.store.save_run(run)
+            self._audit("task_claimed", owner, {
+                "run_id": run_id, "task_id": task_id, "ttl_sec": ttl_sec})
+            return True
+
+    def release_task(self, run_id: str, task_id: str, owner: str) -> bool:
+        run = self.store.load_run(run_id)
+        if run is None:
+            return False
+        task = next((t for t in run.tasks if t.task_id == task_id), None)
+        if task is None or task.claimed_by != owner:
+            return False
+        task.claimed_by, task.lease_until = "", 0.0
+        self.store.save_run(run)
+        self._audit("task_released", owner, {"run_id": run_id, "task_id": task_id})
+        return True
+
+    # ---------------- 版本集服务（v1.3） ----------------
+    def resolve_version(self, version_set_id: str, policy: str = "latest",
+                        version: str = "", device_type: str = ""):
+        return self.versions.resolve(version_set_id, policy, version, device_type)
+
+    def list_versions(self, version_set_id: str):
+        return self.versions.versions(version_set_id)
+
+    def gc_versions(self, version_set_id: str, retain: int = 5,
+                    protect: Optional[List[str]] = None) -> List[str]:
+        removed = self.versions.gc(version_set_id, retain, protect)
+        self._audit("versions_gc", "operator", {
+            "version_set": version_set_id, "retain": retain, "removed": removed})
+        return removed
 
     # ---------------- 级联上报 ----------------
     def report_up(self, upper: "Framework", aggregate: Optional[str] = None) -> None:

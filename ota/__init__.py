@@ -5,7 +5,13 @@
 脚本集由运维独立维护，框架只通过引用调用，不解析脚本内容。
 """
 
+from .config_watch import ConfigWatcher
 from .daemon import Daemon
+from .errors import ErrorCode, ErrorInfo, classify
+from .executor import CallableRunner, Executor, ScriptRunner
+from .notifier import (AuditNotifier, LoggingNotifier, Notifier, NotifierChain,
+                       WebhookNotifier)
+from .version_set import VersionSetService
 from .engine import Framework
 from .auditor import AuditLog
 from .storage import Store
@@ -31,5 +37,8 @@ __all__ = [
     "AuditEvent", "DeviceSelector", "DeviceTask", "Instance", "Rollout",
     "RuleTemplate", "Run", "RunStatus", "ScriptRef", "ScriptResult",
     "Strategy", "TaskState", "TypeTemplate", "VersionArchive", "VersionSet",
-    "Framework", "AuditLog", "Store", "Daemon",
+    "Framework", "AuditLog", "Store", "Daemon", "Executor", "ScriptRunner",
+    "CallableRunner", "ErrorCode", "classify", "Notifier", "AuditNotifier",
+    "LoggingNotifier", "WebhookNotifier", "NotifierChain", "VersionSetService",
+    "ConfigWatcher",
 ]

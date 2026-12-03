@@ -17,6 +17,10 @@
   audit-export      导出审计批次到文件
   audit-import      导入下级审计批次
   serve             启动常驻编排守护循环
+  execute           执行一次可调度任务（调度→脚本→回传）
+  approve/reject    审批切换单
+  resolve/gc-versions   版本集解析与回收
+  reload            热加载配置（锁定的实例跳过）
 
 用法见 python -m ota.cli --help
 """
@@ -171,7 +175,12 @@ def _read_result(args) -> dict:
 def cmd_report(args) -> int:
     fw = make_framework()
     raw = _read_result(args)
-    result = parse_result(raw)
+    rules = load_rule_template(os.path.join(CONFIG_ROOT, "rules.schema.yaml"))
+    try:
+        result = parse_result(raw, rules)
+    except ValueError as e:
+        print("回传契约校验失败: " + str(e))
+        return 1
     accepted, msg = fw.handle_result(args.run, result)
     print("回传 %s: %s" % (result.task_id, msg))
     run = fw.get_run(args.run)
@@ -204,13 +213,15 @@ def cmd_status(args) -> int:
     print("切换单 %s" % run.run_id)
     print("  实例=%s 操作者=%s 方向=%s" %
           (run.instance_id, run.operator, run.direction))
-    print("  类型=%s 目标版本=%s 来源版本=%s 状态=%s 已关闭=%s" %
-          (run.kind, run.target_version, run.from_version, run.status.value, run.closed))
+    print("  类型=%s 目标版本=%s 来源版本=%s 状态=%s 已关闭=%s 审批=%s" %
+          (run.kind, run.target_version, run.from_version, run.status.value,
+           run.closed, run.approval_state))
     print("  汇总=%s" % json.dumps(run.summary, ensure_ascii=False))
     for t in run.tasks:
-        print("    %s %s state=%s attempts=%d precheck=%s stage=%s progress=%s err=%s" %
+        print("    %s %s state=%s attempts=%d precheck=%s stage=%s progress=%s err=%s log=%s claim=%s" %
               (t.task_id, t.device_id, t.state.value, t.attempts, t.precheck_passed,
-               t.stage or "-", t.progress, t.error_code or "-"))
+               t.stage or "-", t.progress, t.error_code or "-", t.log_ref or "-",
+               t.claimed_by or "-"))
     return 0
 
 
@@ -282,6 +293,93 @@ def cmd_audit_import(args) -> int:
     return 0 if ok else 1
 
 
+def cmd_execute(args) -> int:
+    from .executor import Executor
+    fw = make_framework()
+    ex = Executor(fw, script_dir=args.script_dir, owner=args.owner)
+    records = ex.execute_ready(args.run)
+    print("执行任务 %d 项" % len(records))
+    for r in records:
+        print("  %s -> %s %s" % (r.get("task_id"), r.get("result"),
+                              r.get("error_code", "")))
+    return 0
+
+
+def cmd_approve(args) -> int:
+    fw = make_framework()
+    try:
+        run = fw.approve_run(args.run, args.operator, args.level)
+    except ValueError as e:
+        print("批准失败: " + str(e))
+        return 1
+    print("切换单 %s 已批准（审批人=%s 级别=%d）" %
+          (run.run_id, run.approver, args.level))
+    return 0
+
+
+def cmd_reject(args) -> int:
+    fw = make_framework()
+    try:
+        run = fw.reject_run(args.run, args.operator, args.reason)
+    except ValueError as e:
+        print("拒绝失败: " + str(e))
+        return 1
+    print("切换单 %s 已拒绝" % run.run_id)
+    return 0
+
+
+def cmd_resolve(args) -> int:
+    fw = make_framework()
+    arc = fw.resolve_version(args.version_set, args.policy, args.version or "",
+                             args.device_type)
+    if arc is None:
+        print("未找到匹配版本档")
+        return 1
+    print("解析结果: %s %s（hash=%s 安全版本=%d）" %
+          (arc.version_set_id, arc.version, arc.manifest_hash, arc.security_version))
+    return 0
+
+
+def cmd_gc_versions(args) -> int:
+    fw = make_framework()
+    removed = fw.gc_versions(args.version_set, args.retain,
+                             [v for v in args.protect.split(",") if v])
+    print("已回收版本档 %d 个: %s" % (len(removed), " ".join(removed) or "-"))
+    return 0
+
+
+def cmd_reload(args) -> int:
+    from .config_watch import ConfigWatcher
+    from .rules import config_paths
+    fw = make_framework()
+    watcher = ConfigWatcher(config_paths(CONFIG_ROOT))
+    changed = watcher.changed()
+    if not changed:
+        print("配置无变更")
+        return 0
+    rules = load_rule_template(os.path.join(CONFIG_ROOT, "rules.schema.yaml"))
+    tdir = os.path.join(CONFIG_ROOT, "types")
+    idir = os.path.join(CONFIG_ROOT, "instances")
+    n = 0
+    for fn in sorted(os.listdir(idir)):
+        if not fn.endswith(".yaml"):
+            continue
+        inst = load_instance(os.path.join(idir, fn))
+        old = fw.store.load_instance(inst.instance_id)
+        if old and old.locked_by:
+            print("  跳过锁定实例 %s（%s）" % (inst.instance_id, old.locked_by))
+            continue
+        tt = load_type_template(os.path.join(tdir, inst.type_id + ".yaml"))
+        errs = validate_instance(inst, tt, rules)
+        if errs:
+            print("  校验失败 %s: %s" % (inst.instance_id, "; ".join(errs)))
+            continue
+        fw.register_instance(inst)
+        n += 1
+    print("配置变更 %d 个文件，重载实例 %d 个" % (len(changed), n))
+    return 0
+
+
 def cmd_serve(args) -> int:
     from .daemon import Daemon
     fw = make_framework(args.level, args.node, stale_after=args.stale_after)
@@ -290,9 +388,20 @@ def cmd_serve(args) -> int:
         upper = make_framework(args.upper_level, state_root=args.upper_state)
         print("审计上报目标：本级 L%d -> 上级 L%d（%s）" %
               (args.level, args.upper_level, args.upper_state))
+    from .config_watch import ConfigWatcher
+    from .rules import config_paths
+    from .rules import load_rule_template as _lrt
+    watcher = ConfigWatcher(config_paths(CONFIG_ROOT)) if args.watch_config else None
+    executor = None
+    if args.script_dir:
+        from .executor import Executor
+        executor = Executor(fw, script_dir=args.script_dir,
+                            owner=args.node or "executor-1",
+                            rules=_lrt(os.path.join(CONFIG_ROOT, "rules.schema.yaml")))
     d = Daemon(fw, upper, interval=args.interval,
                cursor_path=os.path.join(STATE_ROOT, "audit_cursor.json"),
-               audit_batch_size=args.batch_size)
+               audit_batch_size=args.batch_size, executor=executor,
+               config_watcher=watcher, on_config_change=lambda _: None)
     d.run()
     return 0
 
@@ -383,7 +492,43 @@ def build_parser() -> argparse.ArgumentParser:
     sp.add_argument("--upper-level", type=int, default=0, help=">0 时启用审计上报")
     sp.add_argument("--upper-state", default=os.path.join(STATE_ROOT, "upper"))
     sp.add_argument("--batch-size", type=int, default=0)
+    sp.add_argument("--script-dir", default="", help="脚本集目录；给出时启用执行器")
+    sp.add_argument("--watch-config", action="store_true", help="监视配置变更")
     sp.set_defaults(func=cmd_serve)
+
+    sp = sub.add_parser("execute", help="执行一次可调度任务")
+    sp.add_argument("--run", default="")
+    sp.add_argument("--script-dir", default="")
+    sp.add_argument("--owner", default="executor-1")
+    sp.set_defaults(func=cmd_execute)
+
+    sp = sub.add_parser("approve", help="批准切换单")
+    sp.add_argument("--run", required=True)
+    sp.add_argument("--operator", required=True)
+    sp.add_argument("--level", type=int, default=1)
+    sp.set_defaults(func=cmd_approve)
+
+    sp = sub.add_parser("reject", help="拒绝切换单")
+    sp.add_argument("--run", required=True)
+    sp.add_argument("--operator", required=True)
+    sp.add_argument("--reason", default="")
+    sp.set_defaults(func=cmd_reject)
+
+    sp = sub.add_parser("resolve", help="解析目标版本")
+    sp.add_argument("--version-set", required=True)
+    sp.add_argument("--policy", choices=["latest", "exact"], default="latest")
+    sp.add_argument("--version", default="")
+    sp.add_argument("--device-type", default="")
+    sp.set_defaults(func=cmd_resolve)
+
+    sp = sub.add_parser("gc-versions", help="回收旧版本档")
+    sp.add_argument("--version-set", required=True)
+    sp.add_argument("--retain", type=int, default=5)
+    sp.add_argument("--protect", default="")
+    sp.set_defaults(func=cmd_gc_versions)
+
+    sp = sub.add_parser("reload", help="热加载配置")
+    sp.set_defaults(func=cmd_reload)
     return p
 
 

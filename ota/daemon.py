@@ -36,16 +36,22 @@ class Daemon:
       interval          - 循环间隔秒（默认 5）
       cursor_path       - 审计上传游标文件（可选）
       audit_batch_size  - 单次最多上传事件数（0 = 不限）
+      executor          - 可选执行器；提供时每轮驱动脚本执行链路
+      config_watcher    - 可选配置监视器，变更时回调 on_config_change
     """
 
     def __init__(self, fw: Framework, upper: Optional[Framework] = None,
                  interval: float = 5.0, cursor_path: str = "",
-                 audit_batch_size: int = 0):
+                 audit_batch_size: int = 0, executor=None,
+                 config_watcher=None, on_config_change=None):
         self.fw = fw
         self.upper = upper
         self.interval = max(0.1, float(interval))
         self.cursor_path = cursor_path
         self.audit_batch_size = max(0, int(audit_batch_size))
+        self.executor = executor
+        self.config_watcher = config_watcher
+        self.on_config_change = on_config_change
         self.cursor = self._load_cursor()
         self.rounds = 0
 
@@ -87,17 +93,23 @@ class Daemon:
 
     def step(self) -> Dict:
         """执行一轮编排任务，返回统计（便于验证与日志）。"""
+        changed = self.config_watcher.changed() if self.config_watcher else []
+        if changed and self.on_config_change:
+            self.fw.append_audit("config_changed", "daemon", {"paths": changed})
+            self.on_config_change(changed)
+        executed = self.executor.execute_ready() if self.executor else []
         timeouts = self.fw.tick()
         stale = self.fw.scan_stale()
         uploaded, upload_msg = self._upload_audit()
         self.rounds += 1
         result = {
-            "round": self.rounds, "timeouts": timeouts, "stale": stale,
-            "audit_uploaded": uploaded, "audit_msg": upload_msg,
+            "round": self.rounds, "executed": executed, "timeouts": timeouts,
+            "stale": stale, "audit_uploaded": uploaded, "audit_msg": upload_msg,
             "view": self.fw.view_status, "at": _now(),
         }
         self.fw.append_audit("daemon_step", "daemon", {
-            "round": self.rounds, "timeouts": len(timeouts), "stale": len(stale),
+            "round": self.rounds, "executed": len(executed),
+            "timeouts": len(timeouts), "stale": len(stale),
             "audit_uploaded": uploaded, "view": result["view"]})
         return result
 
@@ -110,9 +122,9 @@ class Daemon:
             while not stop.is_set():
                 try:
                     r = self.step()
-                    print("[daemon] round=%d view=%s timeout=%d stale=%d audit=%s" %
-                          (r["round"], r["view"], len(r["timeouts"]), len(r["stale"]),
-                           r["audit_msg"]), flush=True)
+                    print("[daemon] round=%d view=%s exec=%d timeout=%d stale=%d audit=%s" %
+                          (r["round"], r["view"], len(r["executed"]), len(r["timeouts"]),
+                           len(r["stale"]), r["audit_msg"]), flush=True)
                 except Exception as e:  # 单轮失败不终止守护进程
                     self.fw.append_audit("daemon_step_error", "daemon",
                                          {"error": str(e), "round": self.rounds})

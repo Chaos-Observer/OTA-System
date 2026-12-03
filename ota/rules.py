@@ -165,3 +165,40 @@ def validate_archive(arc: VersionArchive, tt: TypeTemplate) -> List[str]:
     if tt.verification.get("method") == "signature" and arc.signature is None:
         errors.append("类型模板要求验签，但版本档无签名")
     return errors
+
+
+# ---------------- v1.3：规则驱动的契约校验 ----------------
+def validate_result(raw: Dict, rules: RuleTemplate) -> List[str]:
+    """按元规则模板校验脚本回传，返回错误列表。
+
+    过程帧（status=RUNNING）不要求 self_accept_result；终态帧必须完整。
+    """
+    errors: List[str] = []
+    schema = rules.script_result_schema or {}
+    required = list(schema.get("required_fields", []))
+    status = raw.get("status", "")
+    if status == "RUNNING" and "self_accept_result" in required:
+        required.remove("self_accept_result")
+    for field in required:
+        if field not in raw:
+            errors.append("回传缺少字段: " + field)
+    allowed = schema.get("status_enum", [])
+    if allowed and status and status not in allowed:
+        errors.append("回传状态非法: %s（允许 %s）" % (status, allowed))
+    return errors
+
+
+def transition_valid(old: str, new: str, rules: RuleTemplate) -> bool:
+    """校验任务状态迁移是否写在元规则模板里。"""
+    table = (rules.task_state_machine or {}).get("transitions", {})
+    return new in table.get(old, [])
+
+
+def config_paths(root: str = "config") -> List[str]:
+    """列出需要监视的配置文件。"""
+    out = [os.path.join(root, "rules.schema.yaml")]
+    for sub in ("types", "instances", "manifests"):
+        d = os.path.join(root, sub)
+        if os.path.isdir(d):
+            out += [os.path.join(d, f) for f in sorted(os.listdir(d))]
+    return out

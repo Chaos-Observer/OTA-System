@@ -10,7 +10,8 @@ import os
 import subprocess
 from typing import Dict, List, Optional
 
-from .models import Instance, Run, ScriptResult, VersionArchive
+from .models import Instance, Run, RuleTemplate, ScriptResult, VersionArchive
+from .rules import validate_result
 
 
 def build_context(run: Run, task_id: str, inst: Instance,
@@ -40,8 +41,15 @@ def build_context(run: Run, task_id: str, inst: Instance,
     }
 
 
-def parse_result(raw: Dict) -> ScriptResult:
-    """解析脚本→框架的回传（设计说明 3.2 节 + 增强字段）。"""
+def parse_result(raw: Dict, rules: RuleTemplate = None) -> ScriptResult:
+    """解析脚本→框架的回传（设计说明 3.2 节 + 增强字段）。
+
+    传入 rules 时按元规则模板校验契约；缺字段/非法状态直接拒绝。
+    """
+    if rules is not None:
+        errors = validate_result(raw, rules)
+        if errors:
+            raise ValueError("; ".join(errors))
     sa = raw.get("self_accept_result")
     if isinstance(sa, bool):
         sa = {"passed": sa}

@@ -32,5 +32,7 @@ jobs:
         run: python verify/ota_design_v12.py
       - name: 离散事件模拟验证
         run: python verify/sim_scenarios.py
+      - name: v1.3 架构补全验证
+        run: python verify/ota_design_v13.py
       - name: CLI 配置校验
         run: python -m ota.cli plan
