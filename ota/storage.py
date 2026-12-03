@@ -58,9 +58,22 @@ class Store:
             CREATE TABLE IF NOT EXISTS child_views (
                 node_id TEXT PRIMARY KEY,
                 level INTEGER NOT NULL,
-                status TEXT NOT NULL
+                status TEXT NOT NULL,
+                last_seen REAL NOT NULL DEFAULT 0,
+                stale INTEGER NOT NULL DEFAULT 0
             );
             """)
+            self.conn.commit()
+            self._migrate_child_views()
+
+    def _migrate_child_views(self) -> None:
+        """v1.0 旧库升级：child_views 增加 last_seen/stale 列。"""
+        with self._lock:
+            cols = {r["name"] for r in self.conn.execute("PRAGMA table_info(child_views)")}
+            if "last_seen" not in cols:
+                self.conn.execute("ALTER TABLE child_views ADD COLUMN last_seen REAL NOT NULL DEFAULT 0")
+            if "stale" not in cols:
+                self.conn.execute("ALTER TABLE child_views ADD COLUMN stale INTEGER NOT NULL DEFAULT 0")
             self.conn.commit()
 
     def close(self) -> None:
@@ -144,17 +157,36 @@ class Store:
         return row["run_id"], self._load_data(row, DeviceTask)
 
     # ---- 级联子视图（v1.1：按子节点 ID 持久化，同层多台互不覆盖） ----
-    def save_child_view(self, node_id: str, level: int, status: str) -> None:
+    def save_child_view(self, node_id: str, level: int, status: str,
+                        last_seen: float = 0.0, stale: int = 0) -> None:
         with self._lock:
             self.conn.execute(
-                "INSERT OR REPLACE INTO child_views(node_id, level, status) VALUES(?, ?, ?)",
-                (node_id, level, status))
+                """INSERT OR REPLACE INTO child_views
+                   (node_id, level, status, last_seen, stale) VALUES(?, ?, ?, ?, ?)""",
+                (node_id, level, status, last_seen, stale))
             self.conn.commit()
 
     def load_child_views(self) -> Dict[str, str]:
+        """兼容 v1.1 调用：node_id -> status。"""
         with self._lock:
             rows = self.conn.execute("SELECT node_id, status FROM child_views").fetchall()
         return {r["node_id"]: r["status"] for r in rows}
+
+    def load_child_views_meta(self) -> Dict[str, dict]:
+        """v1.2：含心跳时间与过期标记，供过期扫描使用。"""
+        with self._lock:
+            rows = self.conn.execute(
+                "SELECT node_id, level, status, last_seen, stale FROM child_views").fetchall()
+        return {r["node_id"]: {
+            "level": r["level"], "status": r["status"],
+            "last_seen": r["last_seen"], "stale": bool(r["stale"]),
+        } for r in rows}
+
+    def mark_child_stale(self, node_id: str, stale: bool = True) -> None:
+        with self._lock:
+            self.conn.execute("UPDATE child_views SET stale=? WHERE node_id=?",
+                              (1 if stale else 0, node_id))
+            self.conn.commit()
 
     # ---- 内部 ----
     @staticmethod

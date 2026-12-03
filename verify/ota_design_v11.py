@@ -23,7 +23,7 @@ from ota import (AuditLog, Framework, Rollout, RunStatus, ScriptResult,  # noqa:
                  Store, TaskState)
 from ota.rules import load_archive, load_instance  # noqa: E402
 
-WORK = os.path.join(ROOT, ".ota-state", "verify_v11")
+WORK = os.path.join(ROOT, ".ota-state", "verify_v11_" + str(os.getpid()))
 HW = "robot-mcu-v2"
 ALLOWED = ["robot-mcu-v2", "robot-mcu-v3"]
 
@@ -453,7 +453,8 @@ def w6():
 
 
 def main():
-    shutil.rmtree(WORK, ignore_errors=True)
+    # 每次运行使用独立目录（目录名含 PID），不做整体删除，
+    # 避免测试状态清理触发批量删除保护；旧目录由 .gitignore 排除。
     for f in (g1, g2, g3, g4, g5, g6, g7, g8, g9, g10_11, g12, w1, w2, w3, w4, w5, w6):
         f()
     print("\n===== 汇总 =====")

@@ -22,6 +22,21 @@ def fnv1a64(s: str) -> str:
     return format(h, "016x")
 
 
+def as_dict(e: AuditEvent) -> dict:
+    """审计事件转可序列化字典（级联批次/落盘共用）。"""
+    return {
+        "event_id": e.event_id, "prev_hash": e.prev_hash,
+        "event_type": e.event_type, "actor": e.actor,
+        "target": e.target, "payload": e.payload, "timestamp": e.timestamp,
+        "hash": e.hash, "origin_level": e.origin_level,
+    }
+
+
+def batch_digest(events: List[dict]) -> str:
+    """批次摘要：对排序后的事件列表求确定性哈希，用于去重与完整性校验。"""
+    return fnv1a64(json.dumps(events, sort_keys=True, ensure_ascii=False))
+
+
 def event_hash(e: AuditEvent) -> str:
     """事件哈希覆盖全部语义字段（含前序哈希），用于链式防篡改校验。"""
     material = "|".join([
@@ -82,17 +97,7 @@ class AuditLog:
             e.hash = event_hash(e)
             self._events.append(e)
             with open(self.wal_path, "a", encoding="utf-8") as f:
-                f.write(json.dumps({
-                    "event_id": e.event_id,
-                    "prev_hash": e.prev_hash,
-                    "event_type": e.event_type,
-                    "actor": e.actor,
-                    "target": e.target,
-                    "payload": e.payload,
-                    "timestamp": e.timestamp,
-                    "hash": e.hash,
-                    "origin_level": e.origin_level,
-                }, ensure_ascii=False, sort_keys=True) + "\n")
+                f.write(json.dumps(as_dict(e), ensure_ascii=False, sort_keys=True) + "\n")
         return e
 
     def verify(self) -> int:
@@ -120,6 +125,10 @@ class AuditLog:
     def batch_since(self, index: int) -> List[AuditEvent]:
         """取指定索引之后的事件（用于级联上报）。"""
         return list(self._events[index:])
+
+    def export_batch(self, index: int) -> List[dict]:
+        """v1.2：导出可 JSON 序列化的审计批次（保留原事件 ID 与哈希）。"""
+        return [as_dict(e) for e in self._events[index:]]
 
     def count(self) -> int:
         return len(self._events)

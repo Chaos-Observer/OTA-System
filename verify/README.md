@@ -5,8 +5,9 @@
 - `ota_edge.py` — 边界验证（脚本契约充分性、多批次聚合、三层级联、借鉴机制适配），29 项断言
 
 - `ota_design_v11.py` — v1.1 设计验证（直接验证 `ota/` 生产包），G1–G12 语义缺口 + 灰度/并发/中止/续跑/兼容，51 项断言
+- `ota_design_v12.py` — v1.2 可靠性验证：子视图过期、集中审计、守护循环、规则强制入口、类型模板扩展，25 项断言
 
-合计 99 项断言全部通过。前两份结果见 `docs/最小闭环验证报告.md`，v1.1 见设计说明第 9 节。
+合计 124 项断言全部通过。另有 `tests/` 标准单元测试 15 项（`python -m unittest discover -s tests`）。前两份结果见 `docs/最小闭环验证报告.md`，v1.1 见设计说明第 9 节。
 
 ## 目的
 
@@ -27,6 +28,7 @@ python ota_min.py s1       # 单个核心场景
 python ota_edge.py         # 边界验证全部场景（S5-S7）
 python ota_edge.py s7      # 单个边界场景
 python ota_design_v11.py   # v1.1 设计验证（在项目根或 verify 目录均可运行）
+python ota_design_v12.py   # v1.2 可靠性验证
 ```
 
 ## 运行 C++ 版

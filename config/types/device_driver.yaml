@@ -1,0 +1,40 @@
+# 设备驱动类型模板 - 需要内核模块依赖与加载顺序
+type_id: device_driver
+based_on_rule_version: "1.0.0"
+
+artifact_format: ko_or_dtb
+hash_algorithm: sha256
+
+preconditions:
+  kernel_versions: ["5.15", "6.1"]
+  dependency_units: [kernel]
+  min_current_version: "1.0.0"
+
+apply_method:
+  mode: install_module_and_update_initramfs
+  atomic: false          # 驱动更新非严格原子，失败由 handle_failure 恢复
+
+rollback_method:
+  mode: reinstall_previous_module
+  guarantee: best_effort
+
+self_accept_probe:
+  type: device_probe_and_dmesg
+  timeout_sec: 90
+
+allowed_strategy_range:
+  timeout_sec:   { min: 30, max: 600, default: 180 }
+  retry_count:   { min: 0, max: 2, default: 1 }
+  concurrency:   { min: 0, max: 100, default: 1 }   # 驱动建议逐台，默认 1
+
+verification:
+  method: hash
+
+script_entrypoints:
+  - precheck
+  - fetch_artifacts
+  - build_manifest
+  - apply_update
+  - self_accept
+  - handle_failure
+  - handle_rollback

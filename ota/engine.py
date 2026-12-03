@@ -22,7 +22,7 @@ import time
 from datetime import datetime, timezone
 from typing import Callable, Dict, List, Optional, Tuple
 
-from .auditor import AuditLog
+from .auditor import AuditLog, batch_digest
 from .models import (
     AuditEvent, DeviceTask, Instance, Rollout, Run, RunStatus,
     ScriptResult, TaskState, VersionArchive,
@@ -50,10 +50,12 @@ class Framework:
       audit   - 审计日志
       node_id - 本节点 ID（级联上报时区分同层多个子节点），缺省 "L<level>"
       clock   - 框架时钟（epoch 秒），可注入以便验证超时
+      stale_after - 子节点视图过期阈值（秒），0 = 关闭过期判定（默认）
     """
 
     def __init__(self, level: int, store: Store, audit: AuditLog,
-                 node_id: str = "", clock: Callable[[], float] = time.time):
+                 node_id: str = "", clock: Callable[[], float] = time.time,
+                 stale_after: float = 0.0):
         self.level = level
         self.store = store
         self.audit = audit
@@ -62,6 +64,7 @@ class Framework:
         self.child_views: Dict[str, str] = {}  # 子节点 ID -> 汇总状态
         self.view_status: str = "UNKNOWN"
         self.degraded_reports: int = 0
+        self.stale_after: float = stale_after  # v1.2：子节点心跳过期阈值
 
     # ---------------- 实例与版本档 ----------------
     def register_instance(self, inst: Instance) -> None:
@@ -560,21 +563,57 @@ class Framework:
         if aggregate is None:
             aggregate = self.view_status
         upper.child_views[self.node_id] = aggregate
-        upper.store.save_child_view(self.node_id, self.level, aggregate)
+        was_stale = bool(upper.store.load_child_views_meta().get(self.node_id, {}).get("stale"))
+        upper.store.save_child_view(self.node_id, self.level, aggregate,
+                                    last_seen=upper.clock(), stale=0)
         upper.append_audit("child_status_reported", "framework", {
             "from_node": self.node_id, "from_level": self.level, "status": aggregate,
+            "was_stale": was_stale,
         }, origin_level=self.level)
+        if was_stale:
+            upper.append_audit("child_view_recovered", "framework", {
+                "from_node": self.node_id, "status": aggregate}, origin_level=self.level)
         if aggregate in ("DEGRADED", "ABORTED"):
             upper.degraded_reports += 1
         upper.recompute_view()
 
+    def scan_stale(self) -> List[str]:
+        """v1.2：扫描超过 stale_after 未上报的子节点，打标并审计（只标一次）。
+
+        心跳时间用接收方框架时钟记录，避免跨设备时钟漂移。
+        """
+        if self.stale_after <= 0:
+            return []
+        now = self.clock()
+        hit: List[str] = []
+        for node, meta in self.store.load_child_views_meta().items():
+            if meta["stale"] or not meta["last_seen"]:
+                continue
+            if now - meta["last_seen"] > self.stale_after:
+                self.store.mark_child_stale(node, True)
+                self.append_audit("child_view_stale", "framework", {
+                    "from_node": node, "from_level": meta["level"],
+                    "idle_sec": round(now - meta["last_seen"], 1),
+                    "stale_after": self.stale_after,
+                    "last_status": meta["status"]}, origin_level=meta["level"])
+                hit.append(node)
+        if hit:
+            self.child_views.update(self.store.load_child_views())
+        return hit
+
     def recompute_view(self) -> str:
-        """子视图合成：任一 DEGRADED/ABORTED -> DEGRADED；任一未完成 -> RUNNING；否则 SUCCESS。"""
-        views = dict(self.store.load_child_views())
+        """v1.2 合成规则：任一过期/DEGRADED/ABORTED -> DEGRADED；
+        任一未完成 -> RUNNING；全部 SUCCESS -> SUCCESS。过期节点只影响本级视图，
+        不改写子节点原状态（恢复上报后可自动回退为正常）。"""
+        if self.stale_after > 0:
+            self.scan_stale()
+        meta = self.store.load_child_views_meta()
+        views = {n: m["status"] for n, m in meta.items()}
         views.update(self.child_views)
         self.child_views = views
         vals = list(views.values())
-        if any(v in ("DEGRADED", "ABORTED") for v in vals):
+        stale = any(m["stale"] for m in meta.values())
+        if stale or any(v in ("DEGRADED", "ABORTED") for v in vals):
             self.view_status = "DEGRADED"
         elif any(v not in ("SUCCESS",) for v in vals):
             self.view_status = "RUNNING"
@@ -599,3 +638,38 @@ class Framework:
                      payload: Dict, origin_level: int = 0) -> AuditEvent:
         """级联上报用：语义同 _audit。"""
         return self._audit(event_type, actor, payload, origin_level)
+
+    # ---------------- 集中审计（v1.2） ----------------
+    def export_audit_batch(self, since_index: int = 0) -> Dict:
+        """导出本地审计批次。索引由调用方保存（cursor），缺省从 0 开始。"""
+        events = self.audit.export_batch(since_index)
+        return {
+            "from_node": self.node_id, "from_level": self.level,
+            "next_index": since_index + len(events), "count": len(events),
+            "batch_hash": batch_digest(events), "events": events,
+        }
+
+    def import_audit_batch(self, batch: Dict, actor: str = "framework") -> Tuple[bool, str]:
+        """接收下级审计批次。
+
+        上级不把下级原始事件并入本地哈希链（各层链独立），只追加一条
+        audit_batch_uploaded 事件，payload 带摘要与事件 ID 列表，形成跨层证据链。
+        以 batch_hash 幂等去重。
+        """
+        events = batch.get("events", [])
+        digest = batch_digest(events)
+        if batch.get("batch_hash") and batch["batch_hash"] != digest:
+            return False, "批次摘要不符，拒绝接收"
+        if any(e.payload.get("batch_hash") == digest
+               for e in self.audit.events("audit_batch_uploaded")):
+            return False, "批次重复，幂等丢弃"
+        if not events:
+            return False, "空批次"
+        self._audit("audit_batch_uploaded", actor, {
+            "from_node": batch.get("from_node", ""),
+            "from_level": batch.get("from_level", 0),
+            "count": len(events), "batch_hash": digest,
+            "event_ids": [e.get("event_id", "") for e in events],
+            "next_index": batch.get("next_index", 0),
+        }, origin_level=int(batch.get("from_level", 0) or 0))
+        return True, digest

@@ -1,0 +1,40 @@
+# Linux 软件包类型模板 - 事务性包管理器
+type_id: linux_package
+based_on_rule_version: "1.0.0"
+
+artifact_format: deb_or_rpm
+hash_algorithm: sha256
+
+preconditions:
+  os_versions: [ubuntu-22.04, debian-12]
+  dependency_resolution: required
+  min_current_version: "0.0.0"
+
+apply_method:
+  mode: transactional_package_manager
+  atomic: true
+
+rollback_method:
+  mode: downgrade_to_previous_package
+  guarantee: atomic
+
+self_accept_probe:
+  type: service_health_probe
+  timeout_sec: 60
+
+allowed_strategy_range:
+  timeout_sec:   { min: 30, max: 600, default: 180 }
+  retry_count:   { min: 0, max: 2, default: 1 }
+  concurrency:   { min: 0, max: 500, default: 0 }
+
+verification:
+  method: hash
+
+script_entrypoints:
+  - precheck
+  - fetch_artifacts
+  - build_manifest
+  - apply_update
+  - self_accept
+  - handle_failure
+  - handle_rollback

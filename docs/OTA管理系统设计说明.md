@@ -374,3 +374,69 @@ v1.0 的 rollout 只是切换单属性，需要调用方手动评估批次。v1.
 1. 时间戳单调依赖脚本时钟格式一致；跨设备时钟漂移不影响（单调性按任务独立判断）
 2. `tick()` 需由常驻进程或定时任务驱动，CLI 只提供单次扫描
 3. 网络分区下子节点长期不上报时，上级视图保留最后一次状态，尚无“过期”判定
+
+---
+
+## 10. v1.2 完善：服务化、可观测性与工程化
+
+### 10.1 范围
+
+v1.1 补全执行语义后，剩余三项系统级限制：tick 需外部驱动、子节点长期不上报无过期判定、
+集中审计停留在字段设计。v1.2 在不改变领域对象与脚本边界的前提下补齐这三项，
+并做工程化（打包、标准测试、CI）与配置扩展。
+
+### 10.2 常驻守护循环（`ota/daemon.py`）
+
+`Daemon` 每轮做三件事，全部是编排层职责：
+
+1. `tick()` —— 在途任务超时扫描
+2. `scan_stale()` —— 子节点心跳过期扫描
+3. 审计批次上报 —— `export_audit_batch()` → `upper.import_audit_batch()`，游标持久化
+
+设计约束：
+- `step()` 不 sleep、可注入时钟，单步可测；`run()` 才进入循环
+- 停止用 `threading.Event`，跨平台；Ctrl+C 优雅退出
+- 单轮异常只记 `daemon_step_error` 审计，不终止进程
+- 真实部署把 `_upload_audit` 换成 MQTT/HTTP，批次 JSON 与幂等语义不变
+
+### 10.3 子节点过期判定
+
+- `child_views` 表增加 `last_seen`（接收方时钟）与 `stale` 列，旧库自动迁移
+- 超过 `stale_after` 未上报 → 标记过期、记 `child_view_stale` 审计（只记一次），本级视图转 DEGRADED
+- 过期**不改写子节点原状态**，恢复上报后自动清除标记、视图恢复
+- 合成规则：任一过期/DEGRADED/ABORTED → DEGRADED；任一未完成 → RUNNING；全部 SUCCESS → SUCCESS
+- 心跳时间用接收方时钟，避免跨设备时钟漂移
+
+### 10.4 集中审计落地
+
+- 下级按游标导出批次（含原事件 ID/哈希），上级以 `batch_hash` 幂等接收
+- 上级不把下级原始事件并入本地哈希链（各层链独立），只追加一条 `audit_batch_uploaded` 事件，
+  payload 带摘要、来源、事件 ID 列表，形成跨层证据链
+- 摘要不符、空批次、重复批次均拒绝
+
+### 10.5 单元测试发现的真实缺陷
+
+编写 `tests/test_rules.py` 时发现：`config/rules.schema.yaml` 顶层缺少
+`required_script_entrypoints: [precheck]`，而 `load_rule_template()` 正是从顶层读取该字段。
+结果"precheck 必需"只写在说明文档和类型模板里，**元规则校验实际从未强制**，
+删掉 `precheck` 的类型模板仍可通过 `plan`。已补上声明并加断言，防止回归。
+
+### 10.6 类型模板扩展
+
+新增 `linux_package.yaml`、`device_driver.yaml`、`kernel.yaml`。差异仍收敛到类型模板的
+七项声明，框架与策略引擎不变。内核模板启用 `verification: signature`
+（框架只校验元数据，实际验签由脚本集执行）。四类模板均通过元规则校验。
+
+### 10.7 工程化
+
+- `pyproject.toml`：可 `pip install -e .`，提供 `ota` 命令入口
+- `tests/`：15 项标准单元测试（unittest，无额外依赖）
+- `.github/workflows/ci.yml`：Python 3.9/3.11/3.13 矩阵，跑单测 + 四套验证 + CLI plan
+- `README.md`、`docs/部署与运维手册.md`：安装、级联部署、故障处理、备份恢复
+
+### 10.8 已知限制（更新）
+
+1. 子节点"过期"只影响视图，不主动触发设备侧动作
+2. 守护进程是单进程循环；多实例部署需外部选主，否则可能重复扫描（逻辑幂等，但会有重复审计）
+3. 审计上报目前同进程演示，跨机传输需替换 `_upload_audit`
+4. 真实脚本执行、网络分区恢复、超过三层的级联仍待真实环境验证

@@ -14,6 +14,9 @@
   dispatch          查询当前可调度任务（波次/并发）
   tick              超时扫描
   abort             人工中止切换单
+  audit-export      导出审计批次到文件
+  audit-import      导入下级审计批次
+  serve             启动常驻编排守护循环
 
 用法见 python -m ota.cli --help
 """
@@ -38,11 +41,13 @@ CONFIG_ROOT = "config"
 STATE_ROOT = ".ota-state"
 
 
-def make_framework(level: int = 1, node_id: str = "") -> Framework:
-    os.makedirs(STATE_ROOT, exist_ok=True)
-    store = Store(os.path.join(STATE_ROOT, "ota.db"))
-    audit = AuditLog(os.path.join(STATE_ROOT, "audit.wal"))
-    return Framework(level, store, audit, node_id=node_id)
+def make_framework(level: int = 1, node_id: str = "",
+                   stale_after: float = 0.0, state_root: str = "") -> Framework:
+    root = state_root or STATE_ROOT
+    os.makedirs(root, exist_ok=True)
+    store = Store(os.path.join(root, "ota.db"))
+    audit = AuditLog(os.path.join(root, "audit.wal"))
+    return Framework(level, store, audit, node_id=node_id, stale_after=stale_after)
 
 
 def cmd_init(args) -> int:
@@ -258,6 +263,40 @@ def cmd_abort(args) -> int:
     return 0
 
 
+def cmd_audit_export(args) -> int:
+    fw = make_framework()
+    batch = fw.export_audit_batch(args.since)
+    with open(args.file, "w", encoding="utf-8") as f:
+        json.dump(batch, f, ensure_ascii=False, sort_keys=True)
+    print("已导出 %d 条事件 -> %s（batch_hash=%s next_index=%d）" %
+          (batch["count"], args.file, batch["batch_hash"], batch["next_index"]))
+    return 0
+
+
+def cmd_audit_import(args) -> int:
+    fw = make_framework()
+    with open(args.file, "r", encoding="utf-8") as f:
+        batch = json.load(f)
+    ok, msg = fw.import_audit_batch(batch)
+    print("导入%s: %s" % ("成功" if ok else "跳过", msg))
+    return 0 if ok else 1
+
+
+def cmd_serve(args) -> int:
+    from .daemon import Daemon
+    fw = make_framework(args.level, args.node, stale_after=args.stale_after)
+    upper = None
+    if args.upper_level > 0:
+        upper = make_framework(args.upper_level, state_root=args.upper_state)
+        print("审计上报目标：本级 L%d -> 上级 L%d（%s）" %
+              (args.level, args.upper_level, args.upper_state))
+    d = Daemon(fw, upper, interval=args.interval,
+               cursor_path=os.path.join(STATE_ROOT, "audit_cursor.json"),
+               audit_batch_size=args.batch_size)
+    d.run()
+    return 0
+
+
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(prog="ota", description="OTA 管理框架命令行")
     sub = p.add_subparsers(dest="command")
@@ -325,6 +364,26 @@ def build_parser() -> argparse.ArgumentParser:
     sp.add_argument("--run", required=True)
     sp.add_argument("--operator", required=True)
     sp.set_defaults(func=cmd_abort)
+
+    sp = sub.add_parser("audit-export", help="导出审计批次到文件")
+    sp.add_argument("--since", type=int, default=0, help="起始事件索引，默认 0")
+    sp.add_argument("--file", required=True)
+    sp.set_defaults(func=cmd_audit_export)
+
+    sp = sub.add_parser("audit-import", help="导入下级审计批次")
+    sp.add_argument("--file", required=True)
+    sp.set_defaults(func=cmd_audit_import)
+
+    sp = sub.add_parser("serve", help="启动常驻编排守护循环")
+    sp.add_argument("--level", type=int, default=1)
+    sp.add_argument("--node", default="")
+    sp.add_argument("--interval", type=float, default=5.0)
+    sp.add_argument("--stale-after", type=float, default=0.0,
+                    help="子节点视图过期秒数，0=关闭")
+    sp.add_argument("--upper-level", type=int, default=0, help=">0 时启用审计上报")
+    sp.add_argument("--upper-state", default=os.path.join(STATE_ROOT, "upper"))
+    sp.add_argument("--batch-size", type=int, default=0)
+    sp.set_defaults(func=cmd_serve)
     return p
 
 

@@ -1,6 +1,9 @@
 # 元规则模板 - 全局唯一，纯规则、不含实际文件
 rule_version: "1.0.0"
 
+# 全局强制的脚本入口：缺失则类型模板校验失败
+required_script_entrypoints: [precheck]
+
 instance_schema:
   required_fields: [instance_id, device_type, strategy, script_ref, target_version_ptr, device_selector]
 

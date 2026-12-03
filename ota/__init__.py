@@ -5,6 +5,7 @@
 脚本集由运维独立维护，框架只通过引用调用，不解析脚本内容。
 """
 
+from .daemon import Daemon
 from .engine import Framework
 from .auditor import AuditLog
 from .storage import Store
@@ -30,5 +31,5 @@ __all__ = [
     "AuditEvent", "DeviceSelector", "DeviceTask", "Instance", "Rollout",
     "RuleTemplate", "Run", "RunStatus", "ScriptRef", "ScriptResult",
     "Strategy", "TaskState", "TypeTemplate", "VersionArchive", "VersionSet",
-    "Framework", "AuditLog", "Store",
+    "Framework", "AuditLog", "Store", "Daemon",
 ]
