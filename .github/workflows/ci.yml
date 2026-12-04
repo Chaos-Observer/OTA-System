@@ -36,5 +36,7 @@ jobs:
         run: python verify/ota_design_v13.py
       - name: 基础设施仿真验证
         run: python verify/sim_infra.py
+      - name: 单机部署基线验证
+        run: python verify/single_host.py
       - name: CLI 配置校验
         run: python -m ota.cli plan

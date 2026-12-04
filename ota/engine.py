@@ -621,12 +621,17 @@ class Framework:
                      AND (claimed_by='' OR claimed_by=? OR lease_until<=?)""",
                 (owner, now + ttl_sec, task_id, owner, now))
             if cur.rowcount == 0:
+                # 必须结束事务：否则失败进程持有 SQLite RESERVED 锁，
+                # 阻塞同机其他进程写入（单机验证实测抓到）
+                self.store.conn.commit()
                 return False
             run = self.store.load_run(run_id)
             if run is None:
+                self.store.conn.commit()
                 return False
             task = next((t for t in run.tasks if t.task_id == task_id), None)
             if task is None:
+                self.store.conn.commit()
                 return False
             task.claimed_by = owner
             task.lease_until = now + ttl_sec
@@ -641,6 +646,7 @@ class Framework:
                 "UPDATE tasks SET claimed_by='', lease_until=0 WHERE task_id=? AND claimed_by=?",
                 (task_id, owner))
             if cur.rowcount == 0:
+                self.store.conn.commit()
                 return False
             run = self.store.load_run(run_id)
             if run:
