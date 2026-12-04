@@ -26,8 +26,10 @@ class VersionSetService:
 
     def versions(self, version_set_id: str) -> List[VersionArchive]:
         """登记与排序：按语义版本升序返回该版本集全部版本档。"""
-        rows = self.store.conn.execute(
-            "SELECT version FROM archives WHERE version_set_id=?", (version_set_id,)).fetchall()
+        with self.store._lock:
+            rows = self.store.conn.execute(
+                "SELECT version FROM archives WHERE version_set_id=?",
+                (version_set_id,)).fetchall()
         arcs = [self.store.load_archive(version_set_id, r["version"]) for r in rows]
         return sorted([a for a in arcs if a], key=lambda a: parse_ver(a.version))
 
@@ -71,8 +73,10 @@ class VersionSetService:
                 _, ver = dep.rsplit("@", 1)
             else:
                 ver = dep
-            found = self.store.conn.execute(
-                "SELECT 1 FROM archives WHERE version=? LIMIT 1", (ver,)).fetchone()
+            with self.store._lock:
+                found = self.store.conn.execute(
+                    "SELECT 1 FROM archives WHERE version=? AND version_set_id=? LIMIT 1",
+                    (ver, arc.version_set_id)).fetchone()
             if not found:
                 errors.append("依赖版本档未发布: " + dep)
         return errors

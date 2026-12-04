@@ -44,8 +44,12 @@ class TestAuditLog(unittest.TestCase):
         self.log.append("b", "op", payload={"v": 2})
         batch = self.log.export_batch(1)
         self.assertEqual(len(batch), 1)
-        self.assertEqual(batch_digest(batch), batch_digest(self.log.export_batch(1)))
-        self.assertNotEqual(batch_digest(batch), batch_digest(self.log.export_batch(0)))
+        # 独立构造内容相同/不同的批次，验证摘要的确定性与区分能力
+        from ota.auditor import as_dict
+        e = self.log.events("b")[0]
+        self.assertEqual(batch_digest(batch), batch_digest([as_dict(e)]))
+        other = dict(as_dict(e), payload={"v": 999})
+        self.assertNotEqual(batch_digest(batch), batch_digest([other]))
 
 
 if __name__ == "__main__":

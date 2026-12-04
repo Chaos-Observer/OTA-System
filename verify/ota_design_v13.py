@@ -241,7 +241,8 @@ def s7():
     check(len(validate_result(bad, rules)) == 1, "非法状态被拒", validate_result(bad, rules))
     check(transition_valid("PENDING", "RUNNING", rules) and
           not transition_valid("PENDING", "SUCCESS", rules),
-          "状态迁移由规则模板驱动", "PENDING->RUNNING ok, ->SUCCESS rejected")
+          "状态迁移表声明正确（引擎当前按硬编码状态机执行）",
+          "规则表仅作契约声明；引擎状态机在 engine.py 中实现")
 
 
 def s8():

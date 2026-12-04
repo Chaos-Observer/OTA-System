@@ -10,8 +10,9 @@
 - `ota_design_v13.py` — v1.3 架构补全：执行器链路、版本集、审批、错误码、通知、租约、热加载、契约校验，33 项断言
 - `sim_infra.py` — 基础设施仿真：MQTT QoS/重连重放、插件路由与故障隔离、配置广播、跨实例租约 CAS，16 项断言
 - `single_host.py` — 单机部署基线：同机多进程租约 CAS、同进程传输、插件执行器、级联、重启恢复，15 项断言
+- `ota_review_fixes.py` — 交付审查修复回归：7 项真实缺陷的针对性断言，10 项断言
 
-合计 212 项断言全部通过。另有 `tests/` 标准单元测试 15 项（`python -m unittest discover -s tests`）。前两份结果见 `docs/最小闭环验证报告.md`，v1.1 见设计说明第 9 节。
+合计 222 项断言全部通过。另有 `tests/` 标准单元测试 15 项（`python -m unittest discover -s tests`）。前两份结果见 `docs/最小闭环验证报告.md`，v1.1 见设计说明第 9 节。
 
 ## 目的
 
@@ -37,6 +38,7 @@ python sim_scenarios.py    # 离散事件模拟（虚拟设备 + 网络分区）
 python ota_design_v13.py   # v1.3 架构补全
 python sim_infra.py        # 基础设施仿真（MQTT/插件/广播/CAS）
 python single_host.py      # 单机部署基线
+python ota_review_fixes.py # 交付审查修复回归
 ```
 
 ## 运行 C++ 版

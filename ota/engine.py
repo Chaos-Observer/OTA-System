@@ -149,6 +149,8 @@ class Framework:
         members = list(inst.device_selector.member_snapshot)
         excluded = set(inst.device_selector.exclude_device_ids)
         members = [d for d in members if d not in excluded]
+        if not members:
+            raise ValueError("实例设备清单为空，拒绝建单: " + instance_id)
         busy = self._busy_devices()
         clash = [d for d in members if d in busy]
         if clash:
@@ -310,6 +312,10 @@ class Framework:
           RETRYING 有限重试，超限转 WAIT_CONFIRM
           FAILED   转 WAIT_CONFIRM
         """
+        with self.store.transaction():
+            return self._handle_result_in_tx(run_id, result)
+
+    def _handle_result_in_tx(self, run_id: str, result: ScriptResult) -> Tuple[bool, str]:
         run = self.store.load_run(run_id)
         if run is None:
             return False, "切换单不存在: " + run_id
@@ -598,13 +604,16 @@ class Framework:
         run = self.store.load_run(run_id)
         if run is None:
             raise ValueError("切换单不存在: " + run_id)
-        if run.approval_state == "APPROVED" and run.tasks and                 any(t.state != TaskState.PENDING for t in run.tasks):
+        if run.approval_state == "APPROVED" and run.tasks and \
+                any(t.state != TaskState.PENDING for t in run.tasks):
             raise ValueError("切换单已执行，不能拒绝: " + run_id)
         run.approval_state = "REJECTED"
         run.approver = operator
-        self.store.save_run(run)
+        # 拒绝后必须取消任务并关闭切换单，否则实例永久锁定（审查发现）
+        self._abort(run, "approval_rejected")
+        self._after_change(run)
         self._audit("run_rejected", operator, {
-            "run_id": run_id, "reason": reason})
+            "run_id": run_id, "reason": reason, "closed": run.closed})
         return run
 
     # ---------------- 任务租约（v1.3：多执行器互斥） ----------------
@@ -649,11 +658,14 @@ class Framework:
                 self.store.conn.commit()
                 return False
             run = self.store.load_run(run_id)
-            if run:
-                task = next((t for t in run.tasks if t.task_id == task_id), None)
-                if task:
-                    task.claimed_by, task.lease_until = "", 0.0
-                    self.store.save_run(run)
+            task = next((t for t in run.tasks if t.task_id == task_id), None) if run else None
+            if task is None:
+                self.store.conn.commit()
+                self._audit("task_released", owner,
+                            {"run_id": run_id, "task_id": task_id, "orphan": True})
+                return True
+            task.claimed_by, task.lease_until = "", 0.0
+            self.store.save_run(run)   # save_run 内部 commit
             self._audit("task_released", owner, {"run_id": run_id, "task_id": task_id})
             return True
 

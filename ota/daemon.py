@@ -77,8 +77,8 @@ class Daemon:
 
     def _upload_audit(self) -> tuple:
         """审计批次上报。返回 (是否上传, 结果说明)；无上级或空批次返回 (False, 原因)。"""
-        if self.upper is None:
-            return False, "无上级"
+        if self.upper is None and self.transport is None:
+            return False, "无上级且无传输层"
         count = self.fw.audit.count() - self.cursor
         if count <= 0:
             return False, "无新事件"
@@ -92,6 +92,9 @@ class Daemon:
             }
         if self.transport is not None:
             sent = self.transport.publish(self.audit_topic, batch, qos=1)
+            if sent:
+                self.cursor = batch["next_index"]
+                self._save_cursor()
             return sent, "transport:%s" % ("sent" if sent else "offline_queued")
         ok, msg = self.upper.import_audit_batch(batch, actor="daemon")
         if ok:

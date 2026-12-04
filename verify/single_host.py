@@ -155,10 +155,24 @@ def s5():
     watcher = ConfigWatcher(config_paths(os.path.join(ROOT, "config")))
     check(watcher.changed() == [], "初始配置无变更", [])
     run = fw.create_run(inst.instance_id, "ops", "2.0.0")
-    changed = watcher.changed()  # 建单不改配置，模拟无变更
-    check(changed == [], "在途切换单不产生配置变更", changed)
     check(fw.store.load_instance(inst.instance_id).locked_by == run.run_id,
-          "实例在途被锁定，reload 时应跳过", run.run_id)
+          "实例在途被锁定", run.run_id)
+    # 真实修改一份实例配置并走 reload：锁定的实例必须跳过，目标指针不变
+    from ota.cli import cmd_reload
+    import argparse
+    cfg = os.path.join(ROOT, "config", "instances", "robot-mcu-v2.yaml")
+    original = open(cfg, encoding="utf-8").read()
+    try:
+        with open(cfg, "w", encoding="utf-8") as f:
+            f.write(original.replace("device_ids: [DEV-001, DEV-002, DEV-003]",
+                                     "device_ids: [EVIL-001]"))
+        rc = cmd_reload(argparse.Namespace())
+        cur = fw.store.load_instance(inst.instance_id)
+        check(rc == 0 and cur.device_selector.member_snapshot == ["DEV-001", "DEV-002", "DEV-003"],
+              "reload 跳过锁定实例，成员清单未被覆盖", cur.device_selector.member_snapshot)
+    finally:
+        with open(cfg, "w", encoding="utf-8") as f:
+            f.write(original)
 
 
 def s6():

@@ -45,9 +45,10 @@ python verify/sim_scenarios.py    # 离散事件模拟：设备故障/网络分�
 python verify/ota_design_v13.py   # v1.3：执行器/版本集/审批/租约/热加载
 python verify/sim_infra.py        # 基础设施仿真：MQTT/插件/广播/租约 CAS
 python verify/single_host.py      # 单机部署基线（默认形态）
+python verify/ota_review_fixes.py # 交付审查修复回归
 ```
 
-合计 212 项断言，全部以实测状态/审计事件为证据。
+合计 222 项断言，全部以实测状态/审计事件为证据。
 
 ## 文档
 
@@ -58,4 +59,4 @@ python verify/single_host.py      # 单机部署基线（默认形态）
 
 ## 已知边界
 
-框架不执行脚本、不解析版本档内容、不提供设备内分区逻辑；哈希验证只证明内容完整，强来源验证需启用签名方案并由脚本集验签。
+框架不解析脚本内容、不提供设备内分区逻辑；脚本调用由可选执行器完成（默认不启用）。哈希验证只证明内容完整，强来源验证需启用签名方案并由脚本集验签。

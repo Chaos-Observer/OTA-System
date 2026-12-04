@@ -5,6 +5,8 @@
 真正驱动脚本集，并把结果回传给框架。脚本内容仍由运维维护，框架不解析。
 """
 
+import uuid
+from datetime import datetime, timezone
 from typing import Callable, Dict, List, Optional, Tuple
 
 from .models import Instance, Run, RuleTemplate, ScriptResult, TypeTemplate, VersionArchive
@@ -69,6 +71,27 @@ class Executor:
         self.plugins = plugins
         self.executed: List[dict] = []
 
+    @staticmethod
+    def _failed_frame(task_id: str, code: str, raw: Dict) -> Dict:
+        """构造满足回传契约的失败帧（审查发现：兜底帧缺字段会抛异常卡住任务）。"""
+        raw = raw if isinstance(raw, dict) else {}
+        return {
+            "task_id": task_id, "status": "FAILED", "current_version": "",
+            "self_accept_result": {"passed": False}, "error_code": code,
+            "log_ref": raw.get("log_ref", ""),
+            "timestamp": raw.get("timestamp") or
+            datetime.now(timezone.utc).isoformat(timespec="milliseconds"),
+            "nonce": raw.get("nonce") or uuid.uuid4().hex,
+        }
+
+    def _safe_parse(self, raw: Dict) -> ScriptResult:
+        """解析失败也转成合法 FAILED 帧，不让异常逸出导致任务卡在 RUNNING。"""
+        try:
+            return parse_result(raw, self.rules)
+        except (ValueError, KeyError, TypeError) as e:
+            return parse_result(self._failed_frame(
+                raw.get("task_id", ""), "INVALID_RESULT", raw))
+
     def execute_ready(self, run_id: Optional[str] = None) -> List[dict]:
         """执行当前可调度的任务；返回每台的处置结果。"""
         runs = [self.fw.get_run(run_id)] if run_id else self.fw.store.list_runs()
@@ -132,9 +155,8 @@ class Executor:
                 try:
                     raw = plugin.translate(entry, raw)
                 except Exception:
-                    raw = {"task_id": tid, "status": "FAILED", "error_code": "PLUGIN_ERROR",
-                           "timestamp": raw.get("timestamp", ""), "nonce": raw.get("nonce", "")}
-            r = parse_result(raw, self.rules)
+                    raw = self._failed_frame(tid, "PLUGIN_ERROR", raw)
+            r = self._safe_parse(raw)
             r.stage = stage
             r.progress = progress if r.progress < 0 else r.progress
             if r.status == "FAILED":
@@ -151,9 +173,8 @@ class Executor:
             try:
                 raw = plugin.translate(FINAL_ENTRY, raw)
             except Exception:
-                raw = {"task_id": tid, "status": "FAILED", "error_code": "PLUGIN_ERROR",
-                       "timestamp": raw.get("timestamp", ""), "nonce": raw.get("nonce", "")}
-        r = parse_result(raw, self.rules)
+                raw = self._failed_frame(tid, "PLUGIN_ERROR", raw)
+        r = self._safe_parse(raw)
         accepted, msg = self.fw.handle_result(run.run_id, r)
         if r.status == "FAILED":
             self.runner.run(script_dir, "handle_failure", dict(ctx), timeout)

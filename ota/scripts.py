@@ -8,6 +8,8 @@
 import json
 import os
 import subprocess
+import uuid
+from datetime import datetime, timezone
 from typing import Dict, List, Optional
 
 from .models import Instance, Run, RuleTemplate, ScriptResult, VersionArchive
@@ -85,11 +87,18 @@ def invoke_script(script_dir: str, entrypoint: str, context: Dict,
         capture_output=True,
         timeout=timeout_sec,
     )
-    if proc.returncode != 0:
+    def failure_frame(code, log=""):
+        # 失败路径也必须满足回传契约，否则严格契约校验会抛异常、任务卡在 RUNNING
         return {
-            "task_id": context.get("task_id", ""),
-            "status": "FAILED",
-            "error_code": "SCRIPT_EXIT_" + str(proc.returncode),
-            "log_ref": proc.stderr[:500],
+            "task_id": context.get("task_id", ""), "status": "FAILED",
+            "current_version": "", "self_accept_result": {"passed": False},
+            "error_code": code, "log_ref": log,
+            "timestamp": datetime.now(timezone.utc).isoformat(timespec="milliseconds"),
+            "nonce": uuid.uuid4().hex,
         }
-    return json.loads(proc.stdout.strip() or "{}")
+    if proc.returncode != 0:
+        return failure_frame("SCRIPT_EXIT_" + str(proc.returncode), proc.stderr[:500])
+    try:
+        return json.loads(proc.stdout.strip() or "{}")
+    except json.JSONDecodeError as e:
+        return failure_frame("INVALID_JSON", str(e) + " | " + proc.stdout[:200])

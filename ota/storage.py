@@ -8,6 +8,7 @@
 import json
 import sqlite3
 import threading
+from contextlib import contextmanager
 from typing import Dict, List, Optional
 
 from .models import (
@@ -23,7 +24,35 @@ class Store:
         self._lock = threading.RLock()
         self.conn = sqlite3.connect(db_path, check_same_thread=False)
         self.conn.row_factory = sqlite3.Row
+        self._in_tx = False
         self._init_schema()
+
+    @contextmanager
+    def transaction(self):
+        """跨进程写事务：BEGIN IMMEDIATE 获取 RESERVED 锁，串行化读-改-写。
+
+        解决多执行器共享同一 db 时 load_run → 修改 → save_run 整单覆盖导致
+        不同任务的更新互相丢失（审查发现的真实缺陷）。
+        """
+        with self._lock:
+            if self._in_tx:      # 嵌套：复用外层事务
+                yield
+                return
+            self.conn.execute("BEGIN IMMEDIATE")
+            self._in_tx = True
+            try:
+                yield
+            except Exception:
+                self.conn.rollback()
+                raise
+            finally:
+                self._in_tx = False
+            self.conn.commit()
+
+    def _commit(self) -> None:
+        """事务内由外层统一提交；否则立即提交。"""
+        if not self._in_tx:
+            self.conn.commit()
 
     def _init_schema(self) -> None:
         with self._lock:
@@ -65,7 +94,7 @@ class Store:
                 stale INTEGER NOT NULL DEFAULT 0
             );
             """)
-            self.conn.commit()
+            self._commit()
             self._migrate_child_views()
             self._migrate_task_lease()
 
@@ -77,7 +106,7 @@ class Store:
                 self.conn.execute("ALTER TABLE child_views ADD COLUMN last_seen REAL NOT NULL DEFAULT 0")
             if "stale" not in cols:
                 self.conn.execute("ALTER TABLE child_views ADD COLUMN stale INTEGER NOT NULL DEFAULT 0")
-            self.conn.commit()
+            self._commit()
 
     def _migrate_task_lease(self) -> None:
         """v1.4 旧库升级：tasks 增加租约列。"""
@@ -87,7 +116,7 @@ class Store:
                 self.conn.execute("ALTER TABLE tasks ADD COLUMN claimed_by TEXT NOT NULL DEFAULT ''")
             if "lease_until" not in cols:
                 self.conn.execute("ALTER TABLE tasks ADD COLUMN lease_until REAL NOT NULL DEFAULT 0")
-            self.conn.commit()
+            self._commit()
 
     def close(self) -> None:
         with self._lock:
@@ -99,7 +128,7 @@ class Store:
             self.conn.execute(
                 "INSERT OR REPLACE INTO instances(instance_id, data) VALUES(?, ?)",
                 (inst.instance_id, self._dump(inst)))
-            self.conn.commit()
+            self._commit()
 
     def load_instance(self, instance_id: str) -> Optional[Instance]:
         with self._lock:
@@ -118,14 +147,14 @@ class Store:
             self.conn.execute(
                 "INSERT OR REPLACE INTO archives(version_set_id, version, data) VALUES(?, ?, ?)",
                 (arc.version_set_id, arc.version, self._dump(arc)))
-            self.conn.commit()
+            self._commit()
 
     def delete_archive(self, version_set_id: str, version: str) -> bool:
         with self._lock:
             cur = self.conn.execute(
                 "DELETE FROM archives WHERE version_set_id=? AND version=?",
                 (version_set_id, version))
-            self.conn.commit()
+            self._commit()
             return cur.rowcount > 0
 
     def load_archive(self, version_set_id: str, version: str) -> Optional[VersionArchive]:
@@ -150,7 +179,7 @@ class Store:
                     (t.task_id, run.run_id, t.device_id, t.state.value, t.attempts,
                      t.max_retry, t.current_version, t.last_nonce,
                      t.claimed_by, t.lease_until, self._dump(t)))
-            self.conn.commit()
+            self._commit()
 
     def load_run(self, run_id: str) -> Optional[Run]:
         with self._lock:
@@ -186,7 +215,7 @@ class Store:
                 """INSERT OR REPLACE INTO child_views
                    (node_id, level, status, last_seen, stale) VALUES(?, ?, ?, ?, ?)""",
                 (node_id, level, status, last_seen, stale))
-            self.conn.commit()
+            self._commit()
 
     def load_child_views(self) -> Dict[str, str]:
         """兼容 v1.1 调用：node_id -> status。"""
@@ -208,7 +237,44 @@ class Store:
         with self._lock:
             self.conn.execute("UPDATE child_views SET stale=? WHERE node_id=?",
                               (1 if stale else 0, node_id))
-            self.conn.commit()
+            self._commit()
+
+    # ---- 任务字段原子更新（v1.5：跨进程回传不丢更新） ----
+    def update_task_fields(self, task_id: str, fields: Dict) -> bool:
+        """只更新指定任务列与 data 中的字段，不整单覆盖。
+
+        SQLite 单条 UPDATE 在跨进程下原子；share 同一 db 文件的多个执行器
+        修改同一 run 的不同任务时不会互相覆盖。
+        """
+        with self._lock:
+            row = self.conn.execute(
+                "SELECT data FROM tasks WHERE task_id=?", (task_id,)).fetchone()
+            if not row:
+                return False
+            data = json.loads(row["data"])
+            cols = []
+            vals = []
+            for k, v in fields.items():
+                if k == "state":
+                    data["state"] = v.value if hasattr(v, "value") else v
+                    cols.append("state=?")
+                    vals.append(data["state"])
+                elif k in ("attempts", "max_retry"):
+                    data[k] = int(v)
+                    cols.append(k + "=?")
+                    vals.append(int(v))
+                elif k in ("current_version", "last_nonce", "claimed_by", "lease_until"):
+                    data[k] = v
+                    cols.append(k + "=?")
+                    vals.append(v)
+                else:
+                    data[k] = self._to_plain(v)
+            cols.append("data=?")
+            vals.append(json.dumps(data, ensure_ascii=False, sort_keys=True))
+            vals.append(task_id)
+            self.conn.execute("UPDATE tasks SET " + ",".join(cols) + " WHERE task_id=?", vals)
+            self._commit()
+            return True
 
     # ---- 内部 ----
     @staticmethod
@@ -248,10 +314,13 @@ class Store:
             from .models import (
                 DeviceSelector, ScriptRef, Strategy, TargetVersionPtr,
             )
-            d["target_version_ptr"] = TargetVersionPtr(**d["target_version_ptr"])
-            d["script_ref"] = ScriptRef(**d["script_ref"])
-            d["strategy"] = Strategy(**d["strategy"])
-            d["device_selector"] = DeviceSelector(**d["device_selector"])
+            for key, sub_cls in (("target_version_ptr", TargetVersionPtr),
+                                 ("script_ref", ScriptRef), ("strategy", Strategy),
+                                 ("device_selector", DeviceSelector)):
+                nested = d.get(key)
+                if isinstance(nested, dict):
+                    allowed = getattr(sub_cls, "__dataclass_fields__", {})
+                    d[key] = sub_cls(**{k: v for k, v in nested.items() if k in allowed})
         if cls is VersionArchive:
             pass  # 全部为基础类型
         return cls(**d)
