@@ -1,5 +1,5 @@
-var state = {overview:null, instances:[], archives:[], runs:[], audit:null, current:null};
-var views = ['dash','instances','archives','runs','audit'];
+var state = {overview:null, instances:[], archives:[], runs:[], audit:null, current:null, plan:null, configFiles:[], rules:null, types:[], ops:null, capabilities:null};
+var views = ['dash','instances','archives','runs','audit','config','ops','system'];
 
 function headers(){
   var t = document.getElementById('token').value.trim();
@@ -102,6 +102,68 @@ function renderRuns(){
   }
   document.getElementById('v-runs').innerHTML=h;
 }
+
+function renderConfig(){
+  var p=state.plan; if(!p) return;
+  var h='<div class="panel"><h2>配置校验 <span class="badge '+(p.ok?'ok':'err')+'">'+(p.ok?'全部通过':'存在问题')+'</span></h2>';
+  h += '<div class="row">'+(!readonly()?'<button class="act" onclick="postSimple(\'config/reload\',\'重载配置\')">重载配置</button>':'')+'</div>';
+  h += '<table><thead><tr><th>类别</th><th>名称</th><th>结果</th></tr></thead><tbody>';
+  p.items.forEach(function(x){
+    h += '<tr><td>'+esc(x.kind)+'</td><td>'+esc(x.name)+'</td><td>'+(x.errors.length?'<span class="badge err">'+esc(x.errors.join('; '))+'</span>':'<span class="badge ok">通过</span>')+'</td></tr>';
+  });
+  h += '</tbody></table></div>';
+  h += '<div class="panel"><h2>配置文件</h2><table><thead><tr><th>路径</th><th>大小</th></tr></thead><tbody>';
+  (state.configFiles||[]).forEach(function(f){ h += '<tr><td>'+esc(f.path)+'</td><td>'+Math.round(f.size)+'</td></tr>'; });
+  h += '</tbody></table></div>';
+  h += '<div class="panel"><h2>元规则模板</h2><div class="kv">';
+  h += '<span class="k">规则版本</span><span>'+esc((state.rules||{}).rule_version||'-')+'</span>';
+  h += '<span class="k">强制脚本入口</span><span>'+esc(((state.rules||{}).required_script_entrypoints||[]).join(', '))+'</span>';
+  h += '<span class="k">任务状态</span><span>'+esc((((state.rules||{}).task_state_machine||{}).states||[]).join(' → '))+'</span>';
+  h += '<span class="k">回传状态枚举</span><span>'+esc((((state.rules||{}).script_result_schema||{}).status_enum||[]).join(', '))+'</span>';
+  h += '</div></div>';
+  h += '<div class="panel"><h2>类型模板</h2><table><thead><tr><th>类型</th><th>档格式</th><th>哈希</th><th>验签</th><th>脚本入口</th></tr></thead><tbody>';
+  (state.types||[]).forEach(function(t){
+    h += '<tr><td>'+esc(t.type_id)+'</td><td>'+esc(t.artifact_format)+'</td><td>'+esc(t.hash_algorithm)+'</td><td>'+esc((t.verification||{}).method||'hash')+'</td><td>'+esc((t.script_entrypoints||[]).join(', '))+'</td></tr>';
+  });
+  document.getElementById('v-config').innerHTML = h+'</tbody></table></div>';
+}
+function renderOps(){
+  var o=state.ops; if(!o) return;
+  var h='<div class="panel"><h2>调度与锁</h2><div class="kv">';
+  h += '<span class="k">级联视图</span><span>'+badge(o.view_status||'UNKNOWN')+'</span>';
+  h += '<span class="k">实例锁</span><span>'+esc(JSON.stringify(o.locks||{}))+'</span>';
+  h += '<span class="k">子节点</span><span>'+esc(JSON.stringify(o.child_views||{}))+'</span>';
+  h += '</div>';
+  var dl=Object.keys(o.dispatchable||{});
+  h += '<div class="sub" style="margin-top:10px">可调度切换单：'+(dl.length?dl.map(function(r){return esc(r)+' ('+o.dispatchable[r].length+')'}).join('　'):'无')+'</div>';
+  h += '<div class="row" style="margin-top:12px">'+(!readonly()?'<button class="act" onclick="postSimple(\'tick\',\'超时扫描\')">超时扫描</button><button class="act" onclick="postSimple(\'cascade-report\',\'级联上报\')">级联上报</button>':'')+'</div></div>';
+  h += '<div class="panel"><h2>任务租约</h2>';
+  var ls=o.leases||[];
+  h += ls.length ? '<table><thead><tr><th>任务</th><th>持有者</th><th>到期</th></tr></thead><tbody>'+ls.map(function(x){return '<tr><td>'+esc(x.task_id)+'</td><td>'+esc(x.owner)+'</td><td>'+Math.round(x.until)+'</td></tr>'}).join('')+'</tbody></table>' : '<div class="sub">无活动租约</div>';
+  document.getElementById('v-ops').innerHTML = h+'</div>';
+}
+function renderSystem(){
+  var c=state.capabilities; if(!c) return;
+  var h='<div class="cards">';
+  h += '<div class="metric"><div class="k">错误码</div><div class="v">'+Math.round(c.error_codes.length)+'</div></div>';
+  h += '<div class="metric"><div class="k">传输</div><div style="font-size:13px;font-weight:500;margin-top:8px">'+esc(c.transport)+'</div></div>';
+  h += '<div class="metric"><div class="k">通知</div><div style="font-size:13px;font-weight:500;margin-top:8px">'+esc(c.notifier)+'</div></div>';
+  h += '<div class="metric"><div class="k">审计链</div><div style="font-size:13px;font-weight:500;margin-top:8px">'+(c.audit_chain?'有效':'异常')+'</div></div>';
+  h += '</div><div class="panel"><h2>能力状态</h2><div class="kv">';
+  h += '<span class="k">执行器</span><span>'+(c.executor?'已启用':'未启用')+'</span>';
+  h += '<span class="k">守护循环</span><span>'+(c.daemon?'已接入':'未接入')+'</span>';
+  h += '<span class="k">插件</span><span>'+esc((c.plugins||[]).join(', ')||'无')+'</span>';
+  h += '</div></div>';
+  h += '<div class="panel"><h2>错误码目录</h2><table><thead><tr><th>码</th><th>级别</th><th>可重试</th><th>说明</th></tr></thead><tbody>';
+  c.error_codes.forEach(function(e){ h += '<tr><td>'+esc(e.code)+'</td><td>'+badge(e.severity)+'</td><td>'+(e.retryable?'是':'否')+'</td><td>'+esc(e.description)+'</td></tr>'; });
+  h += '</tbody></table></div>';
+  h += '<div class="panel"><h2>审计导出与导入</h2><div class="row">';
+  h += '<input id="audit-since" placeholder="起始索引" value="0">';
+  h += '<button class="act" onclick="exportAudit()">导出到文本框</button>';
+  h += '<textarea id="audit-json" rows="4" style="width:100%;margin-top:8px;font-family:var(--font-mono);font-size:11px" placeholder="粘贴批次 JSON 后导入"></textarea>';
+  if(!readonly()) h += '<button class="act" onclick="importAudit()">导入批次</button>';
+  document.getElementById('v-system').innerHTML = h+'</div></div>';
+}
 function renderAudit(){
   var a=state.audit; if(!a) return;
   var h='<div class="panel"><h2>审计链 · '+(a.chain_valid?'<span class="badge ok">有效</span>':'<span class="badge err">异常</span>')+' · 共 '+Math.round(a.total)+' 条</h2>';
@@ -111,13 +173,18 @@ function renderAudit(){
   });
   document.getElementById('v-audit').innerHTML=h+'</tbody></table></div>';
 }
-function renderAll(){ renderDash(); renderInstances(); renderArchives(); renderRuns(); renderAudit(); }
+function renderAll(){ renderDash(); renderInstances(); renderArchives(); renderRuns(); renderAudit(); renderConfig(); renderOps(); renderSystem(); }
 function readonly(){ return document.getElementById('readonly').checked; }
 async function refresh(){
   try{
     msg('加载中…');
-    var [o,i,a,r,au] = await Promise.all([api('overview'),api('instances'),api('archives'),api('runs'),api('audit')]);
+    var [o,i,a,r,au,plan,files,rules,types,ops,cap] = await Promise.all([
+      api('overview'),api('instances'),api('archives'),api('runs'),api('audit'),
+      api('config/plan'),api('config/files'),api('config/rules'),api('config/types'),
+      api('operations'),api('capabilities')]);
     state.overview=o; state.instances=i; state.archives=a; state.runs=r; state.audit=au;
+    state.plan=plan; state.configFiles=files; state.rules=rules; state.types=types;
+    state.ops=ops; state.capabilities=cap;
     if(state.current){ var c=await api('runs/'+encodeURIComponent(state.current.run_id)).catch(function(){return null}); if(c) state.current=c; }
     document.getElementById('subtitle').textContent = 'level '+o.view_status+' · '+i.length+' 个实例 · '+(au.chain_valid?'审计链有效':'审计链异常');
     renderAll(); msg('');
@@ -144,3 +211,23 @@ async function actRun(id,action){
 }
 refresh();
 setInterval(refresh, 15000);
+
+async function postSimple(path, label){
+  try{ await api(path,{operator:'web'}); msg(label+' 完成','good'); await refresh(); }
+  catch(e){ msg(label+'失败：'+e.message,'bad'); }
+}
+async function exportAudit(){
+  try{
+    var since=document.getElementById('audit-since').value.trim()||'0';
+    var b=await api('audit/batch?since='+encodeURIComponent(since));
+    document.getElementById('audit-json').value=JSON.stringify(b);
+    msg('已导出 '+b.count+' 条事件','good');
+  }catch(e){ msg('导出失败：'+e.message,'bad'); }
+}
+async function importAudit(){
+  try{
+    var raw=document.getElementById('audit-json').value.trim();
+    var r=await api('audit/import',{batch:JSON.parse(raw)});
+    msg(r.message,r.accepted?'good':'bad'); await refresh();
+  }catch(e){ msg('导入失败：'+e.message,'bad'); }
+}

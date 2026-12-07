@@ -187,11 +187,83 @@ def s5():
         check(tab in html.decode("utf-8"), "页面标签 " + tab, "存在")
 
 
+def s6():
+    banner("S6", "配置管理：规则/类型/实例/文件/校验")
+    code, body, _ = req("/api/config/rules")
+    check(code == 200 and body["data"]["rule_version"] == "1.0.0",
+          "元规则模板可读", body["data"]["rule_version"])
+    code, body, _ = req("/api/config/types")
+    check(code == 200 and len(body["data"]) >= 4,
+          "类型模板列表", [t["type_id"] for t in body["data"]])
+    code, body, _ = req("/api/config/instances")
+    check(code == 200 and len(body["data"]) >= 1, "实例配置列表", len(body["data"]))
+    code, body, _ = req("/api/config/files")
+    check(code == 200 and len(body["data"]) >= 7 and all(f["exists"] for f in body["data"]),
+          "配置文件清单完整", len(body["data"]))
+    code, body, _ = req("/api/config/plan")
+    check(code == 200 and body["data"]["ok"] and len(body["data"]["items"]) >= 7,
+          "全量配置校验通过", len(body["data"]["items"]))
+    code, body, _ = req("/api/config/reload", "POST", {"operator": "e2e"})
+    check(code == 200 and len(body["data"]["loaded"]) >= 1,
+          "配置重载成功", body["data"]["loaded"])
+
+
+def s7():
+    banner("S7", "运行监控与能力发现")
+    code, body, _ = req("/api/operations")
+    check(code == 200 and "locks" in body["data"] and "child_views" in body["data"],
+          "运行视图可读", list(body["data"].keys()))
+    code, body, _ = req("/api/capabilities")
+    c = body["data"]
+    check(code == 200 and len(c["error_codes"]) >= 15 and
+          c["audit_chain"] and c["transport"] == "InProcessTransport",
+          "能力发现：错误码/传输/审计链", "codes=%d transport=%s" %
+          (len(c["error_codes"]), c["transport"]))
+    code, body, _ = req("/api/versions/resolve?version_set=vs-robot-mcu&policy=latest")
+    check(code == 200 and body["data"] and body["data"]["version"] == "2.0.0",
+          "版本解析接口", body["data"]["version"] if body["data"] else None)
+    code, body, _ = req("/api/audit/batch?since=0")
+    check(code == 200 and body["data"]["count"] > 0 and body["data"]["batch_hash"],
+          "审计批次导出", body["data"]["count"])
+
+
+def s8():
+    banner("S8", "版本运维与审计导入")
+    code, body, _ = req("/api/versions/gc", "POST", {
+        "version_set": "vs-robot-mcu", "retain": 5, "protect": []})
+    check(code == 200 and body["data"]["removed"] == [],
+          "GC 在保留期内不删除", body["data"]["removed"])
+    batch = req("/api/audit/batch?since=0")[1]["data"]
+    code, first, _ = req("/api/audit/import", "POST", {"batch": batch})
+    code, body, _ = req("/api/audit/import", "POST", {"batch": batch})
+    check(first["data"]["accepted"] and code == 200 and
+          not body["data"]["accepted"] and "重复" in body["data"]["message"],
+          "重复审计批次被幂等丢弃", "first=%s second=%s" %
+          (first["data"]["accepted"], body["data"]["message"]))
+    code, body, _ = req("/api/audit/import", "POST", {
+        "batch": {"events": [], "batch_hash": "x"}})
+    check(code == 200 and not body["data"]["accepted"], "空审计批次被拒",
+          body["data"]["message"])
+
+
+def s9():
+    banner("S9", "前端覆盖新管理视图")
+    code, js, _ = req("/app.js")
+    js = js.decode("utf-8")
+    for fn in ("renderConfig", "renderOps", "renderSystem", "postSimple",
+               "exportAudit", "importAudit"):
+        check(fn in js, "前端函数 " + fn, "存在")
+    code, html, _ = req("/")
+    html = html.decode("utf-8")
+    for tab in ("配置中心", "运行监控", "系统能力"):
+        check(tab in html, "页面标签 " + tab, "存在")
+
+
 def main():
     shutil.rmtree(WORK, ignore_errors=True)
     p = start(PORT, writable=True)
     try:
-        for f in (s1, s2, s3, s4, s5):
+        for f in (s1, s2, s3, s4, s5, s6, s7, s8, s9):
             f()
     finally:
         stop(p)

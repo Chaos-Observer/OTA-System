@@ -46,7 +46,9 @@ class WebState:
 
     def __init__(self, state_root: str, level: int = 1, node_id: str = "",
                  token: str = "", writable: bool = False,
-                 script_dir: str = "", upper_state: str = ""):
+                 script_dir: str = "", upper_state: str = "",
+                 config_root: str = "config", transport=None, notifier=None,
+                 daemon=None):
         self.state_root = state_root
         self.level = level
         self.node_id = node_id
@@ -54,6 +56,11 @@ class WebState:
         self.writable = writable
         self.script_dir = script_dir
         self.upper_state = upper_state
+        self.config_root = config_root
+        from .transport import InProcessTransport
+        self.transport = transport or InProcessTransport()
+        self.notifier = notifier
+        self.daemon = daemon
         os.makedirs(state_root, exist_ok=True)
 
     def fw(self) -> Framework:
@@ -185,8 +192,89 @@ class OtaHandler(BaseHTTPRequestHandler):
                 return {"chain_valid": fw.audit.chain_valid(),
                         "total": len(evs), "events": [as_dict(e) for e in evs[-int(q.get("last", "200")):]]}
             if path == "health":
-                return {"status": "ok", "level": fw.level, "node": fw.node_id,
-                        "writable": self.state.writable}
+                return {"status": "ok", "level": fw.level, "node": self.state.node_id,
+                        "writable": self.state.writable, "config_root": self.state.config_root}
+            if path == "config/rules":
+                from .rules import load_rule_template
+                return plain(load_rule_template(os.path.join(self.state.config_root,
+                                                             "rules.schema.yaml")))
+            if path == "config/types":
+                from .rules import load_type_template
+                d = os.path.join(self.state.config_root, "types")
+                return [plain(load_type_template(os.path.join(d, f)))
+                        for f in sorted(os.listdir(d)) if f.endswith(".yaml")]
+            if path == "config/instances":
+                from .rules import load_instance
+                d = os.path.join(self.state.config_root, "instances")
+                return [plain(load_instance(os.path.join(d, f)))
+                        for f in sorted(os.listdir(d)) if f.endswith(".yaml")]
+            if path == "config/files":
+                from .config_watch import ConfigWatcher
+                from .rules import config_paths
+                w = ConfigWatcher(config_paths(self.state.config_root))
+                return [{"path": os.path.relpath(p, self.state.config_root),
+                         "size": os.path.getsize(p) if os.path.exists(p) else 0,
+                         "exists": os.path.exists(p)} for p in w.paths]
+            if path == "config/plan":
+                from .rules import (load_archive, load_instance, load_rule_template,
+                                    load_type_template, validate_archive,
+                                    validate_instance, validate_type_template)
+                root = self.state.config_root
+                rules = load_rule_template(os.path.join(root, "rules.schema.yaml"))
+                out = []
+                tdir = os.path.join(root, "types")
+                tts = {}
+                for f in sorted(os.listdir(tdir)):
+                    if f.endswith(".yaml"):
+                        tt = load_type_template(os.path.join(tdir, f))
+                        tts[tt.type_id] = tt
+                        out.append({"kind": "type", "name": tt.type_id,
+                                    "errors": validate_type_template(tt, rules)})
+                idir = os.path.join(root, "instances")
+                for f in sorted(os.listdir(idir)):
+                    if f.endswith(".yaml"):
+                        inst = load_instance(os.path.join(idir, f))
+                        out.append({"kind": "instance", "name": inst.instance_id,
+                                    "errors": validate_instance(inst, tts.get(inst.type_id), rules)
+                                    if inst.type_id in tts else ["类型模板不存在"]})
+                mdir = os.path.join(root, "manifests")
+                for f in sorted(os.listdir(mdir)):
+                    if f.endswith(".json"):
+                        arc = load_archive(os.path.join(mdir, f))
+                        tt = tts.get(arc.type_id)
+                        out.append({"kind": "archive", "name": arc.version_set_id + "/" + arc.version,
+                                    "errors": validate_archive(arc, tt) if tt else ["类型模板不存在"]})
+                return {"ok": all(not x["errors"] for x in out), "items": out}
+            if path == "operations":
+                return {
+                    "dispatchable": {r.run_id: fw.dispatchable(r.run_id)
+                                     for r in fw.store.list_runs() if not r.closed},
+                    "locks": {i.instance_id: i.locked_by for i in fw.store.list_instances()},
+                    "leases": [{"task_id": t.task_id, "owner": t.claimed_by,
+                                "until": t.lease_until} for r in fw.store.list_runs()
+                               for t in r.tasks if t.claimed_by],
+                    "child_views": fw.store.load_child_views_meta(),
+                    "view_status": fw.view_status,
+                }
+            if path == "capabilities":
+                from .errors import CATALOG
+                from .plugin import PluginRegistry
+                from .transport import InProcessTransport
+                return {
+                    "error_codes": [plain(i) for i in CATALOG.values()],
+                    "plugins": sorted(PluginRegistry()._plugins.keys()),
+                    "transport": "InProcessTransport" if isinstance(self.state.transport, InProcessTransport) else type(self.state.transport).__name__,
+                    "notifier": type(self.state.notifier).__name__ if getattr(self.state, "notifier", None) else "AuditNotifier",
+                    "executor": bool(self.state.script_dir),
+                    "daemon": bool(self.state.daemon),
+                    "audit_chain": fw.audit.chain_valid(),
+                }
+            if path == "versions/resolve":
+                arc = fw.resolve_version(q["version_set"], q.get("policy", "latest"),
+                                         q.get("version", ""), q.get("device_type", ""))
+                return plain(arc) if arc else None
+            if path == "audit/batch":
+                return fw.export_audit_batch(int(q.get("since", "0")))
             raise ApiError(404, "未知 GET 接口: " + path)
 
         if method == "POST":
@@ -227,6 +315,57 @@ class OtaHandler(BaseHTTPRequestHandler):
                                   node_id="U")
                 fw.report_up(upper, aggregate)
                 return {"aggregate": aggregate, "upper_view": upper.view_status}
+            if path == "config/reload":
+                from .config_watch import ConfigWatcher
+                from .rules import (config_paths, load_instance, load_rule_template,
+                                    load_type_template, validate_instance)
+                root = self.state.config_root
+                watcher = ConfigWatcher(config_paths(root))
+                changed = watcher.changed()
+                rules = load_rule_template(os.path.join(root, "rules.schema.yaml"))
+                tdir = os.path.join(root, "types")
+                idir = os.path.join(root, "instances")
+                loaded, skipped = [], []
+                for f in sorted(os.listdir(idir)):
+                    if not f.endswith(".yaml"):
+                        continue
+                    inst = load_instance(os.path.join(idir, f))
+                    old = fw.store.load_instance(inst.instance_id)
+                    if old and old.locked_by:
+                        skipped.append({"instance": inst.instance_id, "reason": "locked"})
+                        continue
+                    tt_path = os.path.join(tdir, inst.type_id + ".yaml")
+                    if not os.path.exists(tt_path):
+                        skipped.append({"instance": inst.instance_id, "reason": "no type template"})
+                        continue
+                    errs = validate_instance(inst, load_type_template(tt_path), rules)
+                    if errs:
+                        skipped.append({"instance": inst.instance_id, "reason": "; ".join(errs)})
+                        continue
+                    fw.register_instance(inst)
+                    loaded.append(inst.instance_id)
+                fw.append_audit("config_reloaded", b.get("operator") or "web",
+                                {"changed": changed, "loaded": loaded, "skipped": skipped})
+                return {"changed": changed, "loaded": loaded, "skipped": skipped}
+            if path == "versions/publish":
+                from .rules import load_archive, validate_archive
+                from .rules import load_type_template
+                arc = load_archive(b["path"]) if os.path.isabs(b["path"]) else \
+                      load_archive(os.path.join(self.state.config_root, "manifests", b["path"]))
+                tt_path = os.path.join(self.state.config_root, "types", arc.type_id + ".yaml")
+                if os.path.exists(tt_path):
+                    errs = validate_archive(arc, load_type_template(tt_path))
+                    if errs:
+                        raise ApiError(400, "; ".join(errs))
+                fw.publish_archive(arc)
+                return plain(arc)
+            if path == "versions/gc":
+                removed = fw.gc_versions(b["version_set"], int(b.get("retain", 5)),
+                                         b.get("protect", []))
+                return {"removed": removed}
+            if path == "audit/import":
+                ok, msg = fw.import_audit_batch(b.get("batch", {}))
+                return {"accepted": ok, "message": msg}
             raise ApiError(404, "未知 POST 接口: " + path)
         raise ApiError(405, "不支持的方法: " + method)
 
@@ -266,11 +405,13 @@ def main(argv=None) -> int:
     p.add_argument("--writable", action="store_true", help="允许写操作（默认只读）")
     p.add_argument("--script-dir", default="", help="执行器脚本目录")
     p.add_argument("--upper-state", default="", help="级联上报上级状态目录")
+    p.add_argument("--config-root", default="config", help="配置文件根目录")
     a = p.parse_args(argv)
 
     upper = a.upper_state or os.path.join(a.state_root, "upper")
     OtaHandler.state = WebState(a.state_root, a.level, a.node, a.token,
-                                a.writable, a.script_dir, upper)
+                                a.writable, a.script_dir, upper,
+                                config_root=a.config_root)
     srv = ThreadingHTTPServer((a.host, a.port), OtaHandler)
     print("[web] http://%s:%d  level=%d writable=%s token=%s" %
           (a.host, a.port, a.level, a.writable, "on" if a.token else "off"), flush=True)
