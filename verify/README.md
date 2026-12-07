@@ -11,8 +11,9 @@
 - `sim_infra.py` — 基础设施仿真：MQTT QoS/重连重放、插件路由与故障隔离、配置广播、跨实例租约 CAS，16 项断言
 - `single_host.py` — 单机部署基线：同机多进程租约 CAS、同进程传输、插件执行器、级联、重启恢复，15 项断言
 - `ota_review_fixes.py` — 交付审查修复回归：7 项真实缺陷的针对性断言，10 项断言
+- `web_e2e.py` — Web 管理界面端到端：真实 HTTP 服务、认证、只读、写操作链路、静态资源，33 项断言
 
-合计 222 项断言全部通过。另有 `tests/` 标准单元测试 15 项（`python -m unittest discover -s tests`）。前两份结果见 `docs/最小闭环验证报告.md`，v1.1 见设计说明第 9 节。
+合计 255 项断言全部通过。另有 `tests/` 标准单元测试 15 项（`python -m unittest discover -s tests`）。前两份结果见 `docs/最小闭环验证报告.md`，v1.1 见设计说明第 9 节。
 
 ## 目的
 
@@ -39,6 +40,7 @@ python ota_design_v13.py   # v1.3 架构补全
 python sim_infra.py        # 基础设施仿真（MQTT/插件/广播/CAS）
 python single_host.py      # 单机部署基线
 python ota_review_fixes.py # 交付审查修复回归
+python web_e2e.py           # Web 端到端（自建数据，CI 可跑）
 ```
 
 ## 运行 C++ 版

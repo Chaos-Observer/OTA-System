@@ -40,5 +40,7 @@ jobs:
         run: python verify/single_host.py
       - name: 交付审查修复回归
         run: python verify/ota_review_fixes.py
+      - name: Web 管理界面端到端
+        run: python verify/web_e2e.py
       - name: CLI 配置校验
         run: python -m ota.cli plan

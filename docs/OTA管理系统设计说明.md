@@ -754,3 +754,46 @@ WHERE task_id=? AND state='PENDING'
 
 生产包交付前 222 项断言 + 15 项单元测试全部通过。所有修复都有对应的复现断言，
 避免"修了但没验证"。
+
+---
+
+## 17. Web 管理界面
+
+### 17.1 定位
+
+Web 层是可插拔的**管理入口**，不是框架内核。它直接调用 `Framework` 的公开方法，
+与 CLI 完全等价；不新增领域对象、不改变状态机、不绕过审计。
+
+### 17.2 技术选择
+
+- 标准库 `http.server.ThreadingHTTPServer`，零第三方依赖——边缘侧部署不引入新组件
+- 前端静态 HTML/CSS/JS，无构建工具，随包安装
+- 每次请求重新构造 Framework（共享同一 db/wal），不持有跨请求状态
+- 15 秒轮询刷新，不用 WebSocket
+
+### 17.3 安全
+
+| 机制 | 实现 |
+|---|---|
+| 默认只读 | 所有 POST 需 `--writable`，否则 403 |
+| 认证 | 可选 Bearer token，`hmac.compare_digest` 常量时间比较 |
+| 绑定地址 | 默认 127.0.0.1；对外需显式 `--host 0.0.0.0` |
+| 审计 | 所有写操作经 Framework，自然进入哈希链 |
+| 前端权限 | 只读勾选只控制按钮显隐，真正权限在服务端 |
+
+### 17.4 接口分组
+
+读：`overview / instances / archives / runs / audit / health`
+写：`runs(POST) / runs/<id>/{approve,reject,execute,abort,rollback} / report / tick / cascade-report`
+
+### 17.5 边界
+
+- HTTP 明文不提供传输加密，生产需反向代理 TLS
+- 无用户体系与细粒度 RBAC，只有单一 token
+- 前端不做本地状态管理，刷新间隔内可能看到短暂旧状态
+- 不替代 CLI：批量操作、脚本调试、离线排障仍用 CLI
+
+### 17.6 验证
+
+`verify/web_e2e.py` 自建初始数据、启动真实服务，33 项断言覆盖只读/认证/
+建单/执行/回退/中止/审计/静态资源，可在 CI 独立运行。

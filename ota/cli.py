@@ -21,6 +21,7 @@
   approve/reject    审批切换单
   resolve/gc-versions   版本集解析与回收
   reload            热加载配置（锁定的实例跳过）
+  web               启动 Web 管理界面
 
 用法见 python -m ota.cli --help
 """
@@ -406,6 +407,17 @@ def cmd_serve(args) -> int:
     return 0
 
 
+def cmd_web(args) -> int:
+    from .web import main as web_main
+    return web_main([
+        "--state-root", args.state_root, "--host", args.host,
+        "--port", str(args.port), "--level", str(args.level),
+        "--node", args.node, "--token", args.token,
+        "--script-dir", args.script_dir,
+        "--upper-state", args.upper_state,
+    ] + (["--writable"] if args.writable else []))
+
+
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(prog="ota", description="OTA 管理框架命令行")
     sub = p.add_subparsers(dest="command")
@@ -529,6 +541,18 @@ def build_parser() -> argparse.ArgumentParser:
 
     sp = sub.add_parser("reload", help="热加载配置")
     sp.set_defaults(func=cmd_reload)
+
+    sp = sub.add_parser("web", help="启动 Web 管理界面")
+    sp.add_argument("--state-root", default=STATE_ROOT)
+    sp.add_argument("--host", default="127.0.0.1")
+    sp.add_argument("--port", type=int, default=8080)
+    sp.add_argument("--level", type=int, default=1)
+    sp.add_argument("--node", default="")
+    sp.add_argument("--token", default="")
+    sp.add_argument("--writable", action="store_true", help="允许写操作（默认只读）")
+    sp.add_argument("--script-dir", default="")
+    sp.add_argument("--upper-state", default="")
+    sp.set_defaults(func=cmd_web)
     return p
 
 

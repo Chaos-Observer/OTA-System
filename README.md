@@ -18,6 +18,8 @@ python -m ota.cli execute --run <RUN_ID> --script-dir /path/to/scripts   # 自�
 python -m ota.cli approve --run <RUN_ID> --operator boss --level 2       # 需审批时
 python -m ota.cli status --run <RUN_ID>
 python -m ota.cli serve --interval 5 --stale-after 120 --upper-level 1   # 常驻编排
+python -m ota.cli web --host 127.0.0.1 --port 8080                       # Web 管理界面（只读）
+python -m ota.cli web --port 8080 --writable --token mysecret            # 可写 + 认证
 ```
 
 安装后也可用 `ota` 命令替代 `python -m ota.cli`。
@@ -26,7 +28,8 @@ python -m ota.cli serve --interval 5 --stale-after 120 --upper-level 1   # 常�
 
 | 目录 | 内容 |
 |---|---|
-| `ota/` | 框架包：模型、规则校验、SQLite 存储、审计链、引擎、执行器、版本集、审批、租约、通知、CLI、守护循环 |
+| `ota/` | 框架包：模型、规则校验、SQLite 存储、审计链、引擎、执行器、版本集、审批、租约、通知、CLI、守护循环、Web API |
+| `ota/web/` | Web 管理界面静态资源（HTML/CSS/JS，无构建工具） |
 | `config/` | 元规则模板、类型模板、实例配置、版本档 manifest |
 | `sim/` | 离散事件模拟层：虚拟时钟、虚拟设备、分区网络、级联节点、场景运行器 |
 | `verify/` | 可复现验证程序（闭环、边界、v1.1 设计、v1.2 可靠性、离散事件模拟） |
@@ -46,9 +49,10 @@ python verify/ota_design_v13.py   # v1.3：执行器/版本集/审批/租约/热
 python verify/sim_infra.py        # 基础设施仿真：MQTT/插件/广播/租约 CAS
 python verify/single_host.py      # 单机部署基线（默认形态）
 python verify/ota_review_fixes.py # 交付审查修复回归
+python verify/web_e2e.py          # Web 端到端
 ```
 
-合计 222 项断言，全部以实测状态/审计事件为证据。
+合计 255 项断言，全部以实测状态/审计事件为证据。
 
 ## 文档
 
@@ -56,6 +60,16 @@ python verify/ota_review_fixes.py # 交付审查修复回归
 - [配置文件与数据模型](docs/配置文件与数据模型.md) — 字段格式与对象关系
 - [部署与运维手册](docs/部署与运维手册.md) — 安装、级联部署、故障处理
 - [验证报告](docs/最小闭环验证报告.md)、[生产实现集成验证报告](docs/生产实现集成验证报告.md)、[模拟验证报告](docs/模拟验证报告.md)
+
+## Web 管理界面
+
+零第三方依赖，标准库 `http.server`。边缘侧默认绑定 `127.0.0.1`，服务侧可显式
+`--host 0.0.0.0` 并配 `--token`。默认只读，`--writable` 才开放建单/审批/执行/回退/中止。
+
+界面包含仪表盘、实例、版本档、切换单、审计五个视图；切换单详情显示逐台任务的
+阶段、进度、错误码与日志引用。操作均经 Framework 方法，写入审计链。
+
+详见 [部署与运维手册](docs/部署与运维手册.md) 第 13 节。
 
 ## 已知边界
 

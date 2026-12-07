@@ -1,0 +1,35 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>OTA 实例管理</title>
+<link rel="stylesheet" href="/style.css">
+</head>
+<body>
+<div class="wrap">
+  <div class="top">
+    <div><h1>OTA 实例管理</h1><div class="sub" id="subtitle">正在连接…</div></div>
+    <div class="row" style="margin:0">
+      <label class="sub">Token <input id="token" type="password" placeholder="可选" style="width:110px"></label>
+      <label class="sub"><input id="readonly" type="checkbox" checked> 只读</label>
+      <button class="act" onclick="refresh()">刷新</button>
+    </div>
+  </div>
+  <div id="message"></div>
+  <div class="tabs">
+    <button class="tab on" data-tab="dash" onclick="tab('dash')">仪表盘</button>
+    <button class="tab" data-tab="instances" onclick="tab('instances')">实例</button>
+    <button class="tab" data-tab="archives" onclick="tab('archives')">版本档</button>
+    <button class="tab" data-tab="runs" onclick="tab('runs')">切换单</button>
+    <button class="tab" data-tab="audit" onclick="tab('audit')">审计</button>
+  </div>
+  <div id="v-dash"></div>
+  <div id="v-instances" style="display:none"></div>
+  <div id="v-archives" style="display:none"></div>
+  <div id="v-runs" style="display:none"></div>
+  <div id="v-audit" style="display:none"></div>
+</div>
+<script src="/app.js"></script>
+</body>
+</html>

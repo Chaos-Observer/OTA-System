@@ -79,7 +79,14 @@ def invoke_script(script_dir: str, entrypoint: str, context: Dict,
     """
     path = os.path.join(script_dir, entrypoint)
     if not os.path.exists(path):
-        raise FileNotFoundError("脚本入口不存在: " + path)
+        # 脚本缺失是执行失败，不是 API 错误：返回合法失败帧，任务进 WAIT_CONFIRM
+        return {
+            "task_id": context.get("task_id", ""), "status": "FAILED",
+            "current_version": "", "self_accept_result": {"passed": False},
+            "error_code": "SCRIPT_NOT_FOUND", "log_ref": path,
+            "timestamp": datetime.now(timezone.utc).isoformat(timespec="milliseconds"),
+            "nonce": uuid.uuid4().hex,
+        }
     proc = subprocess.run(
         [path],
         input=json.dumps(context, ensure_ascii=False),
