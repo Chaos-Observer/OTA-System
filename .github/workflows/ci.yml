@@ -50,5 +50,7 @@ jobs:
         run: python verify/executor_parity.py
       - name: 业务脚本接入契约
         run: python verify/script_contract_e2e.py
+      - name: 扩展模拟场景
+        run: python verify/sim_extended_e2e.py
       - name: CLI 配置校验
         run: python -m ota.cli plan

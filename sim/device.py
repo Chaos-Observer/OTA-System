@@ -71,12 +71,13 @@ class VirtualDevice:
 
     # ---------- 内部阶段 ----------
     def _do_precheck(self) -> None:
-        passed = self.on_precheck(self.b.hw_model)
+        hw = "unknown-model" if self.b.precheck_reject else self.b.hw_model
+        passed = self.on_precheck(hw)
         self.results.append(("precheck", passed))
         if not passed:
             if self.boundary:
                 self.boundary.emit("DEVICE_PRECHECK_REJECT", "device",
-                                   {"device": self.b.device_id, "hw": self.b.hw_model},
+                                   {"device": self.b.device_id, "hw": hw},
                                    evidence="precheck 拒绝，任务进入 REJECTED")
             return
         self._run_stage("fetch", 20, self._do_apply)

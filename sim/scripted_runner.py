@@ -34,9 +34,8 @@ class ScriptedRunner:
             "current_version": context.get("target_version", {}).get("version", ""),
         }
         if entrypoint == "precheck":
-            if self.b.precheck_reject:
-                return dict(base, hw_model="unknown-model")
-            return dict(base, hw_model=self.b.hw_model)
+            return dict(base, hw_model="unknown-model" if self.b.precheck_reject
+                        else self.b.hw_model)
         # 业务描述的阶段名（fetch/apply/accept）与执行器入口名（fetch_artifacts/apply_update）不同
         stage_alias = {"fetch_artifacts": "fetch", "build_manifest": "verify",
                        "apply_update": "apply", "self_accept": "accept"}
