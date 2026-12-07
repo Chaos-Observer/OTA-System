@@ -368,8 +368,16 @@ class OtaHandler(BaseHTTPRequestHandler):
             if path == "versions/publish":
                 from .rules import load_archive, validate_archive
                 from .rules import load_type_template
-                arc = load_archive(b["path"]) if os.path.isabs(b["path"]) else \
-                      load_archive(os.path.join(self.state.config_root, "manifests", b["path"]))
+                # 安全：只接受 manifests 目录下的相对文件名，拒绝绝对路径与 .. 穿越
+                name = b.get("path", "")
+                if not isinstance(name, str) or not name or \
+                        os.path.basename(name) != name or name in (".", ".."):
+                    raise ApiError(400, "path 必须是 manifests 目录下的文件名")
+                base = os.path.abspath(os.path.join(self.state.config_root, "manifests"))
+                target = os.path.abspath(os.path.join(base, name))
+                if os.path.commonpath([base, target]) != base or not os.path.isfile(target):
+                    raise ApiError(400, "版本档文件不存在或越界")
+                arc = load_archive(target)
                 tt_path = os.path.join(self.state.config_root, "types", arc.type_id + ".yaml")
                 if os.path.exists(tt_path):
                     errs = validate_archive(arc, load_type_template(tt_path))

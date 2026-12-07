@@ -73,7 +73,23 @@ function renderArchives(){
   state.archives.forEach(function(a){
     h += '<tr><td>'+esc(a.version_set_id)+'</td><td>'+esc(a.version)+'</td><td>'+esc(a.type_id)+'</td><td>'+esc(a.manifest_hash)+'</td><td>'+Math.round(a.security_version||0)+'</td><td>'+esc((a.dependencies||[]).join(', '))+'</td></tr>';
   });
-  document.getElementById('v-archives').innerHTML = h+'</tbody></table></div>';
+  h += '</tbody></table></div>';
+  h += '<div class="panel"><h2>版本解析</h2><div class="row">';
+  h += '<input id="res-vs" placeholder="版本集" value="vs-robot-mcu">';
+  h += '<select id="res-policy"><option value="latest">latest</option><option value="exact">exact</option></select>';
+  h += '<input id="res-ver" placeholder="版本（exact 时填）">';
+  h += '<button class="act" onclick="resolveVersion()">解析</button></div>';
+  h += '<div id="res-result" class="sub"></div></div>';
+  if(!readonly()){
+    h += '<div class="panel"><h2>版本运维</h2><div class="row">';
+    h += '<input id="pub-file" placeholder="manifests 下的文件名" value="mcu-2.0.0.json">';
+    h += '<button class="act" onclick="publishVersion()">发布版本档</button></div>';
+    h += '<div class="row"><input id="gc-vs" placeholder="版本集" value="vs-robot-mcu">';
+    h += '<input id="gc-retain" type="number" value="5" style="width:70px">';
+    h += '<input id="gc-protect" placeholder="保护版本，逗号分隔">';
+    h += '<button class="act" onclick="gcVersions()">回收旧版本</button></div></div>';
+  }
+  document.getElementById('v-archives').innerHTML = h;
 }
 function renderRuns(){
   var h='<div class="panel"><h2>切换单</h2>'+runTable(state.runs)+'</div>';
@@ -230,4 +246,30 @@ async function importAudit(){
     var r=await api('audit/import',{batch:JSON.parse(raw)});
     msg(r.message,r.accepted?'good':'bad'); await refresh();
   }catch(e){ msg('导入失败：'+e.message,'bad'); }
+}
+
+async function resolveVersion(){
+  try{
+    var vs=document.getElementById('res-vs').value.trim();
+    var p=document.getElementById('res-policy').value;
+    var v=document.getElementById('res-ver').value.trim();
+    var a=await api('versions/resolve?version_set='+encodeURIComponent(vs)+'&policy='+p+'&version='+encodeURIComponent(v));
+    document.getElementById('res-result').textContent = a ? (a.version_set_id+' '+a.version+' · '+a.manifest_hash+' · 安全版本 '+a.security_version) : '未找到匹配版本';
+  }catch(e){ msg('解析失败：'+e.message,'bad'); }
+}
+async function publishVersion(){
+  try{
+    var f=document.getElementById('pub-file').value.trim();
+    var a=await api('versions/publish',{path:f});
+    msg('已发布 '+a.version_set_id+' '+a.version,'good'); await refresh();
+  }catch(e){ msg('发布失败：'+e.message,'bad'); }
+}
+async function gcVersions(){
+  try{
+    var vs=document.getElementById('gc-vs').value.trim();
+    var retain=parseInt(document.getElementById('gc-retain').value,10)||5;
+    var protect=document.getElementById('gc-protect').value.split(',').map(function(x){return x.trim()}).filter(Boolean);
+    var r=await api('versions/gc',{version_set:vs,retain:retain,protect:protect});
+    msg('已回收 '+r.removed.length+' 个版本：'+(r.removed.join(', ')||'无'),'good'); await refresh();
+  }catch(e){ msg('回收失败：'+e.message,'bad'); }
 }

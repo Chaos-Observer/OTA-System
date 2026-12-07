@@ -257,7 +257,8 @@ def s9():
     code, js, _ = req("/app.js")
     js = js.decode("utf-8")
     for fn in ("renderConfig", "renderOps", "renderSystem", "postSimple",
-               "exportAudit", "importAudit"):
+               "exportAudit", "importAudit", "resolveVersion",
+               "publishVersion", "gcVersions"):
         check(fn in js, "前端函数 " + fn, "存在")
     code, html, _ = req("/")
     html = html.decode("utf-8")
@@ -265,11 +266,32 @@ def s9():
         check(tab in html, "页面标签 " + tab, "存在")
 
 
+def s10():
+    banner("S10", "安全：版本发布路径校验")
+    import tempfile
+    d = tempfile.mkdtemp()
+    evil = os.path.join(d, "evil.json")
+    with open(evil, "w", encoding="utf-8") as f:
+        f.write('{"version_set_id":"EVIL","version":"9.9.9",'
+                '"type_id":"mcu_firmware","manifest_hash":"evil"}')
+    for path, label in ((evil, "绝对路径"), ("../evil.json", "上级目录穿越"),
+                        ("sub/file.json", "子目录")):
+        code, body, _ = req("/api/versions/publish", "POST", {"path": path})
+        check(code == 400 and not body["ok"], "拒绝" + label, body["error"])
+    code, body, _ = req("/api/versions/publish", "POST", {"path": ""})
+    check(code == 400, "拒绝空路径", body["error"])
+    # 合法文件名应能正确发布
+    code, body, _ = req("/api/versions/publish", "POST",
+                        {"path": "mcu-2.0.0.json"})
+    check(code == 200 and body["data"]["version"] == "2.0.0",
+          "合法文件名可发布", body.get("data", {}).get("version", body))
+
+
 def main():
     shutil.rmtree(WORK, ignore_errors=True)
     p = start(PORT, writable=True)
     try:
-        for f in (s1, s2, s3, s4, s5, s6, s7, s8, s9):
+        for f in (s1, s2, s3, s4, s5, s6, s7, s8, s9, s10):
             f()
     finally:
         stop(p)
