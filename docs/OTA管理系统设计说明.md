@@ -825,3 +825,44 @@ Web 层覆盖领域对象与运行控制的全部管理维度：
 已改为只接受 `manifests/` 下的纯文件名：`os.path.basename(name) == name`、
 拒绝 `.`/`..`、用 `commonpath` 校验解析后路径仍在 manifests 目录内。
 `verify/web_e2e.py` S10 覆盖绝对路径、上级穿越、子目录、空路径与合法文件名五种情况。
+
+---
+
+## 18. 实例迁移包
+
+### 18.1 边界
+
+迁移包搬运"定义"：`rules.schema.yaml`、类型模板、实例配置、版本档 manifest、
+脚本集七入口。不搬运"现场事实"：`ota.db` 的切换单/任务/锁/租约、审计链、
+目标指针当前值、设备成员快照。
+
+理由：现场事实属于设备当前状态，复制到新现场会制造假象——新现场的设备
+可能根本不是那个版本，锁和租约更是无意义。
+
+### 18.2 包结构
+
+```
+ota-bundle-<instance>-<version>.tar.gz
+├── manifest.json                  包版本/来源/逐文件哈希/bundle_hash
+├── payload/config/                规则、类型模板、实例、manifest
+└── payload/scripts/<set>/<ver>/   七入口 + script.yaml
+```
+
+`--with-archives` 额外带版本档实体；`--with-members` 保留设备成员快照。
+
+### 18.3 校验
+
+pack 时逐文件计算 SHA-256 写入 manifest；unpack 时重算并核对 manifest 自身摘要，
+任一不符整包拒绝。包内路径白名单拒绝绝对路径、`..` 穿越与反斜杠。
+
+### 18.4 已知约束
+
+- 导入只落配置文件与脚本文件，不写运行时状态，不自动执行 `init`
+- 实例 ID 与配置文件名允许不同，导入时按 ID 匹配查找
+- 配置冲突默认拒绝覆盖，`--force` 显式覆盖
+- 脚本集哈希来自 `ScriptRef`，包内 `script.yaml` 记录逐文件哈希供核对
+
+### 18.5 验证
+
+`verify/bundle_e2e.py` 21 项断言覆盖创建、检查、校验、篡改检测、导入、
+重复导入保护、成员清空策略、CLI 与 Web 接口。全项目 308 项断言 + 15 项单测。

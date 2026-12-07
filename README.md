@@ -20,6 +20,8 @@ python -m ota.cli status --run <RUN_ID>
 python -m ota.cli serve --interval 5 --stale-after 120 --upper-level 1   # 常驻编排
 python -m ota.cli web --host 127.0.0.1 --port 8080                       # Web 管理界面（只读）
 python -m ota.cli web --port 8080 --writable --token mysecret            # 可写 + 认证
+python -m ota.cli bundle create --output bundle.tar.gz --scripts-root scripts
+python -m ota.cli bundle verify --bundle bundle.tar.gz
 ```
 
 安装后也可用 `ota` 命令替代 `python -m ota.cli`。
@@ -50,9 +52,10 @@ python verify/sim_infra.py        # 基础设施仿真：MQTT/插件/广播/租�
 python verify/single_host.py      # 单机部署基线（默认形态）
 python verify/ota_review_fixes.py # 交付审查修复回归
 python verify/web_e2e.py          # Web 端到端
+python verify/bundle_e2e.py       # 实例迁移包
 ```
 
-合计 287 项断言，全部以实测状态/审计事件为证据。
+合计 308 项断言，全部以实测状态/审计事件为证据。
 
 ## 文档
 
@@ -60,6 +63,14 @@ python verify/web_e2e.py          # Web 端到端
 - [配置文件与数据模型](docs/配置文件与数据模型.md) — 字段格式与对象关系
 - [部署与运维手册](docs/部署与运维手册.md) — 安装、级联部署、故障处理
 - [验证报告](docs/最小闭环验证报告.md)、[生产实现集成验证报告](docs/生产实现集成验证报告.md)、[模拟验证报告](docs/模拟验证报告.md)
+
+## 实例迁移包
+
+打包的是**定义**（实例/类型模板/规则/脚本集/版本档），不是现场事实（切换单/锁/租约/审计/设备快照）。
+默认清空设备成员快照，迁移后须重新对齐；`--with-members` 保留但标待核对。
+包内 manifest 逐文件 SHA-256，pack/unpack 都校验，篡改即拒绝。
+
+详见 [部署与运维手册](docs/部署与运维手册.md) 第 14 节。
 
 ## Web 管理界面
 

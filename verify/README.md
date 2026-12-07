@@ -12,8 +12,9 @@
 - `single_host.py` — 单机部署基线：同机多进程租约 CAS、同进程传输、插件执行器、级联、重启恢复，15 项断言
 - `ota_review_fixes.py` — 交付审查修复回归：7 项真实缺陷的针对性断言，10 项断言
 - `web_e2e.py` — Web 管理界面端到端：真实 HTTP 服务、认证、只读、写操作链路、路径穿越防护、静态资源，65 项断言
+- `bundle_e2e.py` — 实例迁移包：创建/校验/篡改检测/导入/CLI/Web，21 项断言
 
-合计 287 项断言全部通过。另有 `tests/` 标准单元测试 15 项（`python -m unittest discover -s tests`）。前两份结果见 `docs/最小闭环验证报告.md`，v1.1 见设计说明第 9 节。
+合计 308 项断言全部通过。另有 `tests/` 标准单元测试 15 项（`python -m unittest discover -s tests`）。前两份结果见 `docs/最小闭环验证报告.md`，v1.1 见设计说明第 9 节。
 
 ## 目的
 
@@ -41,6 +42,7 @@ python sim_infra.py        # 基础设施仿真（MQTT/插件/广播/CAS）
 python single_host.py      # 单机部署基线
 python ota_review_fixes.py # 交付审查修复回归
 python web_e2e.py           # Web 端到端（自建数据，CI 可跑）
+python bundle_e2e.py        # 实例迁移包端到端
 ```
 
 ## 运行 C++ 版

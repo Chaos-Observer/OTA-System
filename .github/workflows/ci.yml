@@ -42,5 +42,7 @@ jobs:
         run: python verify/ota_review_fixes.py
       - name: Web 管理界面端到端
         run: python verify/web_e2e.py
+      - name: 实例迁移包端到端
+        run: python verify/bundle_e2e.py
       - name: CLI 配置校验
         run: python -m ota.cli plan

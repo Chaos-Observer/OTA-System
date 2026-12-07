@@ -5,6 +5,7 @@
 脚本集由运维独立维护，框架只通过引用调用，不解析脚本内容。
 """
 
+from .bundle import create_bundle, import_bundle, inspect_bundle
 from .config_watch import ConfigWatcher
 from .daemon import Daemon
 from .errors import ErrorCode, ErrorInfo, classify
@@ -43,5 +44,6 @@ __all__ = [
     "CallableRunner", "ErrorCode", "classify", "Notifier", "AuditNotifier",
     "LoggingNotifier", "WebhookNotifier", "NotifierChain", "VersionSetService",
     "ConfigWatcher", "DevicePlugin", "PluginRegistry", "Transport",
+    "create_bundle", "inspect_bundle", "import_bundle",
     "InProcessTransport",
 ]

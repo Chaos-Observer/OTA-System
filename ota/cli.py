@@ -22,6 +22,7 @@
   resolve/gc-versions   版本集解析与回收
   reload            热加载配置（锁定的实例跳过）
   web               启动 Web 管理界面
+  bundle            实例迁移包：create/inspect/verify/import
 
 用法见 python -m ota.cli --help
 """
@@ -418,6 +419,44 @@ def cmd_web(args) -> int:
     ] + (["--writable"] if args.writable else []))
 
 
+def cmd_bundle(args) -> int:
+    from .bundle import create_bundle, import_bundle, inspect_bundle
+    try:
+        if args.action == "create":
+            r = create_bundle(args.instance, args.config_root, args.output,
+                              scripts_root=args.scripts_root,
+                              with_archives=args.with_archives,
+                              with_members=args.with_members,
+                              operator=args.operator)
+            print("已创建迁移包 %s（%d 文件，hash=%s）" %
+                  (r["bundle"], r["files"], r["bundle_hash"][:16]))
+        elif args.action in ("inspect", "verify"):
+            r = inspect_bundle(args.bundle, verify=(args.action == "verify"))
+            print("实例=%s 包版本=%s 文件=%d 校验=%s" %
+                  (r["instance_id"], r["bundle_version"], r["files"],
+                   "通过" if r["valid"] else "失败"))
+            if r["problems"]:
+                for p in r["problems"][:10]:
+                    print("  - %s: %s" % (p["path"], p["reason"]))
+                return 1
+            if args.action == "inspect":
+                m = r["manifest"]
+                for k in ("created_at", "created_by", "target_version_baseline",
+                          "script_set_id", "script_version", "with_archives", "with_members"):
+                    print("  %s: %s" % (k, m.get(k)))
+        elif args.action == "import":
+            r = import_bundle(args.bundle, args.config_root,
+                              scripts_root=args.scripts_root,
+                              operator=args.operator, force=args.force)
+            print("已导入实例 %s，脚本文件 %d 个" %
+                  (r["instance_id"], len(r["scripts_copied"])))
+            print("  " + r["note"])
+        return 0
+    except (ValueError, OSError) as e:
+        print("bundle 操作失败: " + str(e))
+        return 1
+
+
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(prog="ota", description="OTA 管理框架命令行")
     sub = p.add_subparsers(dest="command")
@@ -553,6 +592,19 @@ def build_parser() -> argparse.ArgumentParser:
     sp.add_argument("--script-dir", default="")
     sp.add_argument("--upper-state", default="")
     sp.set_defaults(func=cmd_web)
+
+    sp = sub.add_parser("bundle", help="实例迁移包管理")
+    sp.add_argument("action", choices=["create", "inspect", "verify", "import"])
+    sp.add_argument("--instance", default="inst-robot-mcu-v2")
+    sp.add_argument("--bundle", default="", help="包路径（inspect/verify/import）")
+    sp.add_argument("--output", default="ota-bundle.tar.gz", help="输出路径（create）")
+    sp.add_argument("--config-root", default=CONFIG_ROOT)
+    sp.add_argument("--scripts-root", default="")
+    sp.add_argument("--with-archives", action="store_true")
+    sp.add_argument("--with-members", action="store_true")
+    sp.add_argument("--force", action="store_true", help="覆盖已存在实例配置")
+    sp.add_argument("--operator", default="cli")
+    sp.set_defaults(func=cmd_bundle)
     return p
 
 

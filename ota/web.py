@@ -293,6 +293,12 @@ class OtaHandler(BaseHTTPRequestHandler):
                 return plain(arc) if arc else None
             if path == "audit/batch":
                 return fw.export_audit_batch(int(q.get("since", "0")))
+            if path == "bundle/inspect":
+                from .bundle import inspect_bundle
+                bp = q.get("path", "")
+                if not bp or not os.path.isfile(bp):
+                    raise ApiError(400, "迁移包不存在")
+                return inspect_bundle(bp, verify=q.get("verify") == "1")
             raise ApiError(404, "未知 GET 接口: " + path)
 
         if method == "POST":
@@ -392,6 +398,25 @@ class OtaHandler(BaseHTTPRequestHandler):
             if path == "audit/import":
                 ok, msg = fw.import_audit_batch(b.get("batch", {}))
                 return {"accepted": ok, "message": msg}
+            if path == "bundle/create":
+                from .bundle import create_bundle
+                out = b.get("output", "")
+                if not out or not os.path.isabs(out):
+                    raise ApiError(400, "output 必须是绝对路径")
+                return create_bundle(b.get("instance_id", ""), self.state.config_root,
+                                     out, scripts_root=b.get("scripts_root", ""),
+                                     with_archives=bool(b.get("with_archives")),
+                                     with_members=bool(b.get("with_members")),
+                                     operator=b.get("operator") or "web")
+            if path == "bundle/import":
+                from .bundle import import_bundle
+                bp = b.get("path", "")
+                if not bp or not os.path.isfile(bp):
+                    raise ApiError(400, "迁移包不存在")
+                return import_bundle(bp, self.state.config_root,
+                                     scripts_root=b.get("scripts_root", ""),
+                                     operator=b.get("operator") or "web",
+                                     force=bool(b.get("force")))
             raise ApiError(404, "未知 POST 接口: " + path)
         raise ApiError(405, "不支持的方法: " + method)
 
