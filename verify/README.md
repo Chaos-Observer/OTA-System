@@ -17,8 +17,9 @@
 - `executor_parity.py` — 执行链路一致性：模拟经生产 Executor 驱动，22 项断言
 - `script_contract_e2e.py` — 业务脚本接入契约：目录校验、模拟描述、生产执行，9 项断言
 - `sim_extended_e2e.py` — 扩展模拟：审批门禁、组合故障、120 台波次、多次回退、时间戳异常、间歇分区，21 项断言
+- `full_matrix_e2e.py` — 多实例与全功能矩阵：注册/共享版本集/设备互斥/独立推进/级联、版本集/通知/审批/租约/审计，19 项断言
 
-合计 372 项断言全部通过。另有 `tests/` 标准单元测试 15 项（`python -m unittest discover -s tests`）。前两份结果见 `docs/最小闭环验证报告.md`，v1.1 见设计说明第 9 节。
+合计 391 项断言全部通过。另有 `tests/` 标准单元测试 15 项（`python -m unittest discover -s tests`）。前两份结果见 `docs/最小闭环验证报告.md`，v1.1 见设计说明第 9 节。
 
 ## 目的
 
@@ -51,6 +52,7 @@ python contract_e2e.py      # 规则契约一致性
 python executor_parity.py   # 执行链路一致性
 python script_contract_e2e.py # 脚本接入契约
 python sim_extended_e2e.py   # 扩展模拟场景
+python full_matrix_e2e.py    # 多实例与全功能矩阵
 ```
 
 ## 运行 C++ 版

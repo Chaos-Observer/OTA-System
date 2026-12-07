@@ -57,9 +57,10 @@ python verify/contract_e2e.py     # 规则契约一致性
 python verify/executor_parity.py  # 执行链路一致性
 python verify/script_contract_e2e.py # 脚本接入契约
 python verify/sim_extended_e2e.py  # 扩展模拟场景
+python verify/full_matrix_e2e.py   # 多实例与全功能矩阵
 ```
 
-合计 372 项断言，全部以实测状态/审计事件为证据。
+合计 391 项断言，全部以实测状态/审计事件为证据。
 
 ## 文档
 

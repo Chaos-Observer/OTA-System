@@ -52,5 +52,7 @@ jobs:
         run: python verify/script_contract_e2e.py
       - name: 扩展模拟场景
         run: python verify/sim_extended_e2e.py
+      - name: 全功能矩阵模拟
+        run: python verify/full_matrix_e2e.py
       - name: CLI 配置校验
         run: python -m ota.cli plan
