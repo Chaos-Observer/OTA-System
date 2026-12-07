@@ -52,7 +52,7 @@ python verify/ota_review_fixes.py # 交付审查修复回归
 python verify/web_e2e.py          # Web 端到端
 ```
 
-合计 277 项断言，全部以实测状态/审计事件为证据。
+合计 279 项断言，全部以实测状态/审计事件为证据。
 
 ## 文档
 

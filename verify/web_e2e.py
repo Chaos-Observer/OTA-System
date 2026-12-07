@@ -109,6 +109,12 @@ def s1():
     check(code == 200 and len(insts["data"]) >= 1, "实例列表非空", len(insts["data"]))
     code, arcs, _ = req("/api/archives")
     check(code == 200 and len(arcs["data"]) >= 2, "版本档列表非空", len(arcs["data"]))
+    import urllib.request as _ur
+    _r = _ur.Request("http://127.0.0.1:%d/" % PORT, method="HEAD")
+    with _ur.urlopen(_r, timeout=5) as _resp:
+        check(_resp.status == 200, "HEAD 探测返回 200", _resp.status)
+    code, _, _ = req("/favicon.ico")
+    check(code == 204, "favicon 请求不再 404", code)
     for path, kw in (("/", "text/html"), ("/app.js", "javascript"), ("/style.css", "text/css")):
         code, body, ctype = req(path)
         check(code == 200 and kw in ctype and len(body) > 100,

@@ -139,6 +139,8 @@ class OtaHandler(BaseHTTPRequestHandler):
                 self._static("app.js")
             elif method == "GET" and path == "/style.css":
                 self._static("style.css")
+            elif method == "GET" and path == "/favicon.ico":
+                self._send(204, b"", "image/x-icon")
             else:
                 raise ApiError(404, "未找到: " + path)
         except ApiError as e:
@@ -159,6 +161,22 @@ class OtaHandler(BaseHTTPRequestHandler):
 
     def do_POST(self):
         self._dispatch("POST")
+
+    def do_HEAD(self):
+        """HEAD 探测：按 GET 路由但不返回响应体，避免浏览器/监控拿到 501。"""
+        try:
+            self._auth()
+            p = urllib.parse.urlsplit(self.path)
+            path = urllib.parse.unquote(p.path)
+            if path.startswith("/api/"):
+                self._api("GET", path[5:], {}, {})
+            self.send_response(200)
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+        except ApiError as e:
+            self.send_response(e.code)
+            self.send_header("Content-Length", "0")
+            self.end_headers()
 
     # ---------------- API 路由 ----------------
     def _api(self, method: str, path: str, q: Dict, b: Dict) -> Any:
