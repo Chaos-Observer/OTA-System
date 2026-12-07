@@ -53,9 +53,10 @@ python verify/single_host.py      # 单机部署基线（默认形态）
 python verify/ota_review_fixes.py # 交付审查修复回归
 python verify/web_e2e.py          # Web 端到端
 python verify/bundle_e2e.py       # 实例迁移包
+python verify/contract_e2e.py     # 规则契约一致性
 ```
 
-合计 308 项断言，全部以实测状态/审计事件为证据。
+合计 320 项断言，全部以实测状态/审计事件为证据。
 
 ## 文档
 

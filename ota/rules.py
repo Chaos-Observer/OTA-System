@@ -43,6 +43,7 @@ def load_rule_template(path: str) -> RuleTemplate:
         audit_event_schema=d.get("audit_event_schema", {}),
         manifest_semantics=d.get("manifest_semantics", {}),
         required_script_entrypoints=d.get("required_script_entrypoints", []),
+        run_lifecycle=d.get("run_lifecycle", {}),
     )
 
 
@@ -202,3 +203,59 @@ def config_paths(root: str = "config") -> List[str]:
         if os.path.isdir(d):
             out += [os.path.join(d, f) for f in sorted(os.listdir(d))]
     return out
+
+# ---------------- v2.2：规则契约一致性校验 ----------------
+# 基准来自引擎实际实现（engine.py 的 precheck/handle_result/_abort 等），
+# 不是从规则文件读取。规则文件只是"声明"，必须与基准一致。
+ENGINE_TASK_TRANSITIONS = {
+    "PENDING": ["RUNNING", "REJECTED", "CANCELLED"],
+    "RUNNING": ["SUCCESS", "RETRYING", "FAILED"],
+    "RETRYING": ["RUNNING", "FAILED"],
+    "FAILED": ["WAIT_CONFIRM"],
+    "SUCCESS": [], "WAIT_CONFIRM": [], "REJECTED": [], "CANCELLED": [],
+}
+ENGINE_TERMINAL = ["SUCCESS", "WAIT_CONFIRM", "REJECTED", "CANCELLED"]
+ENGINE_RESULT_STATUSES = ["RUNNING", "SUCCESS", "FAILED", "RETRYING"]
+ENGINE_SUCCESS_REQUIRES = ["self_accept_passed", "current_version_equals_target"]
+ENGINE_RUN_STATUSES = ["RUNNING", "SUCCESS", "DEGRADED", "ABORTED"]
+
+
+def validate_contract(rules: RuleTemplate) -> List[str]:
+    """校验规则声明与引擎实际行为一致。
+
+    规则文件不是运行时配置（状态机硬编码在引擎里），因此它必须作为
+    "可执行的规格说明"与实现保持一致；漂移就报错，避免死配置误导。
+    """
+    errors: List[str] = []
+    sm = rules.task_state_machine or {}
+    declared = sm.get("transitions", {})
+    if set(declared.keys()) != set(ENGINE_TASK_TRANSITIONS.keys()):
+        errors.append("状态集合与引擎不一致: 声明=%s 引擎=%s" %
+                      (sorted(declared.keys()), sorted(ENGINE_TASK_TRANSITIONS.keys())))
+    for state, allowed in ENGINE_TASK_TRANSITIONS.items():
+        got = sorted(declared.get(state, []))
+        if got != sorted(allowed):
+            errors.append("状态 %s 迁移声明与引擎不一致: 声明=%s 引擎=%s" %
+                          (state, got, allowed))
+    terminal = sm.get("terminal", [])
+    if sorted(terminal) != sorted(ENGINE_TERMINAL):
+        errors.append("终态声明与引擎不一致: 声明=%s 引擎=%s" %
+                      (sorted(terminal), ENGINE_TERMINAL))
+    rs = rules.script_result_schema or {}
+    statuses = rs.get("status_enum", [])
+    if sorted(statuses) != sorted(ENGINE_RESULT_STATUSES):
+        errors.append("回传状态枚举与引擎不一致: 声明=%s 引擎=%s" %
+                      (sorted(statuses), ENGINE_RESULT_STATUSES))
+    success = rs.get("success_requires", [])
+    if sorted(success) != sorted(ENGINE_SUCCESS_REQUIRES):
+        errors.append("成功条件声明与引擎不一致: 声明=%s 引擎=%s" %
+                      (sorted(success), ENGINE_SUCCESS_REQUIRES))
+    if rs.get("timestamp_monotonic") is not True:
+        errors.append("时间戳单调声明缺失或为 false，引擎实际启用")
+    lifecycle = getattr(rules, "run_lifecycle", {}) or {}
+    # RuleTemplate 当前没有 run_lifecycle 字段：由 loader 扩展到 instance_schema 的旁路
+    if lifecycle:
+        views = lifecycle.get("view_status", [])
+        if sorted(views) != sorted(ENGINE_RUN_STATUSES):
+            errors.append("切换单视图状态声明与引擎不一致")
+    return errors

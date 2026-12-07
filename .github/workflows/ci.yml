@@ -44,5 +44,7 @@ jobs:
         run: python verify/web_e2e.py
       - name: 实例迁移包端到端
         run: python verify/bundle_e2e.py
+      - name: 规则契约一致性
+        run: python verify/contract_e2e.py
       - name: CLI 配置校验
         run: python -m ota.cli plan

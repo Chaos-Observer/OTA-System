@@ -38,7 +38,7 @@ from .engine import Framework
 from .models import Rollout, ScriptResult
 from .rules import (
     load_archive, load_instance, load_rule_template, load_type_template,
-    validate_archive, validate_instance, validate_type_template,
+    validate_archive, validate_contract, validate_instance, validate_type_template,
 )
 from .scripts import parse_result
 from .storage import Store
@@ -103,6 +103,13 @@ def cmd_init(args) -> int:
 
 def cmd_plan(args) -> int:
     rules = load_rule_template(os.path.join(CONFIG_ROOT, "rules.schema.yaml"))
+    contract_errors = validate_contract(rules)
+    if contract_errors:
+        print("[FAIL] 规则契约与引擎实现不一致:")
+        for e in contract_errors:
+            print("  - " + e)
+        return 1
+    print("[OK] 规则契约与引擎实现一致")
     ok = True
     tdir = os.path.join(CONFIG_ROOT, "types")
     for fn in sorted(os.listdir(tdir)):

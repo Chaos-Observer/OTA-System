@@ -258,11 +258,12 @@ def s9():
     js = js.decode("utf-8")
     for fn in ("renderConfig", "renderOps", "renderSystem", "postSimple",
                "exportAudit", "importAudit", "resolveVersion",
-               "publishVersion", "gcVersions"):
+               "publishVersion", "gcVersions", "renderBundle",
+               "bundleCreate", "bundleInspect", "bundleImport"):
         check(fn in js, "前端函数 " + fn, "存在")
     code, html, _ = req("/")
     html = html.decode("utf-8")
-    for tab in ("配置中心", "运行监控", "系统能力"):
+    for tab in ("配置中心", "运行监控", "系统能力", "迁移包"):
         check(tab in html, "页面标签 " + tab, "存在")
 
 

@@ -7,6 +7,7 @@
 
 from .bundle import create_bundle, import_bundle, inspect_bundle
 from .config_watch import ConfigWatcher
+from .rules import validate_contract
 from .daemon import Daemon
 from .errors import ErrorCode, ErrorInfo, classify
 from .executor import CallableRunner, Executor, ScriptRunner
@@ -44,6 +45,6 @@ __all__ = [
     "CallableRunner", "ErrorCode", "classify", "Notifier", "AuditNotifier",
     "LoggingNotifier", "WebhookNotifier", "NotifierChain", "VersionSetService",
     "ConfigWatcher", "DevicePlugin", "PluginRegistry", "Transport",
-    "create_bundle", "inspect_bundle", "import_bundle",
+    "create_bundle", "inspect_bundle", "import_bundle", "validate_contract",
     "InProcessTransport",
 ]

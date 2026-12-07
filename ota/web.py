@@ -235,11 +235,13 @@ class OtaHandler(BaseHTTPRequestHandler):
                          "exists": os.path.exists(p)} for p in w.paths]
             if path == "config/plan":
                 from .rules import (load_archive, load_instance, load_rule_template,
-                                    load_type_template, validate_archive,
+                                    load_type_template, validate_archive, validate_contract,
                                     validate_instance, validate_type_template)
                 root = self.state.config_root
                 rules = load_rule_template(os.path.join(root, "rules.schema.yaml"))
-                out = []
+                contract_errors = validate_contract(rules)
+                out = [{"kind": "contract", "name": "rules vs engine",
+                        "errors": contract_errors}]
                 tdir = os.path.join(root, "types")
                 tts = {}
                 for f in sorted(os.listdir(tdir)):

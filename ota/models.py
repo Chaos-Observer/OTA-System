@@ -51,6 +51,7 @@ class RuleTemplate:
     audit_event_schema: Dict = field(default_factory=dict)
     manifest_semantics: Dict = field(default_factory=dict)
     required_script_entrypoints: List[str] = field(default_factory=list)
+    run_lifecycle: Dict = field(default_factory=dict)
 
 
 @dataclass

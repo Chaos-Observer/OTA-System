@@ -1,5 +1,5 @@
 var state = {overview:null, instances:[], archives:[], runs:[], audit:null, current:null, plan:null, configFiles:[], rules:null, types:[], ops:null, capabilities:null};
-var views = ['dash','instances','archives','runs','audit','config','ops','system'];
+var views = ['dash','instances','archives','runs','audit','config','ops','system','bundle'];
 
 function headers(){
   var t = document.getElementById('token').value.trim();
@@ -180,6 +180,58 @@ function renderSystem(){
   if(!readonly()) h += '<button class="act" onclick="importAudit()">导入批次</button>';
   document.getElementById('v-system').innerHTML = h+'</div></div>';
 }
+function renderBundle(){
+  var h='<div class="panel"><h2>实例迁移包</h2>';
+  h += '<div class="sub">打包定义（配置/模板/脚本），不打包现场状态（切换单/锁/审计/成员快照）。</div>';
+  if(!readonly()){
+    h += '<div class="row" style="margin-top:12px"><input id="b-inst" placeholder="实例 ID" value="inst-robot-mcu-v2">';
+    h += '<input id="b-out" placeholder="包的绝对路径，如 /var/lib/ota/bundle.tar.gz" value="">';
+    h += '<input id="b-scripts" placeholder="脚本根目录" value="scripts">';
+    h += '</div><div class="row"><label class="sub"><input id="b-arc" type="checkbox"> 带版本档</label>';
+    h += '<label class="sub"><input id="b-mem" type="checkbox"> 带成员快照</label>';
+    h += '<button class="act" onclick="bundleCreate()">创建包</button></div>';
+  }
+  h += '<div class="row" style="margin-top:12px"><input id="b-path" placeholder="包路径" value="">';
+  h += '<button class="act" onclick="bundleInspect(false)">查看</button>';
+  h += '<button class="act" onclick="bundleInspect(true)">校验</button>';
+  if(!readonly()) h += '<button class="act" onclick="bundleImport()">导入</button>';
+  h += '</div><div id="b-result" class="sub" style="margin-top:12px;white-space:pre-wrap"></div>';
+  document.getElementById('v-bundle').innerHTML=h+'</div>';
+}
+async function bundleCreate(){
+  try{
+    var out=document.getElementById('b-out').value.trim();
+    if(!out) throw new Error('请填写包的绝对路径');
+    var r=await api('bundle/create',{
+      instance_id:document.getElementById('b-inst').value.trim(),
+      output:out,
+      scripts_root:document.getElementById('b-scripts').value.trim(),
+      with_archives:document.getElementById('b-arc').checked,
+      with_members:document.getElementById('b-mem').checked,
+      operator:'web'});
+    msg('已创建 '+r.files+' 个文件的迁移包 · '+r.bundle_hash.slice(0,16),'good');
+    document.getElementById('b-path').value=r.bundle;
+    document.getElementById('b-result').textContent=JSON.stringify({files:r.files,hash:r.bundle_hash,instance:r.instance_id},null,2);
+  }catch(e){ msg('创建失败：'+e.message,'bad'); }
+}
+async function bundleInspect(verify){
+  try{
+    var p=document.getElementById('b-path').value.trim();
+    var r=await api('bundle/inspect?path='+encodeURIComponent(p)+(verify?'&verify=1':''));
+    document.getElementById('b-result').textContent=JSON.stringify({
+      instance:r.instance_id,version:r.bundle_version,files:r.files,
+      valid:r.valid,problems:r.problems},null,2);
+    msg(verify?(r.valid?'校验通过':'校验失败'):'已读取包信息',r.valid?'good':'bad');
+  }catch(e){ msg('读取失败：'+e.message,'bad'); }
+}
+async function bundleImport(){
+  try{
+    var p=document.getElementById('b-path').value.trim();
+    var r=await api('bundle/import',{path:p,scripts_root:'scripts',operator:'web'});
+    msg('已导入实例 '+r.instance_id+' · 脚本 '+r.scripts_copied.length+' 个','good');
+    document.getElementById('b-result').textContent=JSON.stringify(r,null,2);
+  }catch(e){ msg('导入失败：'+e.message,'bad'); }
+}
 function renderAudit(){
   var a=state.audit; if(!a) return;
   var h='<div class="panel"><h2>审计链 · '+(a.chain_valid?'<span class="badge ok">有效</span>':'<span class="badge err">异常</span>')+' · 共 '+Math.round(a.total)+' 条</h2>';
@@ -273,3 +325,4 @@ async function gcVersions(){
     msg('已回收 '+r.removed.length+' 个版本：'+(r.removed.join(', ')||'无'),'good'); await refresh();
   }catch(e){ msg('回收失败：'+e.message,'bad'); }
 }
+

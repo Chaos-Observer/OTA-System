@@ -27,8 +27,11 @@ task_state_machine:
     PENDING: [RUNNING, REJECTED, CANCELLED]   # precheck 通过/拒绝；中止时取消
     RUNNING: [SUCCESS, RETRYING, FAILED]      # 自验收失败/版本不符 -> FAILED；超时 -> RETRYING
     RETRYING: [RUNNING, FAILED]
-    FAILED: [WAIT_CONFIRM]                    # 瞬态，立即告警待确认
-    # 终态无出边；人工回退生成新的切换单，而不是改写旧任务
+    FAILED:   [WAIT_CONFIRM]                  # 瞬态，立即告警待确认
+    SUCCESS:  []                             # 终态无出边
+    WAIT_CONFIRM: []                         # 人工回退生成新切换单，不改写旧任务
+    REJECTED: []
+    CANCELLED: []
 
 script_result_schema:
   required_fields: [task_id, status, self_accept_result, timestamp, nonce]
