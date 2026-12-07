@@ -23,6 +23,7 @@
   reload            热加载配置（锁定的实例跳过）
   web               启动 Web 管理界面
   bundle            实例迁移包：create/inspect/verify/import
+  script-check      校验业务脚本目录是否满足接入契约
 
 用法见 python -m ota.cli --help
 """
@@ -464,6 +465,18 @@ def cmd_bundle(args) -> int:
         return 1
 
 
+def cmd_script_check(args) -> int:
+    from .script_contract import validate_script_dir
+    errors = validate_script_dir(args.script_dir)
+    if errors:
+        print("脚本契约校验失败:")
+        for e in errors:
+            print("  - " + e)
+        return 1
+    print("脚本契约校验通过: %s（7 入口 + script.yaml 齐全）" % args.script_dir)
+    return 0
+
+
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(prog="ota", description="OTA 管理框架命令行")
     sub = p.add_subparsers(dest="command")
@@ -612,6 +625,10 @@ def build_parser() -> argparse.ArgumentParser:
     sp.add_argument("--force", action="store_true", help="覆盖已存在实例配置")
     sp.add_argument("--operator", default="cli")
     sp.set_defaults(func=cmd_bundle)
+
+    sp = sub.add_parser("script-check", help="校验业务脚本目录接入契约")
+    sp.add_argument("--script-dir", required=True)
+    sp.set_defaults(func=cmd_script_check)
     return p
 
 

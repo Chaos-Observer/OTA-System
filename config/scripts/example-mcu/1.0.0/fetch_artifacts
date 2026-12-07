@@ -1,0 +1,2 @@
+@echo off
+echo {"task_id":"example","status":"RUNNING","timestamp":"T","nonce":"fetch_artifacts"}

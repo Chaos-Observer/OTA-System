@@ -54,9 +54,11 @@ python verify/ota_review_fixes.py # 交付审查修复回归
 python verify/web_e2e.py          # Web 端到端
 python verify/bundle_e2e.py       # 实例迁移包
 python verify/contract_e2e.py     # 规则契约一致性
+python verify/executor_parity.py  # 执行链路一致性
+python verify/script_contract_e2e.py # 脚本接入契约
 ```
 
-合计 320 项断言，全部以实测状态/审计事件为证据。
+合计 351 项断言，全部以实测状态/审计事件为证据。
 
 ## 文档
 

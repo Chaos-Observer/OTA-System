@@ -176,7 +176,12 @@ class Executor:
                 raw = self._failed_frame(tid, "PLUGIN_ERROR", raw)
         r = self._safe_parse(raw)
         accepted, msg = self.fw.handle_result(run.run_id, r)
-        if r.status == "FAILED":
+        # 框架可能因自验收不通过/版本不符而拒绝，即使脚本报 SUCCESS。
+        # 这种情况也要通知脚本清理，否则业务侧不知道升级已失败。
+        task = next((t for t in self.fw.get_run(run.run_id).tasks
+                     if t.task_id == tid), None)
+        final_state = task.state.value if task else ""
+        if not accepted or final_state == "WAIT_CONFIRM":
             self.runner.run(script_dir, "handle_failure", dict(ctx), timeout)
         return {"task_id": tid, "result": msg, "accepted": accepted,
-                "status": r.status}
+                "status": r.status, "final_state": final_state}

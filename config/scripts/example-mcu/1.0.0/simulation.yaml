@@ -1,0 +1,12 @@
+{
+  "hw_model": "robot-mcu-v2",
+  "stage_delay": 1.0,
+  "precheck_reject": false,
+  "offline_until": -1,
+  "fail_stage": "",
+  "fail_status": "FAILED",
+  "fail_code": "DEVICE_FAIL",
+  "accept_fail": false,
+  "wrong_version": false,
+  "mock_status": ""
+}

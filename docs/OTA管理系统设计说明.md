@@ -897,3 +897,47 @@ pack 时逐文件计算 SHA-256 写入 manifest；unpack 时重算并核对 mani
 
 基准表是手工维护的——如果引擎改了状态机但没同步基准表，契约校验会失效。
 这属于"测试本身也需要被审查"的范畴，和此前模拟层暴露的问题同一类。
+
+---
+
+## 20. 脚本由业务实现，模拟即交付形态
+
+### 20.1 定位澄清
+
+脚本集的实际功能由业务方实现——bootloader、分区写入、包管理器、设备自验收探针
+都不在本框架的职责内。本框架交付的是**编排能力 + 可复现的模拟验证**，
+模拟不是过渡到真机的临时手段，而是交付形态本身。
+
+### 20.2 统一执行链路
+
+此前 `sim/device.py` 的 `VirtualDevice` 直接调 `precheck`/`handle_result`，
+绕过生产 `Executor`，导致模拟验证的是另一条链路。已新增 `sim/scripted_runner.py`：
+它实现 `Executor` 的 runner 协议（`entrypoint, context -> dict`），
+由生产执行器按七入口顺序调用。`verify/executor_parity.py` 22 项断言覆盖
+正常升级、自验收失败、版本不符、型号不符、阶段失败五种场景。
+
+### 20.3 业务脚本接入契约
+
+新增 `ota/script_contract.py`：
+
+- `validate_script_dir()` 校验七个入口 + `script.yaml` 齐全
+- `script.yaml` 记录 ID/版本/逐文件哈希（bundle 已生成）
+- `simulation.yaml` 可选：用声明式字段描述脚本行为（型号、阶段时延、
+  失败阶段、掉线、自验收失败、版本不符、mock 结果）
+- `simulation_to_behavior()` 把描述转成可执行的行为对象
+
+CLI `ota script-check --script-dir <dir>` 直接校验目录。`config/scripts/example-mcu/1.0.0/`
+是完整示例。
+
+### 20.4 实测抓到的缺陷
+
+写一致性验证时发现：自验收返回 `SUCCESS` 但 `passed=false` 时，框架把它转成
+`WAIT_CONFIRM`，但执行器只在脚本报 `FAILED` 时调用 `handle_failure`——业务侧
+收不到清理通知。已改为按框架的接受结果与任务终态判断，任何失败都通知脚本清理。
+
+### 20.5 交付边界
+
+- 模拟验证编排层的可观察行为与时序，不验证脚本内部实现
+- 业务方按契约实现脚本后，可用 `script-check` 验证目录、用 `simulation.yaml`
+  描述预期行为、用同一套验证程序验证接入
+- 真实设备联调属于业务方职责，不是本框架的交付项
