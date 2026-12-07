@@ -295,6 +295,9 @@ class OtaHandler(BaseHTTPRequestHandler):
                 return plain(arc) if arc else None
             if path == "audit/batch":
                 return fw.export_audit_batch(int(q.get("since", "0")))
+            if path == "simulation/catalog":
+                from .sim_registry import SCENARIOS, scenario_info
+                return [scenario_info(k, v) for k, v in SCENARIOS.items()]
             if path == "bundle/inspect":
                 from .bundle import inspect_bundle
                 bp = q.get("path", "")
@@ -341,6 +344,69 @@ class OtaHandler(BaseHTTPRequestHandler):
                                   node_id="U")
                 fw.report_up(upper, aggregate)
                 return {"aggregate": aggregate, "upper_view": upper.view_status}
+            if path == "config/instances":
+                # 创建/更新实例配置：写 YAML 前先校验，锁定实例禁止覆盖
+                from .rules import (load_rule_template, load_type_template,
+                                    validate_instance)
+                import yaml
+                iid = b.get("instance_id", "")
+                if not iid or not iid.replace("-", "").replace("_", "").isalnum():
+                    raise ApiError(400, "instance_id 不合法")
+                root = self.state.config_root
+                rules = load_rule_template(os.path.join(root, "rules.schema.yaml"))
+                tt_path = os.path.join(root, "types", b.get("type_id", "") + ".yaml")
+                if not os.path.isfile(tt_path):
+                    raise ApiError(400, "类型模板不存在: " + b.get("type_id", ""))
+                from .models import (DeviceSelector, ScriptRef, Strategy,
+                                     TargetVersionPtr, Instance)
+                inst = Instance(
+                    instance_id=iid, device_type=b.get("device_type", ""),
+                    type_id=b["type_id"],
+                    target_version_ptr=TargetVersionPtr(
+                        version_set=b.get("version_set", "vs-robot-mcu"),
+                        version=b.get("version", "1.0.0"),
+                        artifact_hash=b.get("artifact_hash", "")),
+                    script_ref=ScriptRef(
+                        script_set_id=b.get("script_set_id", ""),
+                        script_version=b.get("script_version", "1.0.0"),
+                        script_hash=b.get("script_hash", ""),
+                        script_dir=b.get("script_dir", "")),
+                    strategy=Strategy(**{k: v for k, v in b.get("strategy", {}).items()
+                                         if k in Strategy.__dataclass_fields__}),
+                    device_selector=DeviceSelector(
+                        match_labels=b.get("match_labels", {}),
+                        exclude_device_ids=b.get("exclude_device_ids", []),
+                        member_snapshot=b.get("member_snapshot", []),
+                        captured_at=b.get("captured_at", "")),
+                    rule_version=rules.rule_version)
+                errs = validate_instance(inst, load_type_template(tt_path), rules)
+                if errs:
+                    raise ApiError(400, "; ".join(errs))
+                old = fw.store.load_instance(iid)
+                if old and old.locked_by:
+                    raise ApiError(409, "实例已锁定: " + old.locked_by)
+                # 序列化为 YAML
+                payload = {
+                    "instance_id": inst.instance_id, "device_type": inst.device_type,
+                    "type_id": inst.type_id, "rule_version": inst.rule_version,
+                    "target_version_ptr": plain(inst.target_version_ptr),
+                    "script_ref": plain(inst.script_ref),
+                    "strategy": plain(inst.strategy),
+                    "device_selector": {
+                        "match_labels": inst.device_selector.match_labels,
+                        "exclude_device_ids": inst.device_selector.exclude_device_ids},
+                    "member_snapshot": {
+                        "captured_at": inst.device_selector.captured_at,
+                        "device_ids": inst.device_selector.member_snapshot},
+                }
+                path = os.path.join(root, "instances", iid + ".yaml")
+                with open(path, "w", encoding="utf-8", newline="\n") as f:
+                    yaml.safe_dump(payload, f, allow_unicode=True, sort_keys=False)
+                if old:
+                    fw.register_instance(inst)
+                fw.append_audit("instance_config_saved", b.get("operator") or "web",
+                                {"instance_id": iid, "path": path})
+                return plain(inst)
             if path == "config/reload":
                 from .config_watch import ConfigWatcher
                 from .rules import (config_paths, load_instance, load_rule_template,
@@ -373,6 +439,19 @@ class OtaHandler(BaseHTTPRequestHandler):
                 fw.append_audit("config_reloaded", b.get("operator") or "web",
                                 {"changed": changed, "loaded": loaded, "skipped": skipped})
                 return {"changed": changed, "loaded": loaded, "skipped": skipped}
+            if len(parts) == 4 and parts[0] == "config" and parts[1] == "instances" \
+                    and parts[3] == "delete":
+                iid = b.get("instance_id", "")
+                path = os.path.join(self.state.config_root, "instances", iid + ".yaml")
+                if not os.path.isfile(path):
+                    raise ApiError(404, "实例配置不存在")
+                old = fw.store.load_instance(iid)
+                if old and old.locked_by:
+                    raise ApiError(409, "实例已锁定，不能删除: " + old.locked_by)
+                os.remove(path)
+                fw.append_audit("instance_config_deleted", b.get("operator") or "web",
+                                {"instance_id": iid})
+                return {"deleted": iid}
             if path == "versions/publish":
                 from .rules import load_archive, validate_archive
                 from .rules import load_type_template
@@ -400,6 +479,12 @@ class OtaHandler(BaseHTTPRequestHandler):
             if path == "audit/import":
                 ok, msg = fw.import_audit_batch(b.get("batch", {}))
                 return {"accepted": ok, "message": msg}
+            if path == "simulation/run":
+                from .sim_registry import SCENARIOS, run_scenario
+                name = b.get("scenario", "")
+                if name not in SCENARIOS:
+                    raise ApiError(404, "未知模拟场景: " + name)
+                return run_scenario(name, b.get("params", {}))
             if path == "bundle/create":
                 from .bundle import create_bundle
                 out = b.get("output", "")

@@ -60,7 +60,7 @@ python verify/sim_extended_e2e.py  # 扩展模拟场景
 python verify/full_matrix_e2e.py   # 多实例与全功能矩阵
 ```
 
-合计 391 项断言，全部以实测状态/审计事件为证据。
+合计 402 项断言，全部以实测状态/审计事件为证据。
 
 ## 文档
 

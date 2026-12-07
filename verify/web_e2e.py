@@ -288,11 +288,52 @@ def s10():
           "合法文件名可发布", body.get("data", {}).get("version", body))
 
 
+def s11():
+    banner("S11", "实例配置管理与模拟控制台")
+    code, body, _ = req("/api/simulation/catalog")
+    check(code == 200 and len(body["data"]) >= 16,
+          "模拟场景目录可读", len(body["data"]))
+    code, body, _ = req("/api/simulation/run", "POST",
+                        {"scenario": "extended.approval"})
+    check(code == 200 and body["data"]["scenario"] == "extended.approval",
+          "Web 触发模拟场景", body["data"]["elapsed_sec"])
+    code, body, _ = req("/api/simulation/run", "POST", {"scenario": "nonexistent"})
+    check(code == 404, "未知场景被拒", code)
+    # 实例创建：需要 writable 服务（测试服务是 writable）
+    iid = "inst-e2e-new"
+    payload = {
+        "instance_id": iid, "device_type": "robot-mcu-v2",
+        "type_id": "mcu_firmware", "script_set_id": "scripts-mcu-v2",
+        "script_version": "1.0.0", "script_hash": "sha256:test",
+        "member_snapshot": ["DEV-E2E"],
+        "strategy": {"timeout_sec": 60, "retry_count": 1, "concurrency": 0},
+    }
+    code, body, _ = req("/api/config/instances", "POST", payload)
+    check(code == 200 and body["data"]["instance_id"] == iid,
+          "创建实例配置", body.get("data", {}).get("instance_id", body))
+    code, body, _ = req("/api/config/instances")
+    check(any(i["instance_id"] == iid for i in body["data"]),
+          "新实例出现在列表中", len(body["data"]))
+    code, body, _ = req("/api/config/instances/" + iid + "/delete", "POST",
+                        {"instance_id": iid})
+    check(code == 200 and body.get("data", {}).get("deleted") == iid,
+          "删除实例配置", body)
+
+
+def s12():
+    banner("S12", "前端覆盖实例管理与模拟控制台")
+    js = req("/app.js")[1].decode("utf-8")
+    for fn in ("createInstance", "deleteInstance", "renderSimulation", "runSimulation"):
+        check(fn in js, "前端函数 " + fn, "存在")
+    html = req("/")[1].decode("utf-8")
+    check("模拟控制台" in html, "页面标签 模拟控制台", "存在")
+
+
 def main():
     shutil.rmtree(WORK, ignore_errors=True)
     p = start(PORT, writable=True)
     try:
-        for f in (s1, s2, s3, s4, s5, s6, s7, s8, s9, s10):
+        for f in (s1, s2, s3, s4, s5, s6, s7, s8, s9, s10, s11, s12):
             f()
     finally:
         stop(p)

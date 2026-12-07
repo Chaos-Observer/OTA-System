@@ -1,5 +1,6 @@
 var state = {overview:null, instances:[], archives:[], runs:[], audit:null, current:null, plan:null, configFiles:[], rules:null, types:[], ops:null, capabilities:null};
-var views = ['dash','instances','archives','runs','audit','config','ops','system','bundle'];
+var views = ['dash','instances','archives','runs','audit','config','ops','system','bundle','simulation'];
+var catalog = [];
 
 function headers(){
   var t = document.getElementById('token').value.trim();
@@ -63,8 +64,34 @@ function renderInstances(){
     h += '<div class="row" style="margin-top:12px"><input placeholder="目标版本" id="ver-'+esc(i.instance_id)+'" value="2.0.0">';
     h += '<input placeholder="操作者" id="op-'+esc(i.instance_id)+'" value="web">';
     h += '<button class="act" onclick="createRun(\''+esc(i.instance_id)+'\')" '+((i.locked_by||readonly())?'disabled':'')+'>创建切换单</button></div></div>';
+    if(!readonly()) h += '<button class="act" onclick="deleteInstance(\''+esc(i.instance_id)+'\')">删除</button>';
   });
+  if(!readonly()){
+    h += '<div class="panel" style="box-shadow:none"><h2>新增实例</h2><div class="row">';
+    h += '<input id="ni-id" placeholder="inst-xxx" style="width:130px">';
+    h += '<input id="ni-type" placeholder="device_type" value="robot-mcu-v2" style="width:140px">';
+    h += '<select id="ni-template"><option>mcu_firmware</option><option>linux_package</option><option>device_driver</option><option>kernel</option></select>';
+    h += '<input id="ni-devices" placeholder="DEV-001,DEV-002" style="width:160px">';
+    h += '<button class="act" onclick="createInstance()">创建实例</button></div></div>';
+  }
   document.getElementById('v-instances').innerHTML = h+'</div>';
+}
+async function createInstance(){
+  try{
+    var id=document.getElementById('ni-id').value.trim();
+    var dt=document.getElementById('ni-type').value.trim();
+    var tt=document.getElementById('ni-template').value;
+    var ds=document.getElementById('ni-devices').value.split(',').map(function(x){return x.trim()}).filter(Boolean);
+    var r=await api('config/instances',{instance_id:id,device_type:dt,type_id:tt,
+      script_set_id:'scripts-'+tt,script_version:'1.0.0',script_hash:'sha256:ops',
+      member_snapshot:ds,strategy:{timeout_sec:60,retry_count:1,concurrency:0},operator:'web'});
+    msg('实例 '+r.instance_id+' 已创建','good'); await refresh();
+  }catch(e){ msg('创建失败：'+e.message,'bad'); }
+}
+async function deleteInstance(id){
+  if(!confirm('删除实例配置 '+id+'？')) return;
+  try{ await api('config/instances/delete',{instance_id:id,operator:'web'}); msg('已删除 '+id,'good'); await refresh(); }
+  catch(e){ msg('删除失败：'+e.message,'bad'); }
 }
 function renderArchives(){
   var h='<div class="panel"><h2>版本档</h2>';
@@ -241,18 +268,18 @@ function renderAudit(){
   });
   document.getElementById('v-audit').innerHTML=h+'</tbody></table></div>';
 }
-function renderAll(){ renderDash(); renderInstances(); renderArchives(); renderRuns(); renderAudit(); renderConfig(); renderOps(); renderSystem(); }
+function renderAll(){ renderDash(); renderInstances(); renderArchives(); renderRuns(); renderAudit(); renderConfig(); renderOps(); renderSystem(); renderBundle(); renderSimulation(); }
 function readonly(){ return document.getElementById('readonly').checked; }
 async function refresh(){
   try{
     msg('加载中…');
-    var [o,i,a,r,au,plan,files,rules,types,ops,cap] = await Promise.all([
+    var [o,i,a,r,au,plan,files,rules,types,ops,cap,sims] = await Promise.all([
       api('overview'),api('instances'),api('archives'),api('runs'),api('audit'),
       api('config/plan'),api('config/files'),api('config/rules'),api('config/types'),
-      api('operations'),api('capabilities')]);
+      api('operations'),api('capabilities'),api('simulation/catalog')]);
     state.overview=o; state.instances=i; state.archives=a; state.runs=r; state.audit=au;
     state.plan=plan; state.configFiles=files; state.rules=rules; state.types=types;
-    state.ops=ops; state.capabilities=cap;
+    state.ops=ops; state.capabilities=cap; catalog=sims;
     if(state.current){ var c=await api('runs/'+encodeURIComponent(state.current.run_id)).catch(function(){return null}); if(c) state.current=c; }
     document.getElementById('subtitle').textContent = 'level '+o.view_status+' · '+i.length+' 个实例 · '+(au.chain_valid?'审计链有效':'审计链异常');
     renderAll(); msg('');
@@ -326,3 +353,23 @@ async function gcVersions(){
   }catch(e){ msg('回收失败：'+e.message,'bad'); }
 }
 
+
+function renderSimulation(){
+  var h='<div class="panel"><h2>模拟控制台</h2><div class="sub">脚本由业务实现，模拟即交付形态。选择场景运行，结果来自确定性虚拟时钟与生产执行器。</div>';
+  h += '<div class="row" style="margin-top:12px"><select id="sim-scene" style="min-width:280px">';
+  catalog.forEach(function(c){ h += '<option value="'+esc(c.name)+'">'+esc(c.name)+' · '+esc(c.description)+'</option>'; });
+  h += '</select><button class="act" onclick="runSimulation()">运行场景</button></div>';
+  h += '<div id="sim-result" class="sub" style="margin-top:12px;white-space:pre-wrap;font-family:var(--font-mono);font-size:12px">选择场景后点击运行</div></div>';
+  document.getElementById('v-simulation').innerHTML=h;
+}
+async function runSimulation(){
+  try{
+    var name=document.getElementById('sim-scene').value;
+    msg('正在运行 '+name+'…');
+    var r=await api('simulation/run',{scenario:name});
+    document.getElementById('sim-result').textContent=
+      '场景: '+r.scenario+'\n耗时: '+r.elapsed_sec+'s\n预期断言: '+r.expected_assertions+'\n\n'+
+      JSON.stringify(r.data,null,2);
+    msg('模拟完成：'+name,'good');
+  }catch(e){ msg('模拟失败：'+e.message,'bad'); }
+}
