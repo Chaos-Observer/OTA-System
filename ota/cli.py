@@ -553,6 +553,37 @@ def cmd_bundle(args) -> int:
         return 1
 
 
+def cmd_script_selftest(args) -> int:
+    """业务脚本接入自检：真实起子进程跑七个入口，校验回传契约。"""
+    from .script_selftest import selftest_script_dir
+    rules_path = os.path.join(getattr(args, "config_root", CONFIG_ROOT),
+                              "rules.schema.yaml")
+    rules = load_rule_template(rules_path) if os.path.isfile(rules_path) else None
+    r = selftest_script_dir(args.script_dir, rules,
+                            timeout_sec=getattr(args, "timeout", 30))
+    if r["structure"]:
+        print("脚本目录结构不合规：")
+        for e in r["structure"]:
+            print("  - " + e)
+        return 1
+    print("接入自检：%s" % args.script_dir)
+    for entry, item in r["entries"].items():
+        mark = "OK " if not item["errors"] else "ERR"
+        print("  [%s] %-18s status=%s" % (mark, entry, item["status"] or "-"))
+        for e in item["errors"]:
+            print("        错误: " + e)
+        for h in item["hints"]:
+            print("        提示: " + h)
+    if r["errors"]:
+        print("\n自检未通过：%d 项格式问题（接入后会被框架拒绝）" % len(r["errors"]))
+        return 1
+    print("\n自检通过：七个入口回传均满足框架契约")
+    if r["hints"]:
+        print("另有 %d 项语义提示（不是错误，框架会据此判定任务终态）"
+              % len(r["hints"]))
+    return 0
+
+
 def cmd_script_check(args) -> int:
     from .script_contract import validate_script_dir
     rules_path = os.path.join(getattr(args, "config_root", CONFIG_ROOT), "rules.schema.yaml")
@@ -728,6 +759,13 @@ def build_parser() -> argparse.ArgumentParser:
     sp.add_argument("--force", action="store_true", help="覆盖已存在实例配置")
     sp.add_argument("--operator", default="cli")
     sp.set_defaults(func=cmd_bundle)
+
+    sp = add("script-selftest",
+             help="脚本接入自检：真实调用七入口并校验回传契约（勿对生产脚本集执行）")
+    sp.add_argument("script_dir")
+    sp.add_argument("--timeout", type=int, default=30,
+                    help="单入口超时秒数")
+    sp.set_defaults(func=cmd_script_selftest)
 
     sp = add("script-check", help="校验业务脚本目录接入契约")
     sp.add_argument("--script-dir", required=True)

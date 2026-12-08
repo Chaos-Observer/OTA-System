@@ -1480,3 +1480,66 @@ Linux 上更直接失败（无 shebang、无可执行位）。**示例脚本集�
 - Web `health` 真实探活
 
 回归：518 + 30 + 17 = **565 项断言** + 15 项单元测试全部通过。
+
+---
+
+## 30. v2.10.1 脚本接入自检（接入桩的完整形态）
+
+### 30.1 边界澄清
+
+框架只管理 **OTA 操作与状态**，硬件交互全部在脚本里。实证确认生产包 `ota/*.py`
+**只 import 标准库 + PyYAML**，没有任何 serial / socket / can 依赖：
+
+| 框架里有什么 | 性质 |
+| --- | --- |
+| 类型模板 `apply_method: slot_switch`、`self_accept_probe: heartbeat_and_self_check`、`preconditions.hardware_models`、`verification.method` | **纯配置项** —— 框架只做范围校验与状态维护，不实现这些动作 |
+| 七个脚本入口（stdin JSON / stdout JSON） | **业务实现** —— 硬件探测在 `precheck` 里，由脚本自己读串口 |
+| `ota/plugin.py`（38 行 ABC） | **可选接入桩** —— `plugins=None` 走默认路径，异常转 `PLUGIN_ERROR` |
+
+因此「串口与设备探测」**不是框架的验证对象**，MOCK 已覆盖框架的全部职责范围。
+
+### 30.2 真实缺口
+
+业务方接入前没有任何办法验证自己的脚本满足契约，除非接真实硬件跑一遍：
+
+- `script-check` 只校验目录结构（七个入口文件 + `script.yaml` 字段）
+- `validate_result` 只校验必需字段与状态枚举
+- 规则文件声明的 `success_requires` / `timestamp_monotonic` 在 `validate_result`
+  里没有对应实现（语义判定由 engine 做，不能提前拒绝 —— 否则 engine 收不到帧，
+  无法把任务推进到 `WAIT_CONFIRM`）
+
+### 30.3 `ota script-selftest`
+
+新增 `ota/script_selftest.py` 与 CLI 子命令。用 MOCK 上下文（字段与 `build_context`
+一致，不含任何硬件信息）真实起子进程调用七个入口，逐项报告：
+
+**格式合规（必须，不合规则接入会被框架拒绝）**
+
+- 返回可解析 JSON 对象
+- `required_fields` 齐全（过程帧不要求 `self_accept_result`）
+- `status` 在 `status_enum` 内且非空
+- `nonce` 非空（幂等键，框架靠它去重）
+- `timestamp` 可解析
+- **时间戳不早于上下文里的 `last_accepted_ts`**（`timestamp_monotonic`）——
+  覆盖 `fetch_artifacts` / `build_manifest` / `apply_update` / `self_accept`
+
+**语义提示（不是错误，框架会据此判定任务终态）**
+
+- `status=SUCCESS` 但 `self_accept_result.passed=false` -> 框架判 `SELF_ACCEPT_FAILED`
+  并转 `WAIT_CONFIRM`
+- `status=SUCCESS` 但 `current_version != target` -> 框架判 `VERSION_MISMATCH`
+- 过程入口返回 `FAILED`/`RETRYING` -> 框架立即结束本轮
+- 终态入口 `self_accept` 只返回 `RUNNING` -> 任务会一直等到超时
+
+退出码：格式不合规返回 1，仅语义提示返回 0。
+
+⚠ 自检会真实调用入口，请对 MOCK 脚本集或测试环境使用，不要对生产脚本集执行。
+
+### 30.4 验证
+
+`verify/script_subprocess_e2e.py` 新增 S8（13 项）：MOCK 脚本集通过自检；检出非法
+状态、幂等键缺失、时间戳不可解析、**时间戳倒退**；语义问题不阻断接入但给出
+`VERSION_MISMATCH` / `SELF_ACCEPT_FAILED` 提示；目录结构不合规直接拦下；CLI 出口码
+0/1 正确。
+
+回归：565 + 13 = **578 项断言** + 15 项单元测试全部通过。

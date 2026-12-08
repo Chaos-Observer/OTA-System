@@ -266,8 +266,87 @@ def s7():
     check(r["timestamp"], "正常时钟下也能生成时间戳", r["timestamp"])
 
 
+
+def s8():
+    banner("S8", "接入自检工具：能检出不合规脚本")
+    from ota.rules import load_rule_template
+    from ota.script_selftest import selftest_script_dir
+    rules = load_rule_template(os.path.join(ROOT, "config", "rules.schema.yaml"))
+
+    # 1) 合规的 MOCK 脚本集必须通过
+    ok_sd = make_sd("s8_ok")
+    r = selftest_script_dir(ok_sd, rules)
+    check(r["ok"] and not r["errors"], "MOCK 脚本集通过自检",
+          r["errors"] or "无错误")
+    check(not r["hints"], "MOCK 脚本集无语义提示", r["hints"] or "无")
+
+    # 2) 缺字段 + 状态非法 + nonce 空 + timestamp 不可解析
+    bad = make_sd("s8_bad")
+    with open(os.path.join(bad, "fetch_artifacts"), "w",
+              encoding="utf-8", newline="\n") as f:
+        f.write("#!/usr/bin/env python3\n"
+                "import json,sys\n"
+                "sys.stdin.read()\n"
+                "print(json.dumps({'task_id':'T','status':'DONE',"
+                "'timestamp':'not-a-date','self_accept_result':{}}))\n")
+    r = selftest_script_dir(bad, rules)
+    joined = " | ".join(r["errors"])
+    check(not r["ok"], "不合规脚本集自检不通过", joined[:120])
+    check("状态非法" in joined, "检出非法状态", joined[:80])
+    check("nonce" in joined, "检出幂等键缺失", joined[:80])
+    check("timestamp" in joined, "检出时间戳不可解析", joined[:80])
+
+    # 3) 时间戳倒退（timestamp_monotonic）
+    mono = make_sd("s8_mono")
+    with open(os.path.join(mono, "build_manifest"), "w",
+              encoding="utf-8", newline="\n") as f:
+        f.write("#!/usr/bin/env python3\n"
+                "import json,sys\n"
+                "ctx=json.load(sys.stdin)\n"
+                "# 收到已接受时间戳后反而回传更早的时间戳（真正倒退）\n"
+                "ts=('1999-01-01T00:00:00+00:00' if ctx.get('last_accepted_ts')"
+                " else '2000-01-01T00:00:00+00:00')\n"
+                "print(json.dumps({'task_id':ctx.get('task_id',''),"
+                "'status':'RUNNING','timestamp':ts,"
+                "'nonce':'n1','self_accept_result':{'passed':False},"
+                "'current_version':''}))\n")
+    r = selftest_script_dir(mono, rules)
+    check(any("倒退" in e for e in r["errors"]),
+          "检出时间戳倒退（会被框架按旧帧丢弃）",
+          [e for e in r["errors"] if "倒退" in e][:1])
+
+    # 4) 语义提示：SUCCESS 但版本不符 / 自验收未通过
+    hint = make_sd("s8_hint", {"wrong_version": True})
+    r = selftest_script_dir(hint, rules)
+    check(r["ok"], "语义问题不算格式错误（不阻断接入）", r["errors"] or "无错误")
+    check(any("VERSION_MISMATCH" in h for h in r["hints"]),
+          "给出 VERSION_MISMATCH 语义提示", r["hints"][:1])
+
+    hint2 = make_sd("s8_hint2", {"accept_fail": True})
+    r = selftest_script_dir(hint2, rules)
+    check(any("SELF_ACCEPT_FAILED" in h for h in r["hints"]),
+          "给出 SELF_ACCEPT_FAILED 语义提示", r["hints"][:1])
+
+    # 5) 目录结构不合规直接拦下
+    empty = os.path.join(WORK, "s8_empty")
+    os.makedirs(empty, exist_ok=True)
+    r = selftest_script_dir(empty, rules)
+    check(not r["ok"] and r["structure"],
+          "目录结构不合规直接拦下", r["structure"][:2])
+
+    # 6) CLI 出口码
+    import subprocess
+    p = subprocess.run([sys.executable, "-m", "ota.cli", "script-selftest",
+                        ok_sd], cwd=ROOT, capture_output=True, text=True,
+                       timeout=180)
+    check(p.returncode == 0, "CLI 自检通过返回 0", p.stdout.strip()[-80:])
+    p = subprocess.run([sys.executable, "-m", "ota.cli", "script-selftest",
+                        bad], cwd=ROOT, capture_output=True, text=True,
+                       timeout=180)
+    check(p.returncode == 1, "CLI 自检不通过返回 1", p.stdout.strip()[-80:])
+
 def main():
-    for fn in (s1, s2, s3, s4, s5, s6, s7):
+    for fn in (s1, s2, s3, s4, s5, s6, s7, s8):
         fn()
     print("\n===== 汇总 =====")
     print("PASS=%d  FAIL=%d" % (PASS, FAIL))
