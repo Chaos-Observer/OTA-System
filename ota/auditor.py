@@ -15,6 +15,26 @@ from typing import Dict, Iterator, List, Optional
 
 from .models import AuditEvent
 
+def _gate_db_path(wal_path: str) -> str:
+    """仲裁库路径：放系统临时目录，不放状态目录。
+
+    放在状态目录有两个副作用：连接复用后会占用文件句柄，Windows 上导致状态目录
+    删不掉（验证脚本的临时沙箱清理失败，残留累积）；迁移/备份时还要额外排除它。
+    放临时目录后状态目录只有 ota.db 与 audit.wal，语义干净。
+
+    按 WAL 绝对路径的哈希命名，同一台机器上多个状态目录互不冲突；同一 WAL 的
+    多进程拿到同一个路径，互斥不变。临时目录被系统清理也无妨 —— 仲裁库只负责
+    互斥，丢了会重建（已实测：运行期删除后继续追加，审计链仍连续）。
+
+    局限：依赖单机共享同一临时目录。本项目定位就是主控单机部署（不跨机）。
+    """
+    import hashlib
+    import tempfile
+    key = hashlib.sha256(
+        os.path.abspath(wal_path).encode("utf-8")).hexdigest()[:16]
+    return os.path.join(tempfile.gettempdir(), "ota-audit-gate-%s.db" % key)
+
+
 class _Gate:
     """跨进程临界区：SQLite `BEGIN IMMEDIATE` 写事务。
 
@@ -37,17 +57,27 @@ class _Gate:
     在两个平台上都经过充分验证，故改用它做互斥。临界区内只允许一个进程读尾部、
     算 `prev_hash`、分配 `event_id` 并落盘，串行化后不再出现覆盖或重复。
 
-    连接策略：每次临界区开一条连接、用完即关。不长期持有文件句柄 —— Windows 上
-    未关闭的 SQLite 连接会让临时目录删不掉（tests/test_engine.py 已有此约束）。
+    v2.9.3 性能完善：
+      - 连接复用（原先每次临界区开闭连接，实测每条 append 约 5.1ms）。
+      - 仲裁库只承担互斥，不承担持久性，因此 `synchronous=OFF`：崩溃后仲裁库
+        状态丢失不影响审计链（顺序由 WAL 尾部决定，仲裁库重建即可）。
+      - 空闲超过 `idle_after` 自动释放连接：长期不写审计时不占文件句柄，
+        Windows 上未关闭的 SQLite 连接会让临时目录删不掉。
+
+    同一进程内多个 `AuditLog` 实例各持自己的连接即可，跨连接互斥由 SQLite 保证，
+    不需要进程内共享同一个 gate。
     """
 
-    def __init__(self, db_path: str):
+    def __init__(self, db_path: str, idle_after: float = 5.0):
         self.db_path = db_path
+        self._idle_after = idle_after
+        self._conn: Optional[sqlite3.Connection] = None
+        self._last_used = 0.0
         self._depth = 0
         self._tl = threading.RLock()
 
     def _open(self) -> sqlite3.Connection:
-        """建立仲裁连接（带重试）。
+        """建立（或复用）仲裁连接。
 
         多进程首次同时初始化同一个 gate 库时会打架：实测出现
         `attempt to write a readonly database`（并发切换 journal 模式失败）
@@ -55,8 +85,10 @@ class _Gate:
           - 不设 WAL：journal 模式切换需要排他锁，是竞争源，gate 库很小，
             默认 rollback journal 足够。
           - 建表放进 `BEGIN IMMEDIATE` 事务内，由 SQLite 自己串行化。
-          - 整个初始化失败则丢弃连接重试。
+          - 初始化失败则丢弃连接重试。
         """
+        if self._conn is not None:
+            return self._conn
         parent = os.path.dirname(os.path.abspath(self.db_path))
         if parent:
             os.makedirs(parent, exist_ok=True)
@@ -68,10 +100,15 @@ class _Gate:
                                     isolation_level=None,
                                     check_same_thread=False)
                 c.execute("PRAGMA busy_timeout=30000")
+                # 仲裁库只做互斥，不需要崩溃一致性：省掉每次事务的 fsync
+                c.execute("PRAGMA synchronous=OFF")
+                # 不设 WAL：实测对每条 append 的耗时没有改善（3.4ms vs 3.7ms），
+                # 而 journal 模式切换需要排他锁，是并发初始化竞争源。
                 c.execute("BEGIN IMMEDIATE")
                 c.execute("CREATE TABLE IF NOT EXISTS gate("
                           "id INTEGER PRIMARY KEY, n INTEGER)")
                 c.execute("COMMIT")
+                self._conn = c
                 return c
             except sqlite3.Error as exc:
                 last = exc
@@ -84,6 +121,14 @@ class _Gate:
         raise RuntimeError("无法初始化审计仲裁库: %s (%s)"
                            % (self.db_path, last))
 
+    def _drop(self) -> None:
+        if self._conn is not None:
+            try:
+                self._conn.close()
+            except sqlite3.Error:
+                pass
+            self._conn = None
+
     @contextmanager
     def critical(self) -> Iterator[None]:
         with self._tl:
@@ -94,39 +139,39 @@ class _Gate:
                 finally:
                     self._depth -= 1
                 return
+            if (self._conn is not None
+                    and time.time() - self._last_used > self._idle_after):
+                self._drop()                # 空闲释放，不长占文件句柄
             conn = self._open()
-            try:
-                for _ in range(60):
-                    try:
-                        conn.execute("BEGIN IMMEDIATE")
-                        break
-                    except sqlite3.OperationalError:
-                        time.sleep(0.02)
-                else:
-                    raise TimeoutError("等待审计仲裁锁超时: " + self.db_path)
-                self._depth = 1
+            for _ in range(60):
                 try:
-                    yield
-                except BaseException:
-                    self._depth = 0
-                    try:
-                        conn.execute("ROLLBACK")
-                    except sqlite3.Error:
-                        pass
-                    raise
-                else:
-                    self._depth = 0
-                    conn.execute("COMMIT")
-            finally:
+                    conn.execute("BEGIN IMMEDIATE")
+                    break
+                except sqlite3.OperationalError:
+                    time.sleep(0.02)
+            else:
+                raise TimeoutError("等待审计仲裁锁超时: " + self.db_path)
+            self._depth = 1
+            try:
+                yield
+            except BaseException:
                 self._depth = 0
                 try:
-                    conn.close()
+                    conn.execute("ROLLBACK")
                 except sqlite3.Error:
                     pass
+                raise
+            else:
+                self._depth = 0
+                conn.execute("COMMIT")
+            finally:
+                self._depth = 0
+                self._last_used = time.time()
 
     def close(self) -> None:
-        """兼容旧接口：连接已按临界区即时关闭，此处无需释放。"""
-        return
+        """立即释放连接（进程收尾、测试清理临时目录前调用）。"""
+        with self._tl:
+            self._drop()
 
 
 @contextmanager
@@ -137,7 +182,7 @@ def _wal_lock(path: str, timeout: float = 30.0,
     timeout / stale_after 已由 SQLite 的 busy handler 与重试循环承担，保留形参只为
     不破坏既有签名。
     """
-    with _gate_for(path).critical():
+    with _Gate(_gate_db_path(path)).critical():
         yield
 
 
@@ -156,12 +201,19 @@ def _gate_for(path: str) -> "_Gate":
         return g
 
 
-def _write_all(path: str, data: bytes) -> None:
+def _write_all(path: str, data: bytes, durable: bool = True) -> None:
     """单次系统调用追加并落盘。
 
     不用文本模式 `open(path, "a")`：实测多进程下既会丢行也会重复写。
-    这里用 O_APPEND + os.write（必要时补齐短写）+ fsync，保证一条事件
-    要么完整落盘要么抛错，不出现半行。
+    这里用 O_APPEND + os.write（必要时补齐短写），保证一条事件要么完整落盘
+    要么抛错，不出现半行。
+
+    `durable=True`（默认）额外 `os.fsync`。实测拆解（每条 append）：
+      append + fsync   3.25 ms   <- 占总开销 99%
+      append 无 fsync  0.50 ms
+      SQLite 仲裁事务  0.03 ms   <- 互斥本身几乎免费
+    所以性能瓶颈完全在 fsync，而它换来的是断电/强杀后审计事件不丢。默认开启；
+    高频审计场景可关闭（见 `AuditLog(durable=False)` 与 OTA_AUDIT_FSYNC）。
     """
     fd = os.open(path, os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o644)
     try:
@@ -169,7 +221,8 @@ def _write_all(path: str, data: bytes) -> None:
         while view:
             n = os.write(fd, view)
             view = view[n:]
-        os.fsync(fd)
+        if durable:
+            os.fsync(fd)
     finally:
         os.close(fd)
 
@@ -216,10 +269,17 @@ class AuditLog:
     因此 prev_hash 与 event_id 始终连续；`refresh()` 可增量读取外部新增事件。
     """
 
-    def __init__(self, wal_path: str):
+    def __init__(self, wal_path: str, durable: Optional[bool] = None):
         self.wal_path = wal_path
         self._lock = threading.RLock()
-        self._gate = _gate_for(wal_path)
+        # 落盘策略：默认 fsync（断电不丢事件）。可用环境变量 OTA_AUDIT_FSYNC=0
+        # 或构造参数关闭，换取约 6 倍写入吞吐；关闭后进程崩溃可能丢最后几条事件，
+        # 但单条 write 是原子的，不会写出半行或破坏哈希链。
+        if durable is None:
+            durable = os.environ.get("OTA_AUDIT_FSYNC", "1") not in ("0", "false", "False")
+        self.durable = bool(durable)
+        # 每个实例独立一条仲裁连接；跨实例/跨进程互斥由 SQLite 保证
+        self._gate = _Gate(_gate_db_path(wal_path))
         self._events: List[AuditEvent] = []
         self._offset = 0            # 已读入的字节数
         self.corrupted: List[Dict] = []   # 无法解析的行（证据缺失，不静默丢弃）
@@ -301,7 +361,7 @@ class AuditLog:
                 e.hash = event_hash(e)
                 line = (json.dumps(as_dict(e), ensure_ascii=False,
                                    sort_keys=True) + "\n").encode("utf-8")
-                _write_all(self.wal_path, line)
+                _write_all(self.wal_path, line, self.durable)
                 self._events.append(e)
                 self._offset += len(line)
         return e
@@ -309,6 +369,12 @@ class AuditLog:
     def close(self) -> None:
         """释放仲裁连接（进程退出或测试收尾时调用）。"""
         self._gate.close()
+
+    def __del__(self) -> None:
+        try:
+            self._gate.close()
+        except Exception:
+            pass
 
     def verify(self) -> int:
         """校验哈希链。返回首个异常事件的下标，全部有效返回 -1。

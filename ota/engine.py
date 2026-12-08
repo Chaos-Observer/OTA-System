@@ -109,6 +109,21 @@ class Framework:
         self.notifier = notifier or AuditNotifier()
         self._pending_notifications: List[Dict] = []   # 事务提交后再发送
 
+    def close(self) -> None:
+        """释放框架占用的资源（幂等）。
+
+        Windows 上必须先关 SQLite 连接才能删临时目录；审计仲裁库同样如此
+        （v2.9.3 起仲裁连接复用，不再每次事务后关闭）。测试与进程收尾统一
+        调这个方法，避免只关 store 漏掉 audit。
+        """
+        for obj in (self.audit, self.store):
+            closer = getattr(obj, "close", None)
+            if callable(closer):
+                try:
+                    closer()
+                except Exception:
+                    pass
+
     # ---------------- 事务与通知 ----------------
     @contextmanager
     def _atomic(self) -> Iterator[None]:

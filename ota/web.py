@@ -49,7 +49,7 @@ from .models import Rollout, ScriptResult
 from .storage import Store
 
 WEB_ROOT = os.path.dirname(os.path.abspath(__file__))
-WEB_UI_VERSION = "2.9.2"
+WEB_UI_VERSION = "2.9.3"
 
 
 def _atomic_write_text(path: str, text: str) -> None:
@@ -124,6 +124,11 @@ class WebState:
         self.daemon = daemon
         self._fw: Optional[Framework] = None
         self._fw_lock = threading.Lock()
+        # 实例配置保存是「查锁定 -> 写 YAML -> 登记」的整体，并发编辑同一实例
+        # 会互相覆盖。这里用一把进程内锁串行化即可（不做乐观锁/版本号）。
+        # 局限：只覆盖单个 Web 进程；两个 Web 进程同时写同一 config_root
+        # 不在处理范围。
+        self.config_lock = threading.Lock()
         os.makedirs(state_root, exist_ok=True)
 
     def bundle_dir(self) -> str:
@@ -607,30 +612,31 @@ class OtaHandler(BaseHTTPRequestHandler):
                 errs = validate_instance(inst, load_type_template(tt_path), rules)
                 if errs:
                     raise ApiError(400, "; ".join(errs))
-                old = fw.store.load_instance(iid)
-                if old and old.locked_by:
-                    raise ApiError(409, "实例已锁定: " + old.locked_by)
-                # 序列化为 YAML
-                payload = {
-                    "instance_id": inst.instance_id, "device_type": inst.device_type,
-                    "type_id": inst.type_id, "rule_version": inst.rule_version,
-                    "target_version_ptr": plain(inst.target_version_ptr),
-                    "script_ref": plain(inst.script_ref),
-                    "strategy": plain(inst.strategy),
-                    "device_selector": {
-                        "match_labels": inst.device_selector.match_labels,
-                        "exclude_device_ids": inst.device_selector.exclude_device_ids},
-                    "member_snapshot": {
-                        "captured_at": inst.device_selector.captured_at,
-                        "device_ids": inst.device_selector.member_snapshot},
-                }
-                path = os.path.join(root, "instances", iid + ".yaml")
-                _atomic_write_text(path, yaml.safe_dump(
-                    payload, allow_unicode=True, sort_keys=False))
-                fw.register_instance(inst)
-                fw.append_audit("instance_config_saved", b.get("operator") or "web",
-                                {"instance_id": iid, "path": path})
-                return plain(inst)
+                with self.state.config_lock:
+                    old = fw.store.load_instance(iid)
+                    if old and old.locked_by:
+                        raise ApiError(409, "实例已锁定: " + old.locked_by)
+                    # 序列化为 YAML
+                    payload = {
+                        "instance_id": inst.instance_id, "device_type": inst.device_type,
+                        "type_id": inst.type_id, "rule_version": inst.rule_version,
+                        "target_version_ptr": plain(inst.target_version_ptr),
+                        "script_ref": plain(inst.script_ref),
+                        "strategy": plain(inst.strategy),
+                        "device_selector": {
+                            "match_labels": inst.device_selector.match_labels,
+                            "exclude_device_ids": inst.device_selector.exclude_device_ids},
+                        "member_snapshot": {
+                            "captured_at": inst.device_selector.captured_at,
+                            "device_ids": inst.device_selector.member_snapshot},
+                    }
+                    path = os.path.join(root, "instances", iid + ".yaml")
+                    _atomic_write_text(path, yaml.safe_dump(
+                        payload, allow_unicode=True, sort_keys=False))
+                    fw.register_instance(inst)
+                    fw.append_audit("instance_config_saved", b.get("operator") or "web",
+                                    {"instance_id": iid, "path": path})
+                    return plain(inst)
             if path == "config/reload":
                 from .config_watch import ConfigWatcher
                 from .rules import (config_paths, load_instance, load_rule_template,

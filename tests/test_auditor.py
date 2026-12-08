@@ -16,6 +16,8 @@ class TestAuditLog(unittest.TestCase):
         self.log = AuditLog(self.wal)
 
     def tearDown(self):
+        # Windows 上必须先关审计仲裁连接，否则临时目录删不掉（WinError 32）
+        self.log.close()
         self.tmp.cleanup()
 
     def test_chain_basic(self):
@@ -36,6 +38,7 @@ class TestAuditLog(unittest.TestCase):
         with open(self.wal, "w", encoding="utf-8") as f:
             f.write("\n".join(lines) + "\n")
         reopened = AuditLog(self.wal)
+        self.addCleanup(reopened.close)
         self.assertFalse(reopened.chain_valid())
         self.assertEqual(reopened.verify(), 0)
 

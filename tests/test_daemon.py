@@ -23,8 +23,8 @@ class TestDaemon(unittest.TestCase):
         self.d = Daemon(self.fw, self.up, interval=0.01, cursor_path=self.cursor)
 
     def tearDown(self):
-        self.fw.store.close()
-        self.up.store.close()
+        self.fw.close()
+        self.up.close()
         self.tmp.cleanup()
 
     def test_step_uploads_and_cursor_persists(self):
@@ -34,8 +34,8 @@ class TestDaemon(unittest.TestCase):
         self.assertEqual(len(self.up.audit.events("audit_batch_uploaded")), 2)
         d2 = Daemon(self.fw, self.up, cursor_path=self.cursor)
         self.assertEqual(d2.cursor, self.d.cursor)
-        self.assertEqual(json.load(open(self.cursor, encoding="utf-8"))["audit_cursor"],
-                         self.d.cursor)
+        with open(self.cursor, encoding="utf-8") as f:
+            self.assertEqual(json.load(f)["audit_cursor"], self.d.cursor)
 
     def test_stop_event(self):
         stop = threading.Event()

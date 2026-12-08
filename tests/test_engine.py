@@ -30,7 +30,7 @@ class TestEngine(unittest.TestCase):
         self.n = 0
 
     def tearDown(self):
-        self.fw.store.close()   # Windows 上必须先关 SQLite 连接才能删临时目录
+        self.fw.close()   # Windows 上必须先关 SQLite 连接才能删临时目录
         self.tmp.cleanup()
 
     def result(self, tid, status="SUCCESS", version="2.0.0", passed=True, ts=None):
