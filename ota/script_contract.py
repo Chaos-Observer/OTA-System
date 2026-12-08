@@ -5,16 +5,17 @@
   scripts/<set_id>/<version>/
     precheck / fetch_artifacts / build_manifest / apply_update /
     self_accept / handle_failure / handle_rollback   （可执行入口）
-    script.yaml       脚本集元信息（ID/版本/逐文件哈希）
-    simulation.yaml   可选：行为模拟描述，供框架在没有真脚本时模拟
+    script.yaml       脚本集元信息（ID/版本/逐文件哈希，YAML）
+    simulation.yaml   可选：行为模拟描述，供框架在没有真脚本时模拟（YAML）
 
 协议：入口从 stdin 读 JSON 上下文，向 stdout 写 JSON 结果。
 回传字段以 config/rules.schema.yaml 的 script_result_schema 为准。
 """
 
-import json
 import os
 from typing import Dict, List, Optional
+
+import yaml
 
 from .errors import ErrorCode
 from .rules import RuleTemplate
@@ -53,11 +54,14 @@ def validate_script_dir(path: str, rules: Optional[RuleTemplate] = None) -> List
     else:
         try:
             with open(meta, "r", encoding="utf-8") as f:
-                d = json.load(f)
-            for k in ("script_set_id", "script_version", "script_hash", "files"):
-                if k not in d:
-                    errors.append("script.yaml 缺少字段: " + k)
-        except (ValueError, OSError) as e:
+                d = yaml.safe_load(f) or {}
+            if not isinstance(d, dict):
+                errors.append("script.yaml 必须是对象")
+            else:
+                for k in ("script_set_id", "script_version", "script_hash", "files"):
+                    if k not in d:
+                        errors.append("script.yaml 缺少字段: " + k)
+        except (ValueError, OSError, yaml.YAMLError) as e:
             errors.append("script.yaml 无法解析: " + str(e))
     return errors
 
@@ -68,7 +72,7 @@ def load_simulation(path: str) -> Dict:
     if not os.path.isfile(sim_file):
         return {}
     with open(sim_file, "r", encoding="utf-8") as f:
-        d = json.load(f)
+        d = yaml.safe_load(f) or {}
     if not isinstance(d, dict):
         raise ValueError("simulation.yaml 必须是对象")
     return d

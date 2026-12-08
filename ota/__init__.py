@@ -38,7 +38,9 @@ from .models import (
     VersionSet,
 )
 
-__all__ = [
+__version__ = "2.9.1"   # 与 pyproject.toml 保持一致
+
+__all__ = ["__version__",
     "AuditEvent", "DeviceSelector", "DeviceTask", "Instance", "Rollout",
     "RuleTemplate", "Run", "RunStatus", "ScriptRef", "ScriptResult",
     "Strategy", "TaskState", "TypeTemplate", "VersionArchive", "VersionSet",

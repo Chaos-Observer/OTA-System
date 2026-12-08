@@ -8,9 +8,11 @@
 import json
 import os
 import subprocess
+import sys
 import uuid
-from datetime import datetime, timezone
 from typing import Dict, List, Optional
+
+from .engine import monotonic_ts
 
 from .models import Instance, Run, RuleTemplate, ScriptResult, VersionArchive
 from .rules import validate_result
@@ -20,11 +22,15 @@ def build_context(run: Run, task_id: str, inst: Instance,
                   archive: Optional[VersionArchive],
                   manifest: Dict) -> Dict:
     """生成框架→脚本的调用上下文（设计说明 3.1 节）。"""
+    task = next((t for t in run.tasks if t.task_id == task_id), None)
     return {
         "instance_id": inst.instance_id,
         "run_id": run.run_id,
         "task_id": task_id,
-        "device_id": next((t.device_id for t in run.tasks if t.task_id == task_id), ""),
+        "device_id": task.device_id if task else "",
+        "run_kind": run.kind,          # switch / rollback：回退单走 handle_rollback
+        "attempt": task.attempts if task else 0,
+        "last_accepted_ts": task.last_ts if task else "",
         "target_version": {
             "version": run.target_version,
             "hash": run.target_hash,
@@ -55,9 +61,16 @@ def parse_result(raw: Dict, rules: RuleTemplate = None) -> ScriptResult:
     sa = raw.get("self_accept_result")
     if isinstance(sa, bool):
         sa = {"passed": sa}
+    # 状态统一大写：脚本回传 "success" 与 "SUCCESS" 语义相同，不应因大小写被拒
+    status = str(raw["status"]).strip().upper()
+    progress = raw.get("progress", -1)
+    try:
+        progress = int(progress)
+    except (TypeError, ValueError):
+        progress = -1
     return ScriptResult(
         task_id=raw["task_id"],
-        status=raw["status"],
+        status=status,
         current_version=raw.get("current_version", ""),
         self_accept_result=sa,
         error_code=raw.get("error_code", ""),
@@ -65,9 +78,36 @@ def parse_result(raw: Dict, rules: RuleTemplate = None) -> ScriptResult:
         timestamp=raw.get("timestamp", ""),
         nonce=raw.get("nonce", ""),
         stage=raw.get("stage", ""),
-        progress=raw.get("progress", -1),
+        progress=progress,
         verification_result=raw.get("verification_result", "hash:ok"),
     )
+
+
+def _resolve_argv(path: str) -> List[str]:
+    """把入口文件解析成可执行命令。
+
+    Windows 上无扩展名文件不能直接 exec（WinError 193），因此依次尝试
+    同名 .exe/.cmd/.bat/.py，其次读 shebang，最后退回当前解释器。
+    （审查发现：示例脚本集的七个入口都是无扩展名文件，Windows 下必然失败。）
+    """
+    if os.name != "nt":
+        return [path]
+    for ext in (".exe", ".cmd", ".bat", ".py"):
+        cand = path + ext
+        if os.path.isfile(cand):
+            return [sys.executable, cand] if ext == ".py" else [cand]
+    try:
+        with open(path, "r", encoding="utf-8", errors="replace") as f:
+            first = f.readline().strip()
+    except OSError:
+        first = ""
+    if first.startswith("#!"):
+        interp = first[2:].strip().split()
+        if interp and os.path.basename(interp[0]) == "env":
+            interp = interp[1:]
+        if interp:
+            return interp + [path]
+    return [sys.executable, path]
 
 
 def invoke_script(script_dir: str, entrypoint: str, context: Dict,
@@ -76,33 +116,40 @@ def invoke_script(script_dir: str, entrypoint: str, context: Dict,
 
     框架不解释脚本内容，只把上下文以 JSON 通过 stdin 传入，
     并期望 stdout 返回 JSON 结果。真实部署可替换为任何 RPC/消息机制。
+    任何调用异常（超时、无权限、进程创建失败）都转成合法失败帧，
+    不让异常逸出导致任务卡在 RUNNING。
     """
     path = os.path.join(script_dir, entrypoint)
-    if not os.path.exists(path):
-        # 脚本缺失是执行失败，不是 API 错误：返回合法失败帧，任务进 WAIT_CONFIRM
-        return {
-            "task_id": context.get("task_id", ""), "status": "FAILED",
-            "current_version": "", "self_accept_result": {"passed": False},
-            "error_code": "SCRIPT_NOT_FOUND", "log_ref": path,
-            "timestamp": datetime.now(timezone.utc).isoformat(timespec="milliseconds"),
-            "nonce": uuid.uuid4().hex,
-        }
-    proc = subprocess.run(
-        [path],
-        input=json.dumps(context, ensure_ascii=False),
-        text=True,
-        capture_output=True,
-        timeout=timeout_sec,
-    )
+
     def failure_frame(code, log=""):
         # 失败路径也必须满足回传契约，否则严格契约校验会抛异常、任务卡在 RUNNING
         return {
             "task_id": context.get("task_id", ""), "status": "FAILED",
             "current_version": "", "self_accept_result": {"passed": False},
             "error_code": code, "log_ref": log,
-            "timestamp": datetime.now(timezone.utc).isoformat(timespec="milliseconds"),
+            # 单调时间戳：不早于任务已接受的时间戳，避免被"旧帧丢弃"拒收
+            "timestamp": monotonic_ts(context.get("last_accepted_ts", "")),
             "nonce": uuid.uuid4().hex,
         }
+
+    if not os.path.exists(path):
+        # 脚本缺失是执行失败，不是 API 错误：返回合法失败帧，任务进 WAIT_CONFIRM
+        return failure_frame("SCRIPT_NOT_FOUND", path)
+    argv = _resolve_argv(path)
+    try:
+        proc = subprocess.run(
+            argv,
+            input=json.dumps(context, ensure_ascii=False),
+            text=True,
+            capture_output=True,
+            timeout=timeout_sec,
+        )
+    except subprocess.TimeoutExpired as exc:
+        return failure_frame("SCRIPT_ERROR:Timeout",
+                             "%s 超时 %ss" % (entrypoint, timeout_sec))
+    except OSError as exc:
+        return failure_frame("SCRIPT_ERROR:" + type(exc).__name__,
+                             "%s: %s" % (argv[0], exc))
     if proc.returncode != 0:
         return failure_frame("SCRIPT_EXIT_" + str(proc.returncode), proc.stderr[:500])
     try:

@@ -40,13 +40,17 @@ class Daemon:
       executor          - 可选执行器；提供时每轮驱动脚本执行链路
       config_watcher    - 可选配置监视器，变更时回调 on_config_change
       transport         - 可选传输层；提供时审计批次经 publish 发送
+      heartbeat_every   - 空转轮次每隔多少轮写一条 daemon_step 审计；
+                          0 = 每轮都写（默认，行为不变）。常驻部署可设 60 之类
+                          的值，避免一天累积上万条空转事件。
     """
 
     def __init__(self, fw: Framework, upper: Optional[Framework] = None,
                  interval: float = 5.0, cursor_path: str = "",
                  audit_batch_size: int = 0, executor=None,
                  config_watcher=None, on_config_change=None,
-                 transport: Transport = None, audit_topic: str = "ota/audit"):
+                 transport: Transport = None, audit_topic: str = "ota/audit",
+                 heartbeat_every: int = 0):
         self.fw = fw
         self.upper = upper
         self.interval = max(0.1, float(interval))
@@ -57,6 +61,7 @@ class Daemon:
         self.on_config_change = on_config_change
         self.transport = transport
         self.audit_topic = audit_topic
+        self.heartbeat_every = max(0, int(heartbeat_every))
         self.cursor = self._load_cursor()
         self.rounds = 0
 
@@ -70,16 +75,25 @@ class Daemon:
             return 0
 
     def _save_cursor(self) -> None:
+        """原子写：先写临时文件再替换，避免断电写坏游标。"""
         if not self.cursor_path:
             return
-        with open(self.cursor_path, "w", encoding="utf-8") as f:
+        tmp = self.cursor_path + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as f:
             json.dump({"audit_cursor": self.cursor, "saved_at": _now()}, f)
+        os.replace(tmp, self.cursor_path)
 
     def _upload_audit(self) -> tuple:
         """审计批次上报。返回 (是否上传, 结果说明)；无上级或空批次返回 (False, 原因)。"""
         if self.upper is None and self.transport is None:
             return False, "无上级且无传输层"
-        count = self.fw.audit.count() - self.cursor
+        total = self.fw.audit.count()
+        if self.cursor > total:
+            # 审计文件被截断或轮转：游标已失效，从头重传（上级按批次摘要幂等去重）
+            self.fw.append_audit("audit_cursor_reset", "daemon",
+                                 {"cursor": self.cursor, "total": total})
+            self.cursor = 0
+        count = total - self.cursor
         if count <= 0:
             return False, "无新事件"
         batch = self.fw.export_audit_batch(self.cursor)
@@ -118,10 +132,17 @@ class Daemon:
             "stale": stale, "audit_uploaded": uploaded, "audit_msg": upload_msg,
             "view": self.fw.view_status, "at": _now(),
         }
-        self.fw.append_audit("daemon_step", "daemon", {
-            "round": self.rounds, "executed": len(executed),
-            "timeouts": len(timeouts), "stale": len(stale),
-            "audit_uploaded": uploaded, "view": result["view"]})
+        # 有实质动作必记；空转轮次按 heartbeat_every 降噪
+        # （审查发现：每 5 秒一条 daemon_step，一天就是 1.7 万条）。
+        busy = bool(executed or timeouts or stale or uploaded or changed)
+        heartbeat = (self.heartbeat_every == 0
+                     or self.rounds % self.heartbeat_every == 0)
+        if busy or heartbeat:
+            self.fw.append_audit("daemon_step", "daemon", {
+                "round": self.rounds, "executed": len(executed),
+                "timeouts": len(timeouts), "stale": len(stale),
+                "audit_uploaded": uploaded, "config_changed": len(changed),
+                "view": result["view"]})
         return result
 
     def run(self, stop_event: Optional[threading.Event] = None) -> None:

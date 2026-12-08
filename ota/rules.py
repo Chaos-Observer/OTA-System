@@ -21,6 +21,18 @@ class ConfigError(ValueError):
     """配置校验失败。"""
 
 
+def _build(cls, raw: Dict):
+    """按 dataclass 字段过滤后构造，配置文件里的未知字段不致命。
+
+    与 storage._load_data 的旧库兼容策略保持一致（审查发现：load_instance
+    遇到多出的字段直接 TypeError，而入库路径却会丢弃未知字段）。
+    """
+    allowed = getattr(cls, "__dataclass_fields__", {})
+    if not isinstance(raw, dict):
+        raise ConfigError("%s 必须是对象" % cls.__name__)
+    return cls(**{k: v for k, v in raw.items() if k in allowed})
+
+
 def _load_file(path: str) -> Dict:
     if not os.path.exists(path):
         raise ConfigError("配置文件不存在: " + path)
@@ -70,9 +82,9 @@ def load_instance(path: str) -> Instance:
         instance_id=d["instance_id"],
         device_type=d["device_type"],
         type_id=d["type_id"],
-        target_version_ptr=TargetVersionPtr(**d["target_version_ptr"]),
-        script_ref=ScriptRef(**d["script_ref"]),
-        strategy=Strategy(**d.get("strategy", {})),
+        target_version_ptr=_build(TargetVersionPtr, d["target_version_ptr"]),
+        script_ref=_build(ScriptRef, d["script_ref"]),
+        strategy=_build(Strategy, d.get("strategy", {})),
         device_selector=DeviceSelector(
             match_labels=d.get("device_selector", {}).get("match_labels", {}),
             exclude_device_ids=d.get("device_selector", {}).get("exclude_device_ids", []),
@@ -126,9 +138,13 @@ def validate_type_template(tt: TypeTemplate, rules: RuleTemplate) -> List[str]:
     return errors
 
 
-def validate_instance(inst: Instance, tt: TypeTemplate,
-                      rules: RuleTemplate) -> List[str]:
-    """类型模板校验实例。返回错误列表。"""
+def validate_instance(inst: Instance, tt: TypeTemplate, rules: RuleTemplate,
+                      require_members: bool = True) -> List[str]:
+    """类型模板校验实例。返回错误列表。
+
+    require_members=False 用于迁移包导入：迁移默认清空设备成员快照
+    （现场事实不迁移），此时不应因"缺少成员快照"而拒绝整包。
+    """
     errors: List[str] = []
     if inst.rule_version != rules.rule_version:
         errors.append("实例记录规则版本与元规则模板不一致: %s vs %s" %
@@ -151,7 +167,7 @@ def validate_instance(inst: Instance, tt: TypeTemplate,
                 errors.append("策略 %s=%s 低于下限 %s" % (field, value, lo))
             if hi is not None and value > hi:
                 errors.append("策略 %s=%s 高于上限 %s" % (field, value, hi))
-    if not inst.device_selector.member_snapshot:
+    if require_members and not inst.device_selector.member_snapshot:
         errors.append("实例设备清单缺少成员快照")
     return errors
 
@@ -253,7 +269,6 @@ def validate_contract(rules: RuleTemplate) -> List[str]:
     if rs.get("timestamp_monotonic") is not True:
         errors.append("时间戳单调声明缺失或为 false，引擎实际启用")
     lifecycle = getattr(rules, "run_lifecycle", {}) or {}
-    # RuleTemplate 当前没有 run_lifecycle 字段：由 loader 扩展到 instance_schema 的旁路
     if lifecycle:
         views = lifecycle.get("view_status", [])
         if sorted(views) != sorted(ENGINE_RUN_STATUSES):

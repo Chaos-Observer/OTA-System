@@ -1533,19 +1533,19 @@ function renderBundle() {
   var h = '<div class="grid-2"><div class="card"><div class="card-head"><h2>创建迁移包</h2>' +
     '<span class="sub">打包定义，不打包现场事实</span></div><div class="card-body">' +
     '<div class="field"><label>实例</label><select class="select" id="b-inst">' + (opts || '<option value="">无实例</option>') + "</select></div>" +
-    '<div class="field"><label>输出路径（绝对路径）</label><input class="input" id="b-out" placeholder="例如 /var/lib/ota/inst-robot.tar.gz"></div>' +
+    '<div class="field"><label>输出包名</label><input class="input" id="b-out" placeholder="inst-robot-mcu-v2.tar.gz"></div>' +
     '<div class="field"><label>脚本根目录</label><input class="input" id="b-scripts" value="scripts" placeholder="scripts"></div>' +
     '<div class="field"><label class="check"><input type="checkbox" id="b-arc"> 包含版本档</label>' +
     '<label class="check" style="margin-top:4px"><input type="checkbox" id="b-mem"> 保留成员快照（标记待核对）</label></div>' +
     '<button class="btn btn-primary" data-action="bundle-create"' + (writable() ? "" : " disabled") + ">" +
     icon("package") + "创建包</button></div></div>" +
     '<div class="card"><div class="card-head"><h2>检查 / 导入</h2><span class="sub">逐文件 SHA-256</span></div><div class="card-body">' +
-    '<div class="field"><label>包路径</label><input class="input" id="b-path" placeholder="bundle.tar.gz 的绝对路径"></div>' +
+    '<div class="field"><label>包名</label><input class="input" id="b-path" placeholder="状态目录 bundles/ 下的文件名"></div>' +
     '<div class="row" style="display:flex;gap:8px;flex-wrap:wrap">' +
     '<button class="btn" data-action="bundle-inspect">查看</button>' +
     '<button class="btn" data-action="bundle-verify">校验</button>' +
     '<button class="btn btn-primary" data-action="bundle-import"' + (writable() ? "" : " disabled") + '>导入</button></div>' +
-    '<p class="faint" style="font-size:11.5px;margin-top:10px">包内 manifest 逐文件哈希，pack/unpack 都校验；篡改即拒绝。导入默认清空成员快照。</p>' +
+    '<p class="faint" style="font-size:11.5px;margin-top:10px">迁移包固定保存在状态目录 <span class="mono">bundles/</span> 下，只接受文件名。包内 manifest 逐文件哈希，pack/unpack 都校验；篡改即拒绝。导入默认清空成员快照，且只落地该实例用到的类型模板与版本档。</p>' +
     '<div id="b-result" style="margin-top:14px"></div></div></div></div>' +
     '<div class="card"><div class="card-head"><h2>迁移边界</h2></div><div class="card-body"><dl class="kv-grid">' +
     "<dt>包含</dt><dd>实例定义、类型模板、规则版本、脚本集、可选版本档</dd>" +
@@ -1562,26 +1562,27 @@ function renderBundleResult(html) {
 }
 async function bundleCreate() {
   try {
-    var out = $("b-out").value.trim();
-    if (!out) throw new Error("请填写输出包路径（绝对路径）");
+    var inst = $("b-inst").value;
+    var out = $("b-out").value.trim() || (inst + ".tar.gz");
+    if (!inst) throw new Error("请选择实例");
     var r = await api("bundle/create", {
-      instance_id: $("b-inst").value, output: out,
+      instance_id: inst, output: out,
       scripts_root: $("b-scripts").value.trim(), with_archives: $("b-arc").checked,
       with_members: $("b-mem").checked, operator: operator()
     });
-    $("b-path").value = r.bundle;
+    $("b-path").value = out;
     toast("ok", "迁移包已创建", r.files + " 个文件 · " + shortHash(r.bundle_hash));
     renderBundleResult('<dl class="kv-grid">' +
       "<dt>实例</dt><dd>" + esc(r.instance_id) + "</dd>" +
       "<dt>文件数</dt><dd>" + esc(r.files) + "</dd>" +
       "<dt>包哈希</dt><dd><span class=\"hash\">" + esc(r.bundle_hash) + "</span></dd>" +
-      "<dt>路径</dt><dd><span class=\"mono\">" + esc(r.bundle) + "</span></dd></dl>");
+      "<dt>包名</dt><dd><span class=\"mono\">" + esc(out) + "</span></dd></dl>");
   } catch (e) { toast("err", "创建失败", e.message); }
 }
 async function bundleInspect(verify) {
   try {
     var p = $("b-path").value.trim();
-    if (!p) throw new Error("请填写包路径");
+    if (!p) throw new Error("请填写包名");
     var r = await api("bundle/inspect?path=" + encodeURIComponent(p) + (verify ? "&verify=1" : ""));
     var m = r.manifest || {};
     var h = '<dl class="kv-grid">' +
@@ -1603,7 +1604,7 @@ async function bundleInspect(verify) {
 }
 async function bundleImport() {
   var p = $("b-path").value.trim();
-  if (!p) { toast("err", "导入失败", "请填写包路径"); return; }
+  if (!p) { toast("err", "导入失败", "请填写包名"); return; }
   var ok = await confirmAction({
     title: "导入迁移包", ok: "导入", text: "将覆盖同名实例定义与脚本文件；现场状态不会导入。",
     detail: p
@@ -1611,7 +1612,9 @@ async function bundleImport() {
   if (!ok) return;
   try {
     var r = await api("bundle/import", { path: p, scripts_root: "scripts", operator: operator() });
-    toast("ok", "已导入实例 " + r.instance_id, "脚本 " + r.scripts_copied.length + " 个 · " + r.note);
+    toast("ok", "已导入实例 " + r.instance_id,
+      "配置 " + (r.landed || []).length + " 项 · 脚本 " + r.scripts_copied.length + " 个" +
+      (r.needs_members ? " · 需补齐成员快照" : ""));
     renderBundleResult('<div class="code-block">' + esc(JSON.stringify(r, null, 2)) + "</div>");
     await refresh({ silent: true });
   } catch (e) { toast("err", "导入失败", e.message); }

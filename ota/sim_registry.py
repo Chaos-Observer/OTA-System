@@ -21,6 +21,7 @@ def _sandboxes():
 
 # 场景名 -> (函数, 说明, 预期断言数)
 SCENARIOS: Dict[str, tuple] = {}
+BOOTSTRAP_ERROR = ""      # 模拟层不可用时的原因（界面可展示，不静默）
 
 
 def register(name: str, fn: Callable, description: str, assertions: int = 0) -> None:
@@ -92,8 +93,9 @@ def _bootstrap() -> None:
             ("feature.audit_batch", feature_audit_batch, "审计批次幂等", 2),
         ]:
             register(name, fn, desc, n)
-    except ImportError:
-        pass
+    except ImportError as exc:      # 不静默吞掉：界面需要知道模拟层为什么不可用
+        global BOOTSTRAP_ERROR
+        BOOTSTRAP_ERROR = "模拟层不可用: %s" % exc
 
 
 _bootstrap()

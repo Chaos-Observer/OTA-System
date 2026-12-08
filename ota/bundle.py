@@ -20,12 +20,16 @@ import hashlib
 import io
 import json
 import os
+import shutil
 import tarfile
 import tempfile
 from datetime import datetime, timezone
 from typing import Dict, List, Optional, Tuple
 
-from .rules import load_instance, load_rule_template, load_type_template
+import yaml
+
+from .rules import (load_instance, load_rule_template, load_type_template,
+                    validate_instance)
 
 BUNDLE_VERSION = "1.0"
 SCRIPT_ENTRYPOINTS = [
@@ -65,6 +69,8 @@ def create_bundle(instance_id: str, config_root: str, output: str,
                   with_members: bool = False, operator: str = "cli") -> dict:
     """创建迁移包。返回 manifest 摘要。"""
     idir = os.path.join(config_root, "instances")
+    if not os.path.isdir(idir):
+        raise ValueError("实例配置目录不存在: " + idir)
     candidates = [os.path.join(idir, instance_id + ".yaml")]
     # 实例 ID 与文件名可能不同（如 inst-robot-mcu-v2 vs robot-mcu-v2.yaml）
     for fn in sorted(os.listdir(idir)):
@@ -96,27 +102,16 @@ def create_bundle(instance_id: str, config_root: str, output: str,
                 os.makedirs(os.path.dirname(dst), exist_ok=True)
                 import shutil
                 shutil.copy2(src, dst)
-        # 设备成员按策略裁剪：默认只保留选择器，清空快照
+        # 设备成员按策略裁剪：默认只保留选择器，清空快照。
+        # 用 YAML 解析而不是逐行文本替换（审查发现：行首匹配对缩进/流式写法
+        # 都会裁剪失败，甚至产出无法解析的文件）。
         inst_file = os.path.join(layout, "config", "instances", os.path.basename(inst_path))
         if not with_members:
             with open(inst_file, "r", encoding="utf-8") as f:
-                raw = f.read()
-            lines = []
-            in_snapshot = False
-            for line in raw.splitlines():
-                if line.startswith("member_snapshot:"):
-                    in_snapshot = True
-                    lines.append("member_snapshot:")
-                    lines.append("  captured_at: \"\"")
-                    lines.append("  device_ids: []")
-                    continue
-                if in_snapshot and line.startswith("  "):
-                    continue
-                if in_snapshot and not line.startswith("  "):
-                    in_snapshot = False
-                lines.append(line)
+                raw_inst = yaml.safe_load(f) or {}
+            raw_inst["member_snapshot"] = {"captured_at": "", "device_ids": []}
             with open(inst_file, "w", encoding="utf-8", newline="\n") as f:
-                f.write("\n".join(lines) + "\n")
+                yaml.safe_dump(raw_inst, f, allow_unicode=True, sort_keys=False)
 
         # 脚本集：按 ScriptRef.script_dir 或 scripts_root/<id>/<version>
         script_dir = inst.script_ref.script_dir or (
@@ -237,21 +232,18 @@ def inspect_bundle(path: str, verify: bool = False) -> dict:
 
 def import_bundle(path: str, config_root: str, scripts_root: str = "",
                   operator: str = "cli", force: bool = False) -> dict:
-    """导入迁移包：先校验，再落地配置与脚本；不触碰运行时状态。"""
+    """导入迁移包：先校验，再精准落地配置与脚本；不触碰运行时状态。
+
+    只落地这个实例真正需要的文件（审查发现：旧实现整目录覆盖 types/manifests/
+    rules，会把目标现场其他实例的类型模板和版本档一并改掉）。
+    落地前用目标现场的规则模板校验实例配置，校验不过整包拒绝。
+    """
     info = inspect_bundle(path, verify=True)
     if not info["valid"]:
         raise ValueError("迁移包校验失败: " + json.dumps(info["problems"], ensure_ascii=False))
     mf = info["manifest"]
     iid = mf["instance_id"]
     idir = os.path.join(config_root, "instances")
-    inst_dest = os.path.join(idir, iid + ".yaml")
-    if not os.path.exists(inst_dest) and os.path.isdir(idir):
-        for fn in sorted(os.listdir(idir)):
-            if fn.endswith(".yaml") and fn[:-5] in iid:
-                inst_dest = os.path.join(idir, fn)
-                break
-    if os.path.exists(inst_dest) and not force:
-        raise ValueError("实例配置已存在，使用 force=True 覆盖: " + inst_dest)
 
     with tempfile.TemporaryDirectory() as tmp:
         with tarfile.open(path, "r:gz") as tar:
@@ -260,22 +252,94 @@ def import_bundle(path: str, config_root: str, scripts_root: str = "",
                 if name.startswith("payload/"):
                     tar.extract(name, path=tmp, filter="data")
         payload = os.path.join(tmp, "payload")
-        # 配置：rules / types / instances / manifests 整体复制
-        import shutil
         src = os.path.join(payload, "config")
         if not os.path.isdir(src):
             raise ValueError("迁移包缺少 config 目录")
-        for sub in ("rules.schema.yaml", "types", "instances", "manifests"):
-            s = os.path.join(src, sub)
-            d = os.path.join(config_root, sub)
-            if os.path.isfile(s):
-                os.makedirs(os.path.dirname(d), exist_ok=True)
-                shutil.copy2(s, d)
-            elif os.path.isdir(s):
-                os.makedirs(d, exist_ok=True)
-                for fn in os.listdir(s):
-                    shutil.copy2(os.path.join(s, fn), os.path.join(d, fn))
-        # 脚本：落到 scripts_root/<set>/<version>
+
+        # ---- 定位包内实例文件并校验 ----
+        src_idir = os.path.join(src, "instances")
+        src_inst = None
+        if os.path.isdir(src_idir):
+            for fn in sorted(os.listdir(src_idir)):
+                if not fn.endswith(".yaml"):
+                    continue
+                try:
+                    cand = load_instance(os.path.join(src_idir, fn))
+                except Exception:
+                    continue
+                if cand.instance_id == iid:
+                    src_inst = os.path.join(src_idir, fn)
+                    break
+        if not src_inst:
+            raise ValueError("迁移包内找不到实例配置: " + iid)
+        inst = load_instance(src_inst)
+
+        # 落地文件名沿用包内文件名；现场已有同实例的文件时复用现场名字
+        inst_dest = os.path.join(idir, os.path.basename(src_inst))
+        if os.path.isdir(idir):
+            for fn in sorted(os.listdir(idir)):
+                cand = os.path.join(idir, fn)
+                if (fn.endswith(".yaml") and fn[:-5] in iid
+                        and cand != inst_dest and os.path.isfile(cand)):
+                    inst_dest = cand
+                    break
+        if os.path.exists(inst_dest) and not force:
+            raise ValueError("实例配置已存在，使用 force=True 覆盖: " + inst_dest)
+
+        dst_rules = os.path.join(config_root, "rules.schema.yaml")
+        src_rules = os.path.join(src, "rules.schema.yaml")
+        rules = None
+        if os.path.isfile(dst_rules):
+            rules = load_rule_template(dst_rules)
+        elif os.path.isfile(src_rules):
+            rules = load_rule_template(src_rules)
+        src_tt = os.path.join(src, "types", inst.type_id + ".yaml")
+        if not os.path.isfile(src_tt):
+            raise ValueError("迁移包缺少类型模板: " + inst.type_id)
+        tt = load_type_template(src_tt)
+        # 迁移默认清空成员快照，这里不把"缺少成员快照"当错误
+        errors = (validate_instance(inst, tt, rules, require_members=False)
+                  if rules else [])
+        if errors:
+            raise ValueError("实例配置与目标规则不一致: " + "; ".join(errors))
+
+        # ---- 精准落地 ----
+        landed: List[str] = []
+        skipped: List[Dict] = []
+
+        def land(src_path: str, dst_path: str, overwrite: bool) -> None:
+            rel = os.path.relpath(dst_path, config_root)
+            if os.path.exists(dst_path) and not overwrite:
+                skipped.append({"path": rel, "reason": "已存在，未覆盖"})
+                return
+            os.makedirs(os.path.dirname(dst_path), exist_ok=True)
+            shutil.copy2(src_path, dst_path)
+            landed.append(rel)
+
+        # force 只作用于实例配置：现场的规则模板、类型模板与版本档是契约，
+        # 覆盖会连带改掉其他实例的行为，默认永不覆盖（审查发现）。
+        if os.path.isfile(src_rules):
+            land(src_rules, dst_rules, False)
+        land(src_tt, os.path.join(config_root, "types", inst.type_id + ".yaml"), False)
+        land(src_inst, inst_dest, True)
+
+        version_set = inst.target_version_ptr.version_set
+        src_mdir = os.path.join(src, "manifests")
+        if os.path.isdir(src_mdir):
+            for fn in sorted(os.listdir(src_mdir)):
+                if not fn.endswith(".json"):
+                    continue
+                try:
+                    with open(os.path.join(src_mdir, fn), "r", encoding="utf-8") as f:
+                        meta = json.load(f)
+                except (ValueError, OSError):
+                    continue
+                if meta.get("version_set_id") != version_set:
+                    continue      # 其他版本集不导入
+                land(os.path.join(src_mdir, fn),
+                     os.path.join(config_root, "manifests", fn), False)
+
+        # ---- 脚本：落到 scripts_root/<set>/<version> ----
         sc = os.path.join(payload, "scripts")
         copied = []
         if os.path.isdir(sc) and scripts_root:
@@ -290,7 +354,10 @@ def import_bundle(path: str, config_root: str, scripts_root: str = "",
                         copied.append(os.path.join(sid, ver, fn))
         return {
             "instance_id": iid, "config_root": config_root,
+            "landed": landed, "skipped": skipped,
+            "needs_members": not inst.device_selector.member_snapshot,
             "scripts_copied": copied, "with_members": mf.get("with_members", False),
+            "validated": True,
             "note": "运行时状态未导入；请在目标现场执行 init 与配置核对",
             "operator": operator,
         }

@@ -14,11 +14,34 @@ import hmac
 import json
 import mimetypes
 import os
+import re
 import sys
 import threading
 import urllib.parse
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any, Dict, Optional
+
+MAX_BODY = 1 << 20          # 请求体上限 1MB
+_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
+
+
+def safe_id(value: Any, what: str) -> str:
+    """标识符白名单校验：只允许字母数字与 ._-，拒绝路径穿越。"""
+    if not isinstance(value, str) or not _ID_RE.match(value) or ".." in value:
+        raise ApiError(400, what + " 不合法")
+    return value
+
+
+def safe_int(value: Any, what: str, default: int = 0,
+             lo: int = 0, hi: int = 10 ** 9) -> int:
+    """查询参数转整数：缺省用 default，非法值报 400 而不是 500。"""
+    if value is None or value == "":
+        return max(lo, min(hi, default))
+    try:
+        n = int(value)
+    except (TypeError, ValueError):
+        raise ApiError(400, what + " 必须是整数")
+    return max(lo, min(hi, n))
 
 from .auditor import as_dict
 from .engine import Framework
@@ -26,7 +49,7 @@ from .models import Rollout, ScriptResult
 from .storage import Store
 
 WEB_ROOT = os.path.dirname(os.path.abspath(__file__))
-WEB_UI_VERSION = "2.8"
+WEB_UI_VERSION = "2.9.1"
 
 
 def plain(obj: Any) -> Any:
@@ -43,7 +66,7 @@ def plain(obj: Any) -> Any:
 
 
 class WebState:
-    """Web 服务持有的框架状态。每次请求重新构造 Framework（共享同一 db/wal）。"""
+    """Web 服务持有的框架状态。整个进程复用同一个 Framework。"""
 
     def __init__(self, state_root: str, level: int = 1, node_id: str = "",
                  token: str = "", writable: bool = False,
@@ -62,17 +85,48 @@ class WebState:
         self.transport = transport or InProcessTransport()
         self.notifier = notifier
         self.daemon = daemon
+        self._fw: Optional[Framework] = None
+        self._fw_lock = threading.Lock()
         os.makedirs(state_root, exist_ok=True)
 
+    def bundle_dir(self) -> str:
+        d = os.path.abspath(os.path.join(self.state_root, "bundles"))
+        os.makedirs(d, exist_ok=True)
+        return d
+
+    def bundle_path(self, name: Any, must_exist: bool) -> str:
+        """迁移包只允许放在 <state_root>/bundles/ 下，且只能给文件名。
+
+        审查发现：旧接口接受任意绝对路径，可读取/写入服务进程权限内的任意文件。
+        """
+        if (not isinstance(name, str) or not name
+                or os.path.basename(name) != name or name in (".", "..")):
+            raise ApiError(400, "包名必须是文件名（保存在状态目录 bundles/ 下）")
+        base = self.bundle_dir()
+        target = os.path.abspath(os.path.join(base, name))
+        if os.path.commonpath([base, target]) != base:
+            raise ApiError(400, "包路径越界")
+        if must_exist and not os.path.isfile(target):
+            raise ApiError(404, "迁移包不存在: " + name)
+        return target
+
     def fw(self) -> Framework:
-        from .auditor import AuditLog
-        f = Framework(self.level, Store(os.path.join(self.state_root, "ota.db")),
-                      AuditLog(os.path.join(self.state_root, "audit.wal")),
-                      node_id=self.node_id)
-        # 每次请求都是新框架实例：从持久化的子视图重算本级视图，
-        # 否则仪表盘与级联上报会显示初始的 UNKNOWN。
-        f.recompute_view()
-        return f
+        """返回共享的框架实例。
+
+        审查发现：旧实现每个请求都新建 Store + AuditLog，而 AuditLog 会全量解析
+        整个 audit.wal；守护循环每 5 秒写一条事件时，Web 每次请求都要重读上万行
+        JSON。这里复用连接，并在每次请求前增量同步审计尾部与级联视图。
+        """
+        with self._fw_lock:
+            if self._fw is None:
+                from .auditor import AuditLog
+                self._fw = Framework(
+                    self.level, Store(os.path.join(self.state_root, "ota.db")),
+                    AuditLog(os.path.join(self.state_root, "audit.wal")),
+                    node_id=self.node_id)
+            self._fw.audit.refresh()
+            self._fw.recompute_view()
+            return self._fw
 
 
 class ApiError(Exception):
@@ -119,7 +173,12 @@ class OtaHandler(BaseHTTPRequestHandler):
             raise ApiError(401, "需要 Bearer token")
 
     def _body(self) -> Dict:
-        n = int(self.headers.get("Content-Length", "0"))
+        try:
+            n = int(self.headers.get("Content-Length", "0") or 0)
+        except ValueError:
+            raise ApiError(400, "Content-Length 非法")
+        if n > MAX_BODY:
+            raise ApiError(413, "请求体过大（上限 %d 字节）" % MAX_BODY)
         if n <= 0:
             return {}
         try:
@@ -129,6 +188,25 @@ class OtaHandler(BaseHTTPRequestHandler):
         if not isinstance(d, dict):
             raise ApiError(400, "请求体必须是对象")
         return d
+
+    def _check_write_request(self) -> None:
+        """写请求的跨站防护（CSRF）。
+
+        浏览器可以在任意站点用简单请求向本服务发 POST，因此要求：
+        1. Content-Type 必须是 application/json（简单请求无法伪造，会触发预检）
+        2. Sec-Fetch-Site 不得是 cross-site；带 Origin 时必须与 Host 一致
+        没有 Origin/Sec-Fetch-* 的命令行客户端（curl、脚本）不受影响。
+        """
+        ctype = (self.headers.get("Content-Type") or "").split(";")[0].strip().lower()
+        if ctype != "application/json":
+            raise ApiError(415, "写操作要求 Content-Type: application/json")
+        if (self.headers.get("Sec-Fetch-Site") or "").lower() == "cross-site":
+            raise ApiError(403, "跨站请求被拒绝")
+        origin = self.headers.get("Origin")
+        if origin:
+            host = self.headers.get("Host", "")
+            if urllib.parse.urlsplit(origin).netloc != host:
+                raise ApiError(403, "跨站请求被拒绝")
 
     def _require_writable(self) -> None:
         if not self.state.writable:
@@ -141,6 +219,8 @@ class OtaHandler(BaseHTTPRequestHandler):
             path = urllib.parse.unquote(p.path)
             query = {k: v[-1] for k, v in urllib.parse.parse_qs(p.query).items()}
             body = self._body() if method == "POST" else {}
+            if method == "POST":
+                self._check_write_request()
             if path.startswith("/api/"):
                 result = self._api(method, path[5:], query, body)
                 self._send(200, {"ok": True, "data": result})
@@ -156,6 +236,9 @@ class OtaHandler(BaseHTTPRequestHandler):
                 raise ApiError(404, "未找到: " + path)
         except ApiError as e:
             self._send(e.code, {"ok": False, "error": e.msg})
+        except (KeyError, TypeError) as e:
+            # 请求体缺字段或类型不对属于客户端错误，不该是 500
+            self._send(400, {"ok": False, "error": "请求参数错误: %s" % e})
         except Exception as e:
             self._send(500, {"ok": False, "error": "%s: %s" % (type(e).__name__, e)})
 
@@ -219,10 +302,7 @@ class OtaHandler(BaseHTTPRequestHandler):
                     raise ApiError(404, "实例不存在")
                 return plain(inst)
             if path == "archives":
-                rows = fw.store.conn.execute(
-                    "SELECT version_set_id,version FROM archives").fetchall()
-                return [plain(fw.store.load_archive(r["version_set_id"], r["version"]))
-                        for r in rows]
+                return [plain(a) for a in fw.store.list_archives()]
             if path == "runs":
                 return [self._run_brief(r) for r in fw.store.list_runs()]
             if len(parts) == 2 and parts[0] == "runs":
@@ -258,18 +338,32 @@ class OtaHandler(BaseHTTPRequestHandler):
                     evs = kept
                 total = len(evs)
                 if ("last" in q) and ("offset" not in q) and ("limit" not in q):
-                    tail = evs[-int(q.get("last", "200")):]
+                    tail = evs[-safe_int(q.get("last"), "last", 200, 1, 5000):]
                     return {"chain_valid": fw.audit.chain_valid(), "total": total,
+                            "corrupted": len(fw.audit.corrupted),
                             "events": [as_dict(e) for e in tail]}
-                offset = max(0, int(q.get("offset", "0")))
-                limit = max(1, min(500, int(q.get("limit", "50"))))
+                offset = safe_int(q.get("offset"), "offset", 0)
+                limit = safe_int(q.get("limit"), "limit", 50, 1, 500)
                 page = evs[offset:offset + limit]
                 return {"chain_valid": fw.audit.chain_valid(), "total": total,
                         "offset": offset, "limit": limit,
                         "events": [as_dict(e) for e in page]}
             if path == "health":
-                return {"status": "ok", "level": fw.level, "node": self.state.node_id,
-                        "writable": self.state.writable, "config_root": self.state.config_root}
+                # 真实探活：能读库、审计链完好才报 ok
+                try:
+                    fw.store.list_instances()
+                    chain_ok = fw.audit.chain_valid()
+                    status = "ok" if chain_ok else "degraded"
+                except Exception as exc:
+                    status, chain_ok = "error", False
+                    return {"status": status, "error": str(exc), "level": fw.level,
+                            "node": fw.node_id}
+                return {"status": status, "level": fw.level, "node": fw.node_id,
+                        "writable": self.state.writable,
+                        "config_root": self.state.config_root,
+                        "audit_chain": chain_ok,
+                        "audit_events": fw.audit.count(),
+                        "audit_corrupted": len(fw.audit.corrupted)}
             if path == "config/rules":
                 from .rules import load_rule_template
                 return plain(load_rule_template(os.path.join(self.state.config_root,
@@ -369,36 +463,46 @@ class OtaHandler(BaseHTTPRequestHandler):
                     "audit_chain": fw.audit.chain_valid(),
                 }
             if path == "versions/resolve":
-                arc = fw.resolve_version(q["version_set"], q.get("policy", "latest"),
+                vs = safe_id(q.get("version_set"), "version_set")
+                arc = fw.resolve_version(vs, q.get("policy", "latest"),
                                          q.get("version", ""), q.get("device_type", ""))
                 return plain(arc) if arc else None
             if path == "audit/batch":
-                return fw.export_audit_batch(int(q.get("since", "0")))
+                return fw.export_audit_batch(safe_int(q.get("since"), "since", 0))
             if path == "simulation/catalog":
                 from .sim_registry import SCENARIOS, scenario_info
                 return [scenario_info(k, v) for k, v in SCENARIOS.items()]
             if path == "bundle/inspect":
                 from .bundle import inspect_bundle
-                bp = q.get("path", "")
-                if not bp or not os.path.isfile(bp):
-                    raise ApiError(400, "迁移包不存在")
+                bp = self.state.bundle_path(q.get("path", ""), True)
                 return inspect_bundle(bp, verify=q.get("verify") == "1")
+            if path == "bundle/list":
+                d = self.state.bundle_dir()
+                return [{"name": f, "size": os.path.getsize(os.path.join(d, f))}
+                        for f in sorted(os.listdir(d))
+                        if f.endswith((".tar.gz", ".tgz"))]
             raise ApiError(404, "未知 GET 接口: " + path)
 
         if method == "POST":
             self._require_writable()
             if path == "runs":
                 op = b.get("operator") or "web"
+                rollout = b.get("rollout")
+                if rollout:
+                    if not isinstance(rollout, dict):
+                        raise ApiError(400, "rollout 必须是对象")
+                    rollout = Rollout(**{k: v for k, v in rollout.items()
+                                         if k in Rollout.__dataclass_fields__})
                 return plain(fw.create_run(
-                    b["instance_id"], op, b["target_version"],
-                    b.get("target_hash", ""),
-                    Rollout(**b["rollout"]) if b.get("rollout") else None))
+                    safe_id(b.get("instance_id"), "instance_id"), op,
+                    b.get("target_version", ""), b.get("target_hash", ""), rollout))
             if len(parts) == 3 and parts[0] == "runs" and parts[2] in (
                     "approve", "reject", "execute", "abort", "rollback"):
                 run_id, action = parts[1], parts[2]
                 op = b.get("operator") or "web"
                 if action == "approve":
-                    return plain(fw.approve_run(run_id, op, int(b.get("level", 1))))
+                    return plain(fw.approve_run(
+                        run_id, op, safe_int(b.get("level"), "level", 1, 0, 9)))
                 if action == "reject":
                     return plain(fw.reject_run(run_id, op, b.get("reason", "")))
                 if action == "abort":
@@ -411,15 +515,21 @@ class OtaHandler(BaseHTTPRequestHandler):
                     return ex.execute_ready(run_id)
             if path == "report":
                 from .scripts import parse_result
-                ok, msg = fw.handle_result(b["run_id"], parse_result(b["result"]))
+                try:
+                    result = parse_result(b.get("result") or {})
+                except (ValueError, KeyError, TypeError) as e:
+                    raise ApiError(400, "回传结构非法: " + str(e))
+                ok, msg = fw.handle_result(b.get("run_id", ""), result)
                 return {"accepted": ok, "message": msg}
             if path == "tick":
                 return {"timeouts": fw.tick()}
             if path == "cascade-report":
                 aggregate = fw.sync_view_from_run(b["run_id"]) if b.get("run_id") else fw.view_status
+                os.makedirs(self.state.upper_state, exist_ok=True)
+                from .auditor import AuditLog
                 upper = Framework(max(0, fw.level - 1),
                                   Store(os.path.join(self.state.upper_state, "ota.db")),
-                                  __import__("ota").AuditLog(os.path.join(self.state.upper_state, "audit.wal")),
+                                  AuditLog(os.path.join(self.state.upper_state, "audit.wal")),
                                   node_id="U")
                 fw.report_up(upper, aggregate)
                 return {"aggregate": aggregate, "upper_view": upper.view_status}
@@ -428,19 +538,18 @@ class OtaHandler(BaseHTTPRequestHandler):
                 from .rules import (load_rule_template, load_type_template,
                                     validate_instance)
                 import yaml
-                iid = b.get("instance_id", "")
-                if not iid or not iid.replace("-", "").replace("_", "").isalnum():
-                    raise ApiError(400, "instance_id 不合法")
+                iid = safe_id(b.get("instance_id"), "instance_id")
+                tid = safe_id(b.get("type_id"), "type_id")
                 root = self.state.config_root
                 rules = load_rule_template(os.path.join(root, "rules.schema.yaml"))
-                tt_path = os.path.join(root, "types", b.get("type_id", "") + ".yaml")
+                tt_path = os.path.join(root, "types", tid + ".yaml")
                 if not os.path.isfile(tt_path):
                     raise ApiError(400, "类型模板不存在: " + b.get("type_id", ""))
                 from .models import (DeviceSelector, ScriptRef, Strategy,
                                      TargetVersionPtr, Instance)
                 inst = Instance(
                     instance_id=iid, device_type=b.get("device_type", ""),
-                    type_id=b["type_id"],
+                    type_id=tid,
                     target_version_ptr=TargetVersionPtr(
                         version_set=b.get("version_set", "vs-robot-mcu"),
                         version=b.get("version", "1.0.0"),
@@ -519,7 +628,7 @@ class OtaHandler(BaseHTTPRequestHandler):
                 return {"changed": changed, "loaded": loaded, "skipped": skipped}
             if len(parts) == 4 and parts[0] == "config" and parts[1] == "instances" \
                     and parts[3] == "delete":
-                iid = b.get("instance_id", "")
+                iid = safe_id(b.get("instance_id"), "instance_id")
                 path = os.path.join(self.state.config_root, "instances", iid + ".yaml")
                 if not os.path.isfile(path):
                     raise ApiError(404, "实例配置不存在")
@@ -551,7 +660,8 @@ class OtaHandler(BaseHTTPRequestHandler):
                 fw.publish_archive(arc)
                 return plain(arc)
             if path == "versions/gc":
-                removed = fw.gc_versions(b["version_set"], int(b.get("retain", 5)),
+                removed = fw.gc_versions(safe_id(b.get("version_set"), "version_set"),
+                                         safe_int(b.get("retain"), "retain", 5, 1, 1000),
                                          b.get("protect", []))
                 return {"removed": removed}
             if path == "audit/import":
@@ -568,23 +678,26 @@ class OtaHandler(BaseHTTPRequestHandler):
                     raise ApiError(400, "模拟场景执行失败: " + str(e))
             if path == "bundle/create":
                 from .bundle import create_bundle
-                out = b.get("output", "")
-                if not out or not os.path.isabs(out):
-                    raise ApiError(400, "output 必须是绝对路径")
-                return create_bundle(b.get("instance_id", ""), self.state.config_root,
-                                     out, scripts_root=b.get("scripts_root", ""),
-                                     with_archives=bool(b.get("with_archives")),
-                                     with_members=bool(b.get("with_members")),
-                                     operator=b.get("operator") or "web")
+                out = self.state.bundle_path(b.get("output", ""), False)
+                try:
+                    return create_bundle(safe_id(b.get("instance_id"), "instance_id"),
+                                         self.state.config_root, out,
+                                         scripts_root=b.get("scripts_root", ""),
+                                         with_archives=bool(b.get("with_archives")),
+                                         with_members=bool(b.get("with_members")),
+                                         operator=b.get("operator") or "web")
+                except (ValueError, OSError) as e:
+                    raise ApiError(400, "创建迁移包失败: " + str(e))
             if path == "bundle/import":
                 from .bundle import import_bundle
-                bp = b.get("path", "")
-                if not bp or not os.path.isfile(bp):
-                    raise ApiError(400, "迁移包不存在")
-                return import_bundle(bp, self.state.config_root,
-                                     scripts_root=b.get("scripts_root", ""),
-                                     operator=b.get("operator") or "web",
-                                     force=bool(b.get("force")))
+                bp = self.state.bundle_path(b.get("path", ""), True)
+                try:
+                    return import_bundle(bp, self.state.config_root,
+                                         scripts_root=b.get("scripts_root", ""),
+                                         operator=b.get("operator") or "web",
+                                         force=bool(b.get("force")))
+                except (ValueError, OSError) as e:
+                    raise ApiError(400, "导入迁移包失败: " + str(e))
             raise ApiError(404, "未知 POST 接口: " + path)
         raise ApiError(405, "不支持的方法: " + method)
 
@@ -592,8 +705,9 @@ class OtaHandler(BaseHTTPRequestHandler):
     def _run_brief(r) -> Dict:
         return {
             "run_id": r.run_id, "instance_id": r.instance_id,
-            "status": r.status.value, "kind": r.kind,
-            "approval_state": r.approval_state, "closed": r.closed,
+            "operator": r.operator, "status": r.status.value, "kind": r.kind,
+            "approval_state": r.approval_state, "approval_level": r.approval_level,
+            "approver": r.approver, "closed": r.closed,
             "target_version": r.target_version, "from_version": r.from_version,
             "created_at": r.created_at, "summary": r.summary,
         }
@@ -605,7 +719,7 @@ class OtaHandler(BaseHTTPRequestHandler):
         return {
             "instances": len(fw.store.list_instances()),
             "runs": len(runs), "active_runs": len(active),
-            "archives": fw.store.conn.execute("SELECT COUNT(*) FROM archives").fetchone()[0],
+            "archives": len(fw.store.list_archives()),
             "audit_events": fw.audit.count(), "chain_valid": fw.audit.chain_valid(),
             "recent_runs": [OtaHandler._run_brief(r) for r in runs[-5:]],
             "child_views": fw.store.load_child_views(),
@@ -632,6 +746,7 @@ def main(argv=None) -> int:
                                 a.writable, a.script_dir, upper,
                                 config_root=a.config_root)
     srv = ThreadingHTTPServer((a.host, a.port), OtaHandler)
+    srv.daemon_threads = True     # 关停时不让在途请求线程挂住进程
     print("[web] http://%s:%d  level=%d writable=%s token=%s" %
           (a.host, a.port, a.level, a.writable, "on" if a.token else "off"), flush=True)
     try:

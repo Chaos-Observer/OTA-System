@@ -27,6 +27,11 @@ class ErrorCode(str, Enum):
     TIMEOUT = "E2004"
     SCRIPT_EXIT = "E2005"
     RESULT_REJECTED = "E2006"
+    SCRIPT_NOT_FOUND = "E2007"
+    SCRIPT_ERROR = "E2008"
+    INVALID_RESULT = "E2009"
+    PLUGIN_ERROR = "E2010"
+    PRECHECK_ERROR = "E2011"
     # 编排类
     ARCHIVE_NOT_FOUND = "E3001"
     DOWNGRADE_FORBIDDEN = "E3002"
@@ -60,6 +65,11 @@ CATALOG = {
     ErrorCode.TIMEOUT: ErrorInfo("E2004", "WARN", True, "脚本超时无回传"),
     ErrorCode.SCRIPT_EXIT: ErrorInfo("E2005", "WARN", True, "脚本非零退出"),
     ErrorCode.RESULT_REJECTED: ErrorInfo("E2006", "WARN", False, "回传被框架拒收"),
+    ErrorCode.SCRIPT_NOT_FOUND: ErrorInfo("E2007", "CRITICAL", False, "脚本入口缺失"),
+    ErrorCode.SCRIPT_ERROR: ErrorInfo("E2008", "WARN", True, "脚本调用异常或超时"),
+    ErrorCode.INVALID_RESULT: ErrorInfo("E2009", "WARN", False, "脚本回传无法解析"),
+    ErrorCode.PLUGIN_ERROR: ErrorInfo("E2010", "WARN", True, "设备插件处理异常"),
+    ErrorCode.PRECHECK_ERROR: ErrorInfo("E2011", "WARN", True, "前置校验入口执行失败"),
     ErrorCode.ARCHIVE_NOT_FOUND: ErrorInfo("E3001", "CRITICAL", False, "目标版本档未发布"),
     ErrorCode.DOWNGRADE_FORBIDDEN: ErrorInfo("E3002", "WARN", False, "策略禁止降级"),
     ErrorCode.DEVICE_BUSY: ErrorInfo("E3003", "WARN", False, "设备属于其他未关闭切换单"),
@@ -77,6 +87,12 @@ ALIASES = {
     "VERSION_MISMATCH": ErrorCode.VERSION_MISMATCH,
     "RETRY_EXHAUSTED": ErrorCode.RETRY_EXHAUSTED,
     "TIMEOUT": ErrorCode.TIMEOUT,
+    "SCRIPT_NOT_FOUND": ErrorCode.SCRIPT_NOT_FOUND,
+    "INVALID_JSON": ErrorCode.INVALID_RESULT,
+    "INVALID_RESULT": ErrorCode.INVALID_RESULT,
+    "PLUGIN_ERROR": ErrorCode.PLUGIN_ERROR,
+    "PRECHECK_ERROR": ErrorCode.PRECHECK_ERROR,
+    "ARCHIVE_NOT_FOUND": ErrorCode.ARCHIVE_NOT_FOUND,
 }
 
 
@@ -94,4 +110,8 @@ def classify(code: str) -> ErrorInfo:
         return CATALOG[ErrorCode.RETRY_EXHAUSTED]
     if code.startswith("SCRIPT_EXIT_"):
         return CATALOG[ErrorCode.SCRIPT_EXIT]
+    if code.startswith("SCRIPT_ERROR"):
+        return CATALOG[ErrorCode.SCRIPT_ERROR]
+    if code.startswith("PRECHECK_ERROR"):
+        return CATALOG[ErrorCode.PRECHECK_ERROR]
     return CATALOG[ErrorCode.UNKNOWN]

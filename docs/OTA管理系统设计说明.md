@@ -1125,3 +1125,182 @@ v2.8 把界面从"功能页"升级为可日常使用的控制台，同时保持�
 `verify/web_e2e.py` 新增 S13，覆盖 `meta`、安全响应头、审计分页/过滤/兼容、切换单
 时间线、manifest 列表、模拟沙箱隔离、新实例运行库同步、HTML 无内联事件、设计令牌、
 可访问性与前端函数。Web 验证由 81 项增至 106 项；全项目 427 项断言 + 15 项单元测试。
+
+## 25. v2.9 全面审查修复
+
+### 25.1 审查方法
+
+对 `ota/` 全部 19 个模块、`sim/`、`verify/` 逐文件通读，按"数据正确性 → 并发安全 →
+外部副作用 → 运维可用性 → 安全"分层排查，共定位 30 项真实缺陷，全部修复并补验证。
+每项都给出可复现的验证方式，不做推测性改动。
+
+### 25.2 并发与事务（最高优先级）
+
+1. **写路径无事务**：原先只有 `handle_result` 在事务里，`create_run`、`precheck`、
+   `abort_run`、`tick`、`approve_run`、`reject_run`、`confirm_rollback`、
+   `register_instance`、`publish_archive` 都是"读 → 改 → 整单写回"裸奔。多进程
+   （守护 + Web + 执行器）下，实例锁与设备互斥可被绕过。全部改为 `BEGIN IMMEDIATE`
+   事务；`tick` 逐单事务，既原子又不长时间持有全局写锁。
+2. **租约覆盖并发更新**：`claim_task` / `release_task` 在 CAS 之后用 `save_run`
+   整单覆盖，会抹掉其他执行器对同一切换单其他任务的更新；CAS 命中后若找不到任务
+   还会留下孤儿租约。改为 CAS + `update_task_fields` 只更新该任务自己的 JSON。
+3. **SQLite 并发参数**：补 `timeout=30`、`journal_mode=WAL`、`busy_timeout=30000`、
+   `synchronous=NORMAL`；`transaction()` 提交失败时显式回滚，避免连接停在打开的
+   事务里导致后续写全部被拒。
+4. **通知在事务内发送**：`WebhookNotifier` 阻塞或抛异常会连带回滚已落库的状态。
+   改为事务提交后再发（`_atomic()` 统一收集），单条失败只记 `notify_failed`。
+5. **实测**：6 个线程并发建单同一实例，恰 1 个成功，其余全部因实例锁/设备互斥被拒，
+   审计链仍有效（`verify/review_v29.py` S1）。
+
+### 25.3 执行链路
+
+6. **重试链路断裂（严重）**：`dispatchable` 只返回 `PENDING`，任务进入 `RETRYING`
+   后永不被重新调度，`retry_count` 在生产执行器路径下完全无效，只能等 `tick` 判超时
+   后失败。改为：重试任务复用原槽位优先恢复、`claim_task` 允许 `RETRYING`、
+   `precheck` 对已通过前置校验的重试任务直接恢复 `RUNNING`（记 `retry_resumed`）。
+7. **过程阶段吞掉 RETRYING**：执行器把过程入口的 `RETRYING` 改写成 `RUNNING` 进度帧，
+   重试语义丢失。改为原样交给框架并结束本轮。
+8. **脚本异常逸出**：runner 抛异常（超时、崩溃、返回非 dict）会从 `execute_ready`
+   逸出，任务卡在 `PENDING`/`RUNNING`。新增 `_invoke()` 统一转合法失败帧，
+   新增 `Framework.fail_task()` 供编排层直接判失败（不要求 precheck 通过）。
+9. **版本档缺失仍执行**：建单后版本档被回收时执行器继续跑脚本。改为直接判
+   `ARCHIVE_NOT_FOUND`，脚本一次都不调用。
+10. **`handle_rollback` 从未被调用**：契约声明了回退入口，框架却让回退单走
+    `apply_update`。改为 `kind=rollback` 时过程入口换成 `handle_rollback`（阶段 `rollback`）。
+11. **兜底帧被自己的规则拒收**：框架生成的失败帧按本机时钟打时间戳，脚本时钟超前时
+    会被"旧帧丢弃"。改为 `FAILED`/`RETRYING` 帧不因时间戳被丢（记 `late_result_accepted`），
+    重复投递仍由幂等键与终态拒收拦截。
+12. **上下文缺字段**：`build_context` 补 `run_kind` 与 `attempt`，重试时脚本能知道第几次尝试。
+
+### 25.4 语义正确性
+
+13. **回退单审计不一致**：`confirm_rollback` 先用实例当前版本建单，再事后改写
+    `from_version`/`direction`，`run_created` 审计记录与最终状态不符。改为建单时
+    显式传 `from_version_override`，审计与状态一次到位。
+14. **时间戳字符串比较**：`"...Z"` 与 `"...+08:00"` 字典序不等于时间序，跨时区会误判
+    旧帧。新增 `_ts_key()` 解析为 aware datetime 比较，无法解析时退化为字符串比较。
+15. **版本解析**：抽出 `ota/semver.py`，引擎与版本集共用；支持 `1.2`、`1.2.3-rc.1`、
+    `1.2.3+build.5`，预发布低于正式版。
+16. **GC 不看运行时引用**：可能删掉在途切换单的目标档或实例当前指针档。`gc_versions`
+    自动保护实例指针与在途单的 `target_version`/`from_version`，并记入审计。
+17. **依赖语义**：`check_dependencies` 明确两种写法，`<type>@<version>` 里的类型名不参与
+    版本集定位（与 v1.2 验证 F6 口径一致），显式 `<version_set_id>@<version>` 才跨集。
+
+### 25.5 脚本调用与审计
+
+18. **脚本调用异常**：`invoke_script` 未处理 `TimeoutExpired`/`OSError`；Windows 上无扩展名
+    入口无法直接执行（WinError 193）。新增 `_resolve_argv()`：依次尝试 `.exe/.cmd/.bat/.py`、
+    读 shebang、退回当前解释器。
+19. **审计跨进程哈希链断裂（严重）**：多进程各自用进程内锁追加，两个进程会读到同一个
+    `prev_hash`。新增跨进程互斥（原子 mkdir 锁目录，Windows 的 msvcrt 强制锁会让
+    `open(..., "a+b")` 直接 PermissionError，因此用独立锁目录），追加前先同步其他进程
+    写入的尾部。实测 4 进程 × 25 事件：100 条、链连续、事件 ID 唯一。
+20. **审计损坏行阻断启动**：WAL 中一行损坏会让 `AuditLog` 构造抛异常、服务起不来。
+    改为跳过并记入 `corrupted`，同时让 `chain_valid()` 返回 False（证据缺失必须可见）。
+21. **增量同步**：新增 `refresh()`，按字节偏移只读新增完整行；Web 复用框架实例后
+    每次请求增量同步，不再每请求全量重解析 WAL。
+22. **幂等与续传**：新增 `AuditLog.since(event_id)`，轮转后仍可按事件 ID 续传。
+
+### 25.6 迁移包与 Web
+
+23. **迁移包整目录覆盖**：导入会覆盖目标现场全部 `types`/`manifests`/`rules`。
+    改为只落地该实例用到的类型模板与同版本集版本档；现场的规则、类型模板、版本档
+    默认永不覆盖（`force` 只作用于实例配置）；落地前用目标规则校验实例配置；
+    成员裁剪改用 YAML 解析而不是逐行文本替换。
+24. **Web 每请求重建框架**：每次请求都新建 `Store` + `AuditLog` 并全量解析 WAL。
+    改为进程内复用 + 增量同步。
+25. **Web 安全**：
+    - CSRF：写请求要求 `Content-Type: application/json`，拒绝 `Sec-Fetch-Site: cross-site`
+      与 Origin 不匹配的请求（命令行客户端无这些头，不受影响）
+    - 请求体上限 1MB（413）
+    - `type_id` / `instance_id` / `version_set` 白名单校验，堵住路径穿越
+    - 迁移包只接受 `<state_root>/bundles/` 下的文件名，不再接受任意绝对路径
+    - 查询参数非法返回 400 而不是 500；缺字段返回 400
+    - `health` 改为真实探活（读库 + 审计链）
+26. **Web 其他**：`cascade-report` 补建上级目录；`ThreadingHTTPServer` 设 `daemon_threads`；
+    `archives`/`overview` 不再绕过存储锁直接用连接。
+
+### 25.7 运维与工程化
+
+27. **CLI 目录参数**：原先只有 `web` 有 `--state-root`，其余命令写死 `.ota-state`/`config`。
+    改为全局 `--state-root` / `--config-root`；`plan` 补版本档校验；`init` 按版本档自身
+    `type_id` 加载类型模板；`serve` 的配置热加载由空实现改为真实重载（复用
+    `reload_config()`）；`script-check` 按元规则模板校验；顶层异常转成人话。
+28. **守护降噪与自愈**：`daemon_step` 审计改为"有动作必记 + 空转按 `heartbeat_every`
+    降噪"（默认 0 = 每轮都记，行为不变）；审计游标超出事件数时自动归零并审计；
+    游标文件改原子写。
+29. **其他**：`InProcessTransport` 历史加 `deque(maxlen)`、订阅者异常隔离；
+    `ConfigWatcher` 支持 `root` 扫描，新增/删除配置文件可被发现；`WebhookNotifier`
+    自捕获网络异常；`script_contract` 改用 YAML 解析 `.yaml`；`load_instance` 过滤
+    未知字段；`errors` 补 `SCRIPT_NOT_FOUND`/`SCRIPT_ERROR`/`INVALID_RESULT`/
+    `PLUGIN_ERROR`/`PRECHECK_ERROR` 等实际使用的码；`sim_registry` 不再静默吞
+    `ImportError`；包暴露 `__version__`。
+
+### 25.8 验证
+
+新增 `verify/review_v29.py`，15 组共 90 项断言，覆盖上述全部修复：并发建单互斥、
+租约原子性、重试链路、回退入口、脚本异常兜底、版本档缺失、跨时区时间戳、预发布版本、
+GC 保护、依赖语义、错误码归类、审计跨进程与损坏容错、迁移包精准导入、Web 安全
+（CSRF/上限/路径/参数/框架复用）、守护降噪与游标自愈、CLI 目录参数、脚本上下文。
+
+全项目回归：427 + 90 = 517 项断言 + 15 项单元测试。
+
+---
+
+## 26. v2.9.1 审计跨进程写入缺陷（实测定位与修复）
+
+### 26.1 现象
+
+`verify/review_v29.py` 的 S10「4 进程并发追加 100 条」在 v2.9.0 的最终回归中失败：
+应落盘 100 条，实测 **80 条**（另一次复现为 79 / 87 / 61 条）。更关键的是剩余行
+**哈希链连续、事件 ID 唯一、无损坏行** —— 说明不是逻辑错误，而是**已写入的字节
+在磁盘层被覆盖**。同时子进程全部报告 `done=25` 且无异常，即每个进程都认为写成功了。
+
+### 26.2 逐层排除（全部为实测，非推测）
+
+| 方案 | 结果 | 结论 |
+| --- | --- | --- |
+| mkdir 锁目录 + `open(path, "a")` 文本追加 | 100 → 79 / 87 / 61 | 丢行 |
+| 同上，全程不做任何删除操作（排除清理钩子干扰） | 100 → 61 | 仍丢行 |
+| 独立 owner 文件 `O_CREAT\|O_EXCL` 抢占 | 观测到**并发进入临界区 4 次 / 400 次** | 锁本身有漏洞 |
+| 锁区间时间戳探针（记录进入/退出时刻） | `OVERLAPS=0` | 探针轮次恰好未撞上 |
+| 文件锁 `O_CREAT\|O_EXCL` + 临时文件 + `os.replace` | `PermissionError`（目标被占用） | 无法收敛 |
+| **4 线程单进程**（同一逻辑） | **100 / 100** | 代码逻辑无误 |
+| 单进程单句柄 / 每次重开 / `os.write` | 25 / 25 / 25 | 单进程正常 |
+
+根因有两层，二者叠加才会丢数据：
+
+1. **mkdir 锁在 Windows 上不互斥**。目录处于 delete-pending 状态时允许同名重建，
+   持有者的 `os.rmdir` 会误删后来者刚建的锁目录，于是两个进程同时进入临界区。
+2. **Windows 的 `open(..., "a")` 追加不是 POSIX 语义的内核原子追加**。两个进程各自
+   "seek 到末尾 + write" 会互相覆盖。反过来用 `os.write` 单次调用时，同一竞态表现为
+   **重复行**（实测 200 行、每条写两遍），进一步印证了并发写入。
+
+也就是说：v2.9.0 引入的跨进程 mkdir 锁只解决了"哈希链断裂"，没有解决"并发写覆盖"，
+而且它本身在 Windows 上并不可靠。
+
+### 26.3 修复
+
+审计互斥改为 **SQLite `BEGIN IMMEDIATE` 写事务**（`ota/auditor.py` 的 `_Gate`）：
+
+- 临界区内串行执行「增量读尾部 → 算 `prev_hash` → 分配 `event_id` → 落盘」，
+  任何时刻只有一个进程在写 WAL 文件。
+- 落盘改用 `os.open(O_WRONLY|O_APPEND|O_CREAT)` + `os.write`（补齐短写）+ `os.fsync`，
+  不再用文本模式 `open(path, "a")`。
+- `_read_new_lines()` 改用文件句柄 `tell()` 取真实末尾，不再依赖
+  `os.path.getsize()`（目录项元数据在并发追加期间会返回陈旧值，导致漏读或误判截断）。
+- 偏移量按实际写入字节数推进，不再回读文件大小。
+- gate 库连接**按临界区即时开闭**，不长期持有文件句柄 —— Windows 上未关闭的
+  SQLite 连接会让临时目录删不掉（`tests/test_engine.py` 已有此约束）。
+- gate 库不设 WAL：journal 模式切换需要排他锁，多进程并发初始化时实测出现
+  `attempt to write a readonly database`；建表放进 `BEGIN IMMEDIATE` 内由 SQLite
+  串行化，初始化失败则丢弃连接重试。
+
+### 26.4 验证
+
+- 独立压测：4 进程 × 25 条 × 8 轮，**8/8 轮 100 条、链有效、ID 唯一、无异常**；
+  单轮耗时从 ~11s 降到 ~0.8s（去掉了 5ms 轮询与重试）。
+- `review_v29.py` 的 S10 从单轮扩为 **3 轮**，任一轮丢行/重复/断链即判失败。
+- 迁移包不受影响：只打包 `config_root`，gate 库落在 `state_root`，不会被打进包里。
+
+全项目回归：517 + 1 = **518 项断言** + 15 项单元测试。

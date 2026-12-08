@@ -19,11 +19,13 @@ v1.1 语义（设计说明第 9 节，缺口编号 G1-G12）：
 """
 
 import time
-from datetime import datetime, timezone
-from typing import Callable, Dict, List, Optional, Tuple
+from contextlib import contextmanager
+from datetime import datetime, timedelta, timezone
+from typing import Callable, Dict, Iterator, List, Optional, Tuple
 
 from .auditor import AuditLog, batch_digest
 from .errors import ErrorCode, classify
+from .semver import parse_ver as _parse_ver
 from .notifier import AuditNotifier, Notifier
 from .version_set import VersionSetService
 from .models import (
@@ -37,11 +39,45 @@ def _now() -> str:
     return datetime.now(timezone.utc).astimezone().isoformat(timespec="seconds")
 
 
-def _parse_ver(v: str) -> tuple:
+def _ts_key(ts: str):
+    """把 ISO8601 时间戳转成可比较的 aware datetime；无法解析返回 None。
+
+    审查发现：回传时间戳原先按字符串比较，"...Z"（UTC）与 "...+08:00"
+    字典序不等于时间序，跨时区会误判旧帧。
+    """
+    if not ts:
+        return None
+    s = ts.strip()
+    if s.endswith("Z"):
+        s = s[:-1] + "+00:00"
     try:
-        return tuple(int(x) for x in v.split("."))
+        dt = datetime.fromisoformat(s)
     except ValueError:
-        return (0,)
+        return None
+    if dt.tzinfo is None:      # 无偏移按 UTC 处理，避免 naive/aware 不可比
+        dt = dt.replace(tzinfo=timezone.utc)
+    return dt
+
+
+def monotonic_ts(last_ts: str = "") -> str:
+    """生成不早于已接受时间戳的当前时间。
+
+    框架兜底失败帧（脚本崩溃/超时/解析失败）必须用这个时间戳：若脚本时钟超前，
+    按本机时钟生成的帧会被"旧帧丢弃"规则拒收，任务会一直卡到超时（审查发现）。
+    """
+    now = datetime.now(timezone.utc).astimezone()
+    prev = _ts_key(last_ts)
+    if prev is not None and now <= prev:
+        now = prev + timedelta(seconds=1)
+    return now.isoformat(timespec="milliseconds")
+
+
+def _ts_older(new: str, last: str) -> bool:
+    """new 是否早于 last；任一方无法解析时退化为字符串比较。"""
+    a, b = _ts_key(new), _ts_key(last)
+    if a is not None and b is not None:
+        return a < b
+    return new < last
 
 
 class Framework:
@@ -71,10 +107,39 @@ class Framework:
         self.stale_after: float = stale_after  # v1.2：子节点心跳过期阈值
         self.versions = VersionSetService(store)   # v1.3：版本集六项能力
         self.notifier = notifier or AuditNotifier()
+        self._pending_notifications: List[Dict] = []   # 事务提交后再发送
+
+    # ---------------- 事务与通知 ----------------
+    @contextmanager
+    def _atomic(self) -> Iterator[None]:
+        """写路径统一入口：BEGIN IMMEDIATE 事务，提交后再发通知。
+
+        审查发现两类缺陷：
+        1. 只有 handle_result 在事务里，create_run / precheck / abort / tick /
+           approve 等读-改-写裸奔，多进程下设备互斥与实例锁可被绕过。
+        2. 通知在事务内发送，Webhook 阻塞或抛异常会连带回滚已落库的状态。
+        """
+        with self.store.transaction():
+            yield
+        if self._pending_notifications:
+            pending, self._pending_notifications = self._pending_notifications, []
+            for ev in pending:
+                try:
+                    self.notifier.notify(ev)
+                except Exception as exc:   # 通知失败不回滚已提交状态
+                    self._audit("notify_failed", "framework",
+                                {"event": ev.get("event_type", ""), "error": str(exc)})
+
+    def _notify(self, event: Dict) -> None:
+        self._pending_notifications.append(event)
 
     # ---------------- 实例与版本档 ----------------
     def register_instance(self, inst: Instance) -> None:
         """注册/更新实例配置。锁定期间拒绝（G9：执行期锁定不可被重新注册绕过）。"""
+        with self._atomic():
+            self._register_instance_in_tx(inst)
+
+    def _register_instance_in_tx(self, inst: Instance) -> None:
         old = self.store.load_instance(inst.instance_id)
         if old is not None and old.locked_by is not None:
             self._audit("instance_update_rejected", "operator", {
@@ -91,6 +156,10 @@ class Framework:
 
     def publish_archive(self, arc: VersionArchive) -> None:
         """发布版本档。已存在同版本且内容哈希不同则拒绝（不可变）。"""
+        with self._atomic():
+            self._publish_archive_in_tx(arc)
+
+    def _publish_archive_in_tx(self, arc: VersionArchive) -> None:
         old = self.store.load_archive(arc.version_set_id, arc.version)
         if old is not None:
             if old.manifest_hash != arc.manifest_hash:
@@ -115,7 +184,19 @@ class Framework:
              非空则必须一致（G6）
           3. 降级须 strategy.allow_downgrade，回退单（kind=rollback）豁免（G6）
           4. 成员设备不得属于其他未关闭切换单（G4：设备级互斥）
+
+        整个"校验 → 锁定 → 落库"在一个写事务内完成：并发建单时，
+        后到者会在 BEGIN IMMEDIATE 之后看到已锁定的实例并被拒绝。
         """
+        with self._atomic():
+            return self._create_run_in_tx(instance_id, operator, target_version,
+                                           target_hash, rollout, kind, rollback_of)
+
+    def _create_run_in_tx(self, instance_id: str, operator: str,
+                          target_version: str, target_hash: str = "",
+                          rollout: Optional[Rollout] = None,
+                          kind: str = "switch", rollback_of: str = "",
+                          from_version_override: str = "") -> Run:
         inst = self.store.load_instance(instance_id)
         if inst is None:
             raise ValueError("实例不存在: " + instance_id)
@@ -132,7 +213,7 @@ class Framework:
             raise ValueError("目标哈希与版本档不一致: %s vs %s" %
                              (target_hash, arc.manifest_hash))
 
-        from_version = inst.target_version_ptr.version
+        from_version = from_version_override or inst.target_version_ptr.version
         # v1.3：版本集策略校验（兼容性矩阵 / 依赖基线 / 安全版本号）
         problems = self.versions.check_compatibility(arc, inst)
         problems += self.versions.check_dependencies(arc)
@@ -194,9 +275,6 @@ class Framework:
         })
         self._audit("instance_locked", "framework",
                     {"instance_id": instance_id, "run_id": run.run_id})
-        if not run.tasks:
-            self._close_if_done(run)
-            self.store.save_run(run)
         return run
 
     def _busy_devices(self) -> Dict[str, str]:
@@ -251,13 +329,16 @@ class Framework:
             return []
         inst = self.store.load_instance(run.instance_id)
         limit = inst.strategy.concurrency if inst else 0
-        active = sum(1 for t in run.tasks if t.state in TaskState.active())
         wave = set(self.current_wave(run))
-        cands = [t.task_id for t in run.tasks
-                 if t.task_id in wave and t.state == TaskState.PENDING]
+        in_wave = [t for t in run.tasks if t.task_id in wave]
+        # 重试任务继续占用自己的槽位，优先恢复；其余预算才给新的 PENDING 任务。
+        # （审查发现：RETRYING 永不被调度，retry_count 在生产执行器路径下失效。）
+        retry = [t.task_id for t in in_wave if t.state == TaskState.RETRYING]
+        pending = [t.task_id for t in in_wave if t.state == TaskState.PENDING]
         if limit > 0:
-            cands = cands[:max(0, limit - active)]
-        return cands
+            occupied = sum(1 for t in run.tasks if t.state == TaskState.RUNNING) + len(retry)
+            pending = pending[:max(0, limit - occupied)]
+        return retry + pending
 
     # ---------------- precheck ----------------
     def precheck(self, run_id: str, task_id: str, hw_model: str,
@@ -267,14 +348,27 @@ class Framework:
         通过 -> RUNNING（占用并发槽位）；不匹配 -> REJECTED 终态（G1）。
         任务不在当前波次或并发已满时抛 ValueError（调度问题，不是设备问题）。
         """
+        with self._atomic():
+            return self._precheck_in_tx(run_id, task_id, hw_model, allowed_models)
+
+    def _precheck_in_tx(self, run_id: str, task_id: str, hw_model: str,
+                        allowed_models: List[str]) -> bool:
         run = self.store.load_run(run_id)
         if run is None:
             raise ValueError("切换单不存在: " + run_id)
         task = self._task(run, task_id)
-        if task.state != TaskState.PENDING:
-            raise ValueError("任务不在 PENDING: %s %s" % (task_id, task.state.value))
+        if task.state not in (TaskState.PENDING, TaskState.RETRYING):
+            raise ValueError("任务不在 PENDING/RETRYING: %s %s" % (task_id, task.state.value))
         if task_id not in self.dispatchable(run_id):
             raise ValueError("任务未到调度时机（波次/并发上限）: " + task_id)
+        if task.state == TaskState.RETRYING and task.precheck_passed:
+            # 重试恢复：前置校验已通过，不重复探测，直接回到 RUNNING
+            task.state = TaskState.RUNNING
+            task.updated_at = self.clock()
+            self._audit("retry_resumed", "framework",
+                        {"task_id": task_id, "attempt": task.attempts})
+            self._after_change(run)
+            return True
         passed = hw_model in allowed_models
         task.precheck_passed = passed
         task.updated_at = self.clock()
@@ -312,7 +406,7 @@ class Framework:
           RETRYING 有限重试，超限转 WAIT_CONFIRM
           FAILED   转 WAIT_CONFIRM
         """
-        with self.store.transaction():
+        with self._atomic():
             return self._handle_result_in_tx(run_id, result)
 
     def _handle_result_in_tx(self, run_id: str, result: ScriptResult) -> Tuple[bool, str]:
@@ -334,7 +428,10 @@ class Framework:
             self._audit("duplicate_dropped", "framework",
                         {"task_id": result.task_id, "key": key})
             return False, "幂等丢弃"
-        if result.timestamp and task.last_ts and result.timestamp < task.last_ts:
+        if result.timestamp and task.last_ts and _ts_older(result.timestamp, task.last_ts):
+            # 旧帧一律拒收（含 FAILED）：乱序迟到的失败帧会把已恢复的任务误判失败。
+            # 框架自己生成的兜底帧不会撞上这条规则，因为它们用 monotonic_ts()
+            # 保证时间戳不早于任务已接受的时间戳。
             self._audit("stale_result_dropped", "framework", {
                 "task_id": task.task_id, "timestamp": result.timestamp,
                 "last_ts": task.last_ts})
@@ -410,9 +507,31 @@ class Framework:
         self._audit("alert_raised", "framework", {
             "run_id": run.run_id, "task_id": task.task_id, "channel": "external_im",
             "error_code": reason})
-        self.notifier.notify({"event_type": "wait_confirm", "run_id": run.run_id,
-                              "task_id": task.task_id, "reason": reason,
-                              "severity": classify(reason).severity})
+        self._notify({"event_type": "wait_confirm", "run_id": run.run_id,
+                      "task_id": task.task_id, "reason": reason,
+                      "severity": classify(reason).severity})
+
+    def fail_task(self, run_id: str, task_id: str, code: str,
+                  log_ref: str = "", operator: str = "framework") -> bool:
+        """编排层直接判任务失败（脚本无法回传时使用）。
+
+        与 handle_result 的区别：不要求 precheck 已通过。用于脚本本身崩溃、
+        超时或版本档缺失等"脚本没机会回传"的场景，避免任务卡在 PENDING/RUNNING
+        直到 tick 超时（审查发现）。
+        """
+        with self._atomic():
+            run = self.store.load_run(run_id)
+            if run is None:
+                return False
+            task = next((t for t in run.tasks if t.task_id == task_id), None)
+            if task is None or task.state in TaskState.terminal():
+                return False
+            if log_ref:
+                task.log_ref = log_ref
+            task.updated_at = self.clock()
+            self._fail(run, task, code, task.current_version)
+            self._after_change(run)
+            return True
 
     # ---------------- 超时 ----------------
     def tick(self) -> List[str]:
@@ -423,23 +542,26 @@ class Framework:
         """
         hit: List[str] = []
         now = self.clock()
-        for run in self.store.list_runs():
-            if run.closed:
-                continue
-            inst = self.store.load_instance(run.instance_id)
-            limit = inst.strategy.timeout_sec if inst else 60
-            changed = False
-            for t in run.tasks:
-                if t.state in TaskState.active() and now - t.updated_at > limit:
-                    self._audit("task_timeout", "framework", {
-                        "task_id": t.task_id, "idle_sec": round(now - t.updated_at, 1),
-                        "timeout_sec": limit})
-                    t.updated_at = now
-                    self._retry_or_fail(run, t, "TIMEOUT")
-                    hit.append(t.task_id)
-                    changed = True
-            if changed:
-                self._after_change(run)
+        # 逐单事务：既保证"读-改-写"原子，又不长时间持有全局写锁。
+        for run_id in [r.run_id for r in self.store.list_runs() if not r.closed]:
+            with self._atomic():
+                run = self.store.load_run(run_id)
+                if run is None or run.closed:
+                    continue
+                inst = self.store.load_instance(run.instance_id)
+                limit = inst.strategy.timeout_sec if inst else 60
+                changed = False
+                for t in run.tasks:
+                    if t.state in TaskState.active() and now - t.updated_at > limit:
+                        self._audit("task_timeout", "framework", {
+                            "task_id": t.task_id, "idle_sec": round(now - t.updated_at, 1),
+                            "timeout_sec": limit})
+                        t.updated_at = now
+                        self._retry_or_fail(run, t, "TIMEOUT")
+                        hit.append(t.task_id)
+                        changed = True
+                if changed:
+                    self._after_change(run)
         return hit
 
     # ---------------- 状态推进：波次评估 / 视图 / 关闭 ----------------
@@ -485,11 +607,15 @@ class Framework:
         run.status = RunStatus.ABORTED
         self._audit("run_aborted", "framework", {
             "run_id": run.run_id, "reason": reason, "cancelled": cancelled})
-        self.notifier.notify({"event_type": "run_aborted", "run_id": run.run_id,
-                              "reason": reason, "cancelled": cancelled})
+        self._notify({"event_type": "run_aborted", "run_id": run.run_id,
+                      "reason": reason, "cancelled": cancelled})
 
     def abort_run(self, run_id: str, operator: str) -> Run:
         """人工中止：未启动任务取消，在途任务继续到终态后关闭。"""
+        with self._atomic():
+            return self._abort_run_in_tx(run_id, operator)
+
+    def _abort_run_in_tx(self, run_id: str, operator: str) -> Run:
         run = self.store.load_run(run_id)
         if run is None:
             raise ValueError("切换单不存在: " + run_id)
@@ -564,30 +690,39 @@ class Framework:
         仅允许对已关闭且 DEGRADED/ABORTED 的切换单回退（G2：在途不可回退）。
         回退单 kind=rollback，豁免 allow_downgrade；回退档必须已发布。
         """
-        run = self.store.load_run(run_id)
-        if run is None:
-            return None
-        if run.status not in (RunStatus.DEGRADED, RunStatus.ABORTED):
-            raise ValueError("仅在 DEGRADED/ABORTED 状态可回退: " + run.status.value)
-        if not run.closed:
-            raise ValueError("切换单仍有在途任务，关闭后才能回退: " + run_id)
-        new_run = self.create_run(
-            instance_id=run.instance_id, operator=operator,
-            target_version=run.from_version, kind="rollback", rollback_of=run_id)
-        new_run.from_version = run.target_version
-        new_run.direction = "downgrade"
-        self.store.save_run(new_run)
-        self._audit("rollback_confirmed", operator, {
-            "from_run": run_id, "to_run": new_run.run_id,
-            "target_version": run.from_version})
-        return new_run
+        with self._atomic():
+            run = self.store.load_run(run_id)
+            if run is None:
+                return None
+            if run.status not in (RunStatus.DEGRADED, RunStatus.ABORTED):
+                raise ValueError("仅在 DEGRADED/ABORTED 状态可回退: " + run.status.value)
+            if not run.closed:
+                raise ValueError("切换单仍有在途任务，关闭后才能回退: " + run_id)
+            # 回退单是"从原单目标版本退回原单来源版本"。原单未推进实例指针，
+            # 因此建单时必须显式给出 from_version，否则会建出 from==target 的空转单，
+            # 且 run_created 审计记录与最终状态不一致（审查发现）。
+            new_run = self._create_run_in_tx(
+                instance_id=run.instance_id, operator=operator,
+                target_version=run.from_version, kind="rollback", rollback_of=run_id,
+                from_version_override=run.target_version)
+            self._audit("rollback_confirmed", operator, {
+                "from_run": run_id, "to_run": new_run.run_id,
+                "from_version": run.target_version,
+                "target_version": run.from_version})
+            return new_run
 
     # ---------------- 审批门禁（v1.3） ----------------
     def approve_run(self, run_id: str, operator: str, level: int = 1) -> Run:
         """批准切换单。级别不足拒绝；批准后任务才可被调度。"""
+        with self._atomic():
+            return self._approve_run_in_tx(run_id, operator, level)
+
+    def _approve_run_in_tx(self, run_id: str, operator: str, level: int = 1) -> Run:
         run = self.store.load_run(run_id)
         if run is None:
             raise ValueError("切换单不存在: " + run_id)
+        if run.closed:
+            raise ValueError("切换单已关闭，无需审批: " + run_id)
         if run.approval_state == "REJECTED":
             raise ValueError("切换单已被拒绝: " + run_id)
         if level < run.approval_level:
@@ -601,9 +736,15 @@ class Framework:
 
     def reject_run(self, run_id: str, operator: str, reason: str = "") -> Run:
         """拒绝切换单：不产生任何设备任务执行。"""
+        with self._atomic():
+            return self._reject_run_in_tx(run_id, operator, reason)
+
+    def _reject_run_in_tx(self, run_id: str, operator: str, reason: str = "") -> Run:
         run = self.store.load_run(run_id)
         if run is None:
             raise ValueError("切换单不存在: " + run_id)
+        if run.closed:
+            raise ValueError("切换单已关闭，不能拒绝: " + run_id)
         if run.approval_state == "APPROVED" and run.tasks and \
                 any(t.state != TaskState.PENDING for t in run.tasks):
             raise ValueError("切换单已执行，不能拒绝: " + run_id)
@@ -619,53 +760,38 @@ class Framework:
     # ---------------- 任务租约（v1.3：多执行器互斥） ----------------
     def claim_task(self, run_id: str, task_id: str, owner: str,
                    ttl_sec: float = 60.0) -> bool:
-        """原子领取任务（进程内锁 + 租约过期）。返回是否领取成功。"""
+        """原子领取任务租约。返回是否领取成功。
+
+        单条 UPDATE 做 CAS（跨进程也互斥），随后只更新该任务自己的 data JSON。
+        审查发现：旧实现 CAS 之后用 save_run 整单覆盖，会把其他执行器对同一
+        切换单其他任务的并发更新抹掉；且 CAS 命中后若找不到任务会留下孤儿租约。
+        """
         now = self.clock()
-        with self.store._lock:
-            # 数据库级 CAS：跨进程也互斥（不再只靠进程内锁）。
-            # 条件：任务 PENDING 且租约为空 / 自己持有 / 已过期。
+        with self._atomic():
             cur = self.store.conn.execute(
                 """UPDATE tasks SET claimed_by=?, lease_until=?
-                   WHERE task_id=? AND state='PENDING'
+                   WHERE task_id=? AND run_id=? AND state IN ('PENDING','RETRYING')
                      AND (claimed_by='' OR claimed_by=? OR lease_until<=?)""",
-                (owner, now + ttl_sec, task_id, owner, now))
+                (owner, now + ttl_sec, task_id, run_id, owner, now))
             if cur.rowcount == 0:
-                # 必须结束事务：否则失败进程持有 SQLite RESERVED 锁，
-                # 阻塞同机其他进程写入（单机验证实测抓到）
-                self.store.conn.commit()
                 return False
-            run = self.store.load_run(run_id)
-            if run is None:
-                self.store.conn.commit()
-                return False
-            task = next((t for t in run.tasks if t.task_id == task_id), None)
-            if task is None:
-                self.store.conn.commit()
-                return False
-            task.claimed_by = owner
-            task.lease_until = now + ttl_sec
-            self.store.save_run(run)   # 同时提交 CAS 与数据 JSON
+            self.store.update_task_fields(
+                task_id, {"claimed_by": owner, "lease_until": now + ttl_sec})
             self._audit("task_claimed", owner, {
                 "run_id": run_id, "task_id": task_id, "ttl_sec": ttl_sec})
             return True
 
     def release_task(self, run_id: str, task_id: str, owner: str) -> bool:
-        with self.store._lock:
+        """释放租约。只有持有者本人能释放，重复释放返回 False。"""
+        with self._atomic():
             cur = self.store.conn.execute(
-                "UPDATE tasks SET claimed_by='', lease_until=0 WHERE task_id=? AND claimed_by=?",
-                (task_id, owner))
+                """UPDATE tasks SET claimed_by='', lease_until=0
+                   WHERE task_id=? AND run_id=? AND claimed_by=?""",
+                (task_id, run_id, owner))
             if cur.rowcount == 0:
-                self.store.conn.commit()
                 return False
-            run = self.store.load_run(run_id)
-            task = next((t for t in run.tasks if t.task_id == task_id), None) if run else None
-            if task is None:
-                self.store.conn.commit()
-                self._audit("task_released", owner,
-                            {"run_id": run_id, "task_id": task_id, "orphan": True})
-                return True
-            task.claimed_by, task.lease_until = "", 0.0
-            self.store.save_run(run)   # save_run 内部 commit
+            self.store.update_task_fields(
+                task_id, {"claimed_by": "", "lease_until": 0.0})
             self._audit("task_released", owner, {"run_id": run_id, "task_id": task_id})
             return True
 
@@ -679,9 +805,33 @@ class Framework:
 
     def gc_versions(self, version_set_id: str, retain: int = 5,
                     protect: Optional[List[str]] = None) -> List[str]:
-        removed = self.versions.gc(version_set_id, retain, protect)
+        """回收旧版本档。自动保护实例当前指针与在途切换单引用的版本。
+
+        审查发现：GC 不看运行时引用，可能删掉在途切换单的目标档或实例当前档，
+        导致执行器拿不到版本档、回退无档可退。
+        """
+        prot = set(protect or [])
+        auto: List[str] = []
+        for inst in self.store.list_instances():
+            if inst.target_version_ptr.version_set == version_set_id:
+                v = inst.target_version_ptr.version
+                if v not in prot:
+                    prot.add(v)
+                    auto.append("ptr:" + v)
+        for run in self.store.list_runs():
+            if run.closed:
+                continue
+            inst = self.store.load_instance(run.instance_id)
+            if not inst or inst.target_version_ptr.version_set != version_set_id:
+                continue
+            for v in (run.target_version, run.from_version):
+                if v and v not in prot:
+                    prot.add(v)
+                    auto.append("run:" + v)
+        removed = self.versions.gc(version_set_id, retain, sorted(prot))
         self._audit("versions_gc", "operator", {
-            "version_set": version_set_id, "retain": retain, "removed": removed})
+            "version_set": version_set_id, "retain": retain, "removed": removed,
+            "auto_protected": auto})
         return removed
 
     # ---------------- 级联上报 ----------------

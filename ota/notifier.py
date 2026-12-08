@@ -41,11 +41,15 @@ class WebhookNotifier(Notifier):
         self.timeout_sec = timeout_sec
 
     def notify(self, event: Dict) -> bool:
-        req = urllib.request.Request(
-            self.url, data=json.dumps(event, ensure_ascii=False).encode("utf-8"),
-            headers={"Content-Type": "application/json"})
-        with urllib.request.urlopen(req, timeout=self.timeout_sec) as resp:
-            return resp.status < 300
+        """发送告警。网络故障只返回 False，不能让异常冒泡回滚已提交的状态。"""
+        try:
+            req = urllib.request.Request(
+                self.url, data=json.dumps(event, ensure_ascii=False).encode("utf-8"),
+                headers={"Content-Type": "application/json"})
+            with urllib.request.urlopen(req, timeout=self.timeout_sec) as resp:
+                return resp.status < 300
+        except Exception:
+            return False
 
 
 class NotifierChain(Notifier):

@@ -10,14 +10,8 @@ from typing import Dict, List, Optional, Tuple
 
 from .errors import ErrorCode
 from .models import Instance, TypeTemplate, VersionArchive
+from .semver import parse_ver
 from .storage import Store
-
-
-def parse_ver(v: str) -> tuple:
-    try:
-        return tuple(int(x) for x in v.split("."))
-    except ValueError:
-        return (0,)
 
 
 class VersionSetService:
@@ -28,10 +22,10 @@ class VersionSetService:
         """登记与排序：按语义版本升序返回该版本集全部版本档。"""
         with self.store._lock:
             rows = self.store.conn.execute(
-                "SELECT version FROM archives WHERE version_set_id=?",
+                "SELECT version_set_id, data FROM archives WHERE version_set_id=?",
                 (version_set_id,)).fetchall()
-        arcs = [self.store.load_archive(version_set_id, r["version"]) for r in rows]
-        return sorted([a for a in arcs if a], key=lambda a: parse_ver(a.version))
+        arcs = [self.store._load_data(r, VersionArchive) for r in rows]
+        return sorted(arcs, key=lambda a: parse_ver(a.version))
 
     def resolve(self, version_set_id: str, policy: str = "latest",
                 version: str = "", device_type: str = "") -> Optional[VersionArchive]:
@@ -66,18 +60,34 @@ class VersionSetService:
         return errors
 
     def check_dependencies(self, arc: VersionArchive) -> List[str]:
-        """依赖基线：依赖声明（<type>@<version> 或 <version>）必须已发布。"""
+        """依赖基线：依赖声明必须已发布。
+
+        支持两种写法：
+          <version>                      同一版本集
+          <version_set_id>@<version>     显式指定版本集（左侧必须是已登记的版本集 ID）
+
+        左侧不是已知版本集时按"同版本集"处理：<type>@<version> 里的类型名不参与
+        版本集定位，跨版本集的同名版本不算依赖满足（与 v1.2 验证 F6 的口径一致）。
+        """
         errors: List[str] = []
         for dep in arc.dependencies or []:
-            if "@" in dep:
-                _, ver = dep.rsplit("@", 1)
-            else:
-                ver = dep
+            left, ver = (dep.rsplit("@", 1) + [""])[:2] if "@" in dep else ("", dep)
             with self.store._lock:
-                found = self.store.conn.execute(
-                    "SELECT 1 FROM archives WHERE version=? AND version_set_id=? LIMIT 1",
-                    (ver, arc.version_set_id)).fetchone()
-            if not found:
+                if not left:
+                    row = self.store.conn.execute(
+                        "SELECT 1 FROM archives WHERE version=? AND version_set_id=? LIMIT 1",
+                        (ver, arc.version_set_id)).fetchone()
+                elif self.store.conn.execute(
+                        "SELECT 1 FROM archives WHERE version_set_id=? LIMIT 1",
+                        (left,)).fetchone():
+                    row = self.store.conn.execute(
+                        "SELECT 1 FROM archives WHERE version=? AND version_set_id=? LIMIT 1",
+                        (ver, left)).fetchone()
+                else:   # 左侧不是已知版本集：仍限定在当前版本集
+                    row = self.store.conn.execute(
+                        "SELECT 1 FROM archives WHERE version=? AND version_set_id=? LIMIT 1",
+                        (ver, arc.version_set_id)).fetchone()
+            if not row:
                 errors.append("依赖版本档未发布: " + dep)
         return errors
 

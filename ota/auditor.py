@@ -7,10 +7,171 @@
 
 import json
 import os
+import sqlite3
 import threading
-from typing import Dict, List, Optional
+import time
+from contextlib import contextmanager
+from typing import Dict, Iterator, List, Optional
 
 from .models import AuditEvent
+
+class _Gate:
+    """跨进程临界区：SQLite `BEGIN IMMEDIATE` 写事务。
+
+    v2.9.1 审查实证：Windows 下多进程并发写同一文件**不可靠**，与锁的实现无关。
+
+    实测（4 进程 x 25 条 = 100 条，`.ota-state/` 沙箱）：
+      - mkdir 锁目录 + `open(path, "a")` 文本追加：100 条落盘 79/87/61 条，
+        且剩余行哈希链连续、事件 ID 唯一 —— 是**字节被覆盖**，不是逻辑错误。
+      - 独立 owner 文件用 `O_CREAT|O_EXCL` 抢占：直接观测到并发进入临界区
+        （4 次/400 次）。原因是 Windows 目录处于 delete-pending 状态时允许
+        同名重建，持有者的 `rmdir` 会误删后来者刚建的锁。
+      - 文件锁 `O_CREAT|O_EXCL` + 写临时文件 + `os.replace`：目标文件被其他
+        进程占用时 `os.replace` 抛 `PermissionError`，无法收敛。
+      - 同一逻辑换成 4 线程（单进程）：100/100 全部正确 —— 代码逻辑本身无误。
+
+    单进程对照全部正常（单句柄 25/25、每次重开 25/25、`os.write` 25/25），
+    因此问题定位在跨进程文件系统层，而非 Python 层。
+
+    SQLite 的 `BEGIN IMMEDIATE` 由 SQLite 自己用文件锁 + busy handler 实现，
+    在两个平台上都经过充分验证，故改用它做互斥。临界区内只允许一个进程读尾部、
+    算 `prev_hash`、分配 `event_id` 并落盘，串行化后不再出现覆盖或重复。
+
+    连接策略：每次临界区开一条连接、用完即关。不长期持有文件句柄 —— Windows 上
+    未关闭的 SQLite 连接会让临时目录删不掉（tests/test_engine.py 已有此约束）。
+    """
+
+    def __init__(self, db_path: str):
+        self.db_path = db_path
+        self._depth = 0
+        self._tl = threading.RLock()
+
+    def _open(self) -> sqlite3.Connection:
+        """建立仲裁连接（带重试）。
+
+        多进程首次同时初始化同一个 gate 库时会打架：实测出现
+        `attempt to write a readonly database`（并发切换 journal 模式失败）
+        与 `database is locked`（并发建表）。因此：
+          - 不设 WAL：journal 模式切换需要排他锁，是竞争源，gate 库很小，
+            默认 rollback journal 足够。
+          - 建表放进 `BEGIN IMMEDIATE` 事务内，由 SQLite 自己串行化。
+          - 整个初始化失败则丢弃连接重试。
+        """
+        parent = os.path.dirname(os.path.abspath(self.db_path))
+        if parent:
+            os.makedirs(parent, exist_ok=True)
+        last: Optional[Exception] = None
+        for _ in range(60):
+            c = None
+            try:
+                c = sqlite3.connect(self.db_path, timeout=30.0,
+                                    isolation_level=None,
+                                    check_same_thread=False)
+                c.execute("PRAGMA busy_timeout=30000")
+                c.execute("BEGIN IMMEDIATE")
+                c.execute("CREATE TABLE IF NOT EXISTS gate("
+                          "id INTEGER PRIMARY KEY, n INTEGER)")
+                c.execute("COMMIT")
+                return c
+            except sqlite3.Error as exc:
+                last = exc
+                if c is not None:
+                    try:
+                        c.close()
+                    except sqlite3.Error:
+                        pass
+                time.sleep(0.02)
+        raise RuntimeError("无法初始化审计仲裁库: %s (%s)"
+                           % (self.db_path, last))
+
+    @contextmanager
+    def critical(self) -> Iterator[None]:
+        with self._tl:
+            if self._depth > 0:            # 同线程重入：沿用外层事务
+                self._depth += 1
+                try:
+                    yield
+                finally:
+                    self._depth -= 1
+                return
+            conn = self._open()
+            try:
+                for _ in range(60):
+                    try:
+                        conn.execute("BEGIN IMMEDIATE")
+                        break
+                    except sqlite3.OperationalError:
+                        time.sleep(0.02)
+                else:
+                    raise TimeoutError("等待审计仲裁锁超时: " + self.db_path)
+                self._depth = 1
+                try:
+                    yield
+                except BaseException:
+                    self._depth = 0
+                    try:
+                        conn.execute("ROLLBACK")
+                    except sqlite3.Error:
+                        pass
+                    raise
+                else:
+                    self._depth = 0
+                    conn.execute("COMMIT")
+            finally:
+                self._depth = 0
+                try:
+                    conn.close()
+                except sqlite3.Error:
+                    pass
+
+    def close(self) -> None:
+        """兼容旧接口：连接已按临界区即时关闭，此处无需释放。"""
+        return
+
+
+@contextmanager
+def _wal_lock(path: str, timeout: float = 30.0,
+              stale_after: float = 120.0) -> Iterator[None]:
+    """兼容旧调用点：转发到 SQLite 仲裁。
+
+    timeout / stale_after 已由 SQLite 的 busy handler 与重试循环承担，保留形参只为
+    不破坏既有签名。
+    """
+    with _gate_for(path).critical():
+        yield
+
+
+_GATES: Dict[str, "_Gate"] = {}
+_GATES_LOCK = threading.Lock()
+
+
+def _gate_for(path: str) -> "_Gate":
+    """按 WAL 路径复用同一个 SQLite 仲裁器（同进程多实例也要互斥）。"""
+    key = os.path.abspath(path)
+    with _GATES_LOCK:
+        g = _GATES.get(key)
+        if g is None:
+            g = _Gate(key + ".gate.db")
+            _GATES[key] = g
+        return g
+
+
+def _write_all(path: str, data: bytes) -> None:
+    """单次系统调用追加并落盘。
+
+    不用文本模式 `open(path, "a")`：实测多进程下既会丢行也会重复写。
+    这里用 O_APPEND + os.write（必要时补齐短写）+ fsync，保证一条事件
+    要么完整落盘要么抛错，不出现半行。
+    """
+    fd = os.open(path, os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o644)
+    try:
+        view = memoryview(data)
+        while view:
+            n = os.write(fd, view)
+            view = view[n:]
+        os.fsync(fd)
+    finally:
+        os.close(fd)
 
 
 def fnv1a64(s: str) -> str:
@@ -49,23 +210,52 @@ def event_hash(e: AuditEvent) -> str:
 
 
 class AuditLog:
-    """append-only 审计日志，带前序哈希。"""
+    """append-only 审计日志，带前序哈希。
+
+    支持多进程共享同一 WAL：追加时加文件锁并先同步其他进程写入的尾部事件，
+    因此 prev_hash 与 event_id 始终连续；`refresh()` 可增量读取外部新增事件。
+    """
 
     def __init__(self, wal_path: str):
         self.wal_path = wal_path
-        self._lock = threading.Lock()
+        self._lock = threading.RLock()
+        self._gate = _gate_for(wal_path)
         self._events: List[AuditEvent] = []
+        self._offset = 0            # 已读入的字节数
+        self.corrupted: List[Dict] = []   # 无法解析的行（证据缺失，不静默丢弃）
         self._load()
 
+    # ---- 读取 ----
     def _load(self) -> None:
+        with self._lock:
+            self._read_new_lines()
+
+    def _read_new_lines(self) -> int:
+        """增量读取 WAL 中尚未载入的完整行，返回新增事件数。"""
         if not os.path.exists(self.wal_path):
-            return
-        with open(self.wal_path, "r", encoding="utf-8") as f:
-            for line in f:
-                line = line.strip()
-                if not line:
-                    continue
-                d = json.loads(line)
+            return 0
+        with open(self.wal_path, "rb") as f:
+            # 用句柄 tell() 取真实末尾：os.path.getsize 走目录项元数据，
+            # 并发追加期间可能返回陈旧值，导致漏读或误判截断。
+            f.seek(0, os.SEEK_END)
+            size = f.tell()
+            if size < self._offset:        # 文件被截断或轮转：重新开始
+                self._events = []
+                self._offset = 0
+                self.corrupted = []
+            if size == self._offset:
+                return 0
+            f.seek(self._offset)
+            data = f.read()
+        parts = data.split(b"\n")
+        tail = parts.pop()             # 末尾不完整行留到下次
+        added = 0
+        for raw in parts:
+            line = raw.strip()
+            if not line:
+                continue
+            try:
+                d = json.loads(line.decode("utf-8"))
                 self._events.append(AuditEvent(
                     event_id=d["event_id"],
                     prev_hash=d["prev_hash"],
@@ -77,28 +267,48 @@ class AuditLog:
                     hash=d["hash"],
                     origin_level=d.get("origin_level", 1),
                 ))
+                added += 1
+            except (ValueError, KeyError, UnicodeDecodeError) as exc:
+                # 损坏行不阻断启动，但记入 corrupted 并让 chain_valid() 报 False
+                self.corrupted.append({"offset": self._offset, "error": str(exc)[:120]})
+        self._offset += len(data) - len(tail)
+        return added
 
+    def refresh(self) -> int:
+        """同步其他进程追加的事件，返回新增条数。"""
+        with self._lock:
+            return self._read_new_lines()
+
+    # ---- 追加 ----
     def append(self, event_type: str, actor: str,
                target: Optional[Dict] = None, payload: Optional[Dict] = None,
                timestamp: str = "", origin_level: int = 1) -> AuditEvent:
-        """追加事件并落盘。"""
+        """追加事件并落盘（跨进程安全）。"""
         with self._lock:
-            prev = self._events[-1].hash if self._events else "GENESIS"
-            e = AuditEvent(
-                event_id="E" + str(len(self._events) + 1),
-                prev_hash=prev,
-                event_type=event_type,
-                actor=actor,
-                target=target or {},
-                payload=payload or {},
-                timestamp=timestamp or "T",
-                origin_level=origin_level,
-            )
-            e.hash = event_hash(e)
-            self._events.append(e)
-            with open(self.wal_path, "a", encoding="utf-8") as f:
-                f.write(json.dumps(as_dict(e), ensure_ascii=False, sort_keys=True) + "\n")
+            with self._gate.critical():
+                self._read_new_lines()      # 先吃掉其他进程写入的尾部
+                prev = self._events[-1].hash if self._events else "GENESIS"
+                e = AuditEvent(
+                    event_id="E" + str(len(self._events) + 1),
+                    prev_hash=prev,
+                    event_type=event_type,
+                    actor=actor,
+                    target=target or {},
+                    payload=payload or {},
+                    timestamp=timestamp or "T",
+                    origin_level=origin_level,
+                )
+                e.hash = event_hash(e)
+                line = (json.dumps(as_dict(e), ensure_ascii=False,
+                                   sort_keys=True) + "\n").encode("utf-8")
+                _write_all(self.wal_path, line)
+                self._events.append(e)
+                self._offset += len(line)
         return e
+
+    def close(self) -> None:
+        """释放仲裁连接（进程退出或测试收尾时调用）。"""
+        self._gate.close()
 
     def verify(self) -> int:
         """校验哈希链。返回首个异常事件的下标，全部有效返回 -1。
@@ -114,13 +324,20 @@ class AuditLog:
         return -1
 
     def chain_valid(self) -> bool:
-        """哈希链完整（链接连续且每条内容与哈希一致）。"""
-        return self.verify() == -1
+        """哈希链完整（链接连续、每条内容与哈希一致、且没有损坏行）。"""
+        return not self.corrupted and self.verify() == -1
 
     def events(self, event_type: Optional[str] = None) -> List[AuditEvent]:
         if event_type is None:
             return list(self._events)
         return [e for e in self._events if e.event_type == event_type]
+
+    def since(self, event_id: str) -> int:
+        """返回该 event_id 之后的事件下标（用于续传游标，轮转后仍可用）。"""
+        for i, e in enumerate(self._events):
+            if e.event_id == event_id:
+                return i + 1
+        return 0
 
     def batch_since(self, index: int) -> List[AuditEvent]:
         """取指定索引之后的事件（用于级联上报）。"""

@@ -22,9 +22,16 @@ class Store:
     def __init__(self, db_path: str):
         self.db_path = db_path
         self._lock = threading.RLock()
-        self.conn = sqlite3.connect(db_path, check_same_thread=False)
+        # timeout：多进程共享同一库时，写锁竞争最多等 30 秒而不是立刻抛
+        # "database is locked"（审查发现默认 5 秒在守护 + Web + 执行器并存时不够）。
+        self.conn = sqlite3.connect(db_path, timeout=30.0, check_same_thread=False)
         self.conn.row_factory = sqlite3.Row
         self._in_tx = False
+        self._closed = False
+        # WAL：读不阻塞写，Web 轮询与执行器回传可并发；busy_timeout 兜底跨进程等待。
+        self.conn.execute("PRAGMA journal_mode=WAL")
+        self.conn.execute("PRAGMA busy_timeout=30000")
+        self.conn.execute("PRAGMA synchronous=NORMAL")
         self._init_schema()
 
     @contextmanager
@@ -33,6 +40,8 @@ class Store:
 
         解决多执行器共享同一 db 时 load_run → 修改 → save_run 整单覆盖导致
         不同任务的更新互相丢失（审查发现的真实缺陷）。
+        所有框架写路径（建单/前置校验/回传/中止/超时/审批/租约）都走这里，
+        因此整单覆盖在串行化后是安全的。
         """
         with self._lock:
             if self._in_tx:      # 嵌套：复用外层事务
@@ -43,11 +52,17 @@ class Store:
             try:
                 yield
             except Exception:
+                self._in_tx = False
                 self.conn.rollback()
                 raise
-            finally:
-                self._in_tx = False
-            self.conn.commit()
+            self._in_tx = False
+            try:
+                self.conn.commit()
+            except Exception:
+                # 提交失败必须回滚，否则连接会一直停在打开的事务里，
+                # 后续所有写都被拒绝（审查发现）。
+                self.conn.rollback()
+                raise
 
     def _commit(self) -> None:
         """事务内由外层统一提交；否则立即提交。"""
@@ -119,7 +134,11 @@ class Store:
             self._commit()
 
     def close(self) -> None:
+        """关闭连接（幂等）。Windows 上不关闭连接无法删除库文件。"""
         with self._lock:
+            if self._closed:
+                return
+            self._closed = True
             self.conn.close()
 
     # ---- 实例 ----
@@ -194,9 +213,28 @@ class Store:
         return run
 
     def list_runs(self) -> List[Run]:
+        """一次查询取回全部切换单与任务（避免逐单 load_run 的 N+1）。"""
         with self._lock:
-            rows = self.conn.execute("SELECT run_id FROM runs").fetchall()
-        return [r for r in (self.load_run(row["run_id"]) for row in rows) if r]
+            run_rows = self.conn.execute(
+                "SELECT data FROM runs ORDER BY run_id").fetchall()
+            task_rows = self.conn.execute(
+                "SELECT run_id, data FROM tasks ORDER BY task_id").fetchall()
+        tasks: Dict[str, List[DeviceTask]] = {}
+        for r in task_rows:
+            tasks.setdefault(r["run_id"], []).append(self._load_data(r, DeviceTask))
+        out: List[Run] = []
+        for row in run_rows:
+            run = self._load_data(row, Run)
+            run.tasks = tasks.get(run.run_id, [])
+            out.append(run)
+        return out
+
+    def list_archives(self) -> List[VersionArchive]:
+        """一次查询取回全部版本档。"""
+        with self._lock:
+            rows = self.conn.execute(
+                "SELECT data FROM archives ORDER BY version_set_id, version").fetchall()
+        return [self._load_data(r, VersionArchive) for r in rows]
 
     def task_by_id(self, task_id: str) -> Optional[tuple]:
         """返回 (run_id, DeviceTask)，用于脚本回传时定位。"""
