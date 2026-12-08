@@ -1404,3 +1404,79 @@ v2.9.1 的修复让审计每次临界区开闭一条 SQLite 连接，实测每�
 （部署上应避免）。
 
 回归：518 项断言 + 15 项单元测试全部通过。
+
+---
+
+## 29. v2.10 MOCK 脚本集与真实子进程链路
+
+### 29.1 定位
+
+框架只管理 **OTA 操作与状态**，不关心 OTA 实现细节 —— 脚本由业务方实现，框架
+只定义协议与回传结构。因此示例脚本集做成**纯 MOCK**：按契约读 stdin 上下文、
+输出合法回传帧，不做任何真实刷写。
+
+### 29.2 发现的缺口（实测）
+
+此前所有执行验证都用 `ScriptedRunner` 在进程内伪造回传，`invoke_script`
+（`subprocess.run` -> 脚本文件 -> stdout JSON）这条**生产路径从未被覆盖**。
+实测示例脚本集：
+
+```
+argv: ['python.exe', 'config/scripts/example-mcu/1.0.0\\precheck']
+result: {"status":"FAILED", "error_code":"SCRIPT_EXIT_1",
+         "log_ref":"@echo off\n      ^^^\nSyntaxError"}
+```
+
+七个入口是无扩展名文件、内容却是 Windows 批处理（`@echo off`）。原
+`_resolve_argv` 只在 Windows 上探测扩展名变体，shebang 原样使用 `python3`
+（Windows 上不存在），最终退回用 Python 解释器执行批处理内容 -> 语法错误。
+Linux 上更直接失败（无 shebang、无可执行位）。**示例脚本集在任何平台都跑不起来**，
+而它是业务方照抄的模板 —— 模板自己跑不起来，契约就无从验证。
+
+### 29.3 `_resolve_argv` 两端统一
+
+按顺序解析入口文件：
+
+1. **同名扩展名变体**：`.exe/.cmd/.bat` 直接执行，`.py` 交给当前解释器。
+2. **shebang**：`#!/usr/bin/env python3` 这类声明；**python 系列一律映射到
+   `sys.executable`**（否则 Windows 上没有 `python3` 会直接 FileNotFoundError）。
+3. **批处理内容**：首行 `@echo off` / `rem` / `::` 时，Windows 用 `cmd /c`。
+4. **兜底**：有可执行位就直接执行，否则交给当前解释器。
+
+### 29.4 MOCK 脚本集
+
+`config/scripts/example-mcu/1.0.0/`：
+
+- `_mock.py`：MOCK 实现（只用标准库，不依赖框架）。
+- 七个入口：薄壳，`from _mock import main; sys.exit(main("<entry>"))`。
+  文件名保持无扩展名（契约要求 `validate_script_dir` 按入口名 `isfile`）。
+- 行为读同目录 `simulation.yaml`，与框架内 `ScriptedRunner` **共用同一份配置**，
+  两条路径行为一致：`hw_model` / `precheck_reject` / `fail_stage` / `fail_code` /
+  `accept_fail` / `wrong_version` / `mock_status` / `sleep_sec`（MOCK 真实睡眠，
+  用于验证超时；`stage_delay` 仍只服务 SimClock）。
+- 时间戳遵守单调要求：回传时间戳不早于上下文里的 `last_accepted_ts`。
+
+### 29.5 新增验证
+
+**`verify/script_subprocess_e2e.py`（30 项）** —— 真实子进程链路：
+
+- 七入口回传契约字段齐全；precheck 不带终态、过程阶段只给进度帧、
+  `self_accept` 是唯一终态入口
+- 生产 `Executor` + 默认 `ScriptRunner` 走完整升级链路 -> SUCCESS
+- 四类故障注入：型号不符（`PRECHECK_REJECTED`）、apply 失败（透传脚本错误码）、
+  自验收失败（`SELF_ACCEPT_FAILED` -> `WAIT_CONFIRM`）、版本不符（`VERSION_MISMATCH`）
+- 超时（`SCRIPT_ERROR:Timeout`）、脚本缺失（`SCRIPT_NOT_FOUND`）、
+  输出非 JSON（`INVALID_JSON`）、非零退出（`SCRIPT_EXIT_3`）都转成合法失败帧，
+  任务不卡 `RUNNING`
+- 回退单只调 `handle_rollback`，不重走 `apply_update`
+- 时间戳不早于 `last_accepted_ts`、连续回传不倒退
+
+**`verify/multiprocess_e2e.py`（17 项）** —— 真实部署形态，三个独立操作系统进程
+共享同一状态目录：`ota web --writable` + `ota serve` + 两个 `ota execute`：
+
+- HTTP 跨进程建单与审批 -> 独立执行器进程完成升级（3 台设备全 SUCCESS）
+- 两个执行器抢同一单：租约互斥，每个任务只被成功执行一次
+- 守护与执行器并发追加后审计哈希链仍有效、无损坏行
+- Web `health` 真实探活
+
+回归：518 + 30 + 17 = **565 项断言** + 15 项单元测试全部通过。

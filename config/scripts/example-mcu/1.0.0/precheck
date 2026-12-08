@@ -1,2 +1,16 @@
-@echo off
-echo {"task_id":"example","status":"RUNNING","timestamp":"T","nonce":"precheck"}
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""MOCK 脚本入口：precheck
+
+示例脚本集不实现任何真实 OTA 逻辑，只按框架契约（stdin JSON 上下文 ->
+stdout JSON 结果）返回合法回传帧。实现见同目录 _mock.py。
+真实部署时业务方用自己脚本替换本入口即可。
+"""
+
+import os
+import sys
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from _mock import main  # noqa: E402
+
+sys.exit(main("precheck"))

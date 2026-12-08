@@ -49,7 +49,7 @@ from .models import Rollout, ScriptResult
 from .storage import Store
 
 WEB_ROOT = os.path.dirname(os.path.abspath(__file__))
-WEB_UI_VERSION = "2.9.3"
+WEB_UI_VERSION = "2.10.0"
 
 
 def _atomic_write_text(path: str, text: str) -> None:

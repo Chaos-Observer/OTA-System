@@ -60,7 +60,7 @@ python verify/sim_extended_e2e.py  # 扩展模拟场景
 python verify/full_matrix_e2e.py   # 多实例与全功能矩阵
 ```
 
-合计 518 项断言 + 15 项单元测试，全部以实测状态/审计事件为证据。
+合计 565 项断言 + 15 项单元测试，全部以实测状态/审计事件为证据。
 
 ## 文档
 
@@ -96,6 +96,21 @@ python verify/full_matrix_e2e.py   # 多实例与全功能矩阵
   重新执行（不再重复探测硬件）；回退单走脚本集的 `handle_rollback` 入口。
 - **脚本异常不卡任务**：入口崩溃、超时、返回非 JSON 都转成合法失败帧，任务直接进
   `WAIT_CONFIRM`，不必等 `tick` 判超时。
+
+## 脚本接入与仿真
+
+脚本由业务方实现，框架只定义协议（stdin JSON 上下文 → stdout JSON 结果）并维护
+操作与状态，**不关心 OTA 实现细节**。示例脚本集是纯 MOCK：
+
+- `config/scripts/example-mcu/1.0.0/` 七个入口是薄壳，共用 `_mock.py`；
+  MOCK 读同目录 `simulation.yaml` 决定行为（型号不符 / 阶段失败 / 自验收失败 /
+  版本不符 / 超时），与框架内 `ScriptedRunner` 用同一份配置，两条路径行为一致。
+- 入口是**无扩展名**文件（契约要求），框架按「扩展名变体 → shebang（python 系列
+  映射到当前解释器）→ 批处理内容（`cmd /c`）→ 可执行位 / 当前解释器」解析，
+  Windows 与 Linux 都能起子进程。
+- 验证覆盖真实子进程链路（`verify/script_subprocess_e2e.py`，30 项）与多进程
+  部署形态（`verify/multiprocess_e2e.py`，17 项：Web + 守护 + 两个执行器进程
+  共享同一状态目录）。
 
 ## Web 管理界面
 
