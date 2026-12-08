@@ -41,26 +41,39 @@ python -m ota.cli bundle verify --bundle bundle.tar.gz
 ## 验证
 
 ```bash
-python -m unittest discover -s tests -v
-python verify/ota_min.py          # 19 项：核心闭环
-python verify/ota_edge.py         # 29 项：边界
-python verify/ota_design_v11.py   # 51 项：执行语义
-python verify/ota_design_v12.py   # v1.2 可靠性
-python verify/sim_scenarios.py    # 离散事件模拟：设备故障/网络分区/五层级联
-python verify/ota_design_v13.py   # v1.3：执行器/版本集/审批/租约/热加载
-python verify/sim_infra.py        # 基础设施仿真：MQTT/插件/广播/租约 CAS
-python verify/single_host.py      # 单机部署基线（默认形态）
-python verify/ota_review_fixes.py # 交付审查修复回归
-python verify/web_e2e.py          # Web 端到端
-python verify/bundle_e2e.py       # 实例迁移包
-python verify/contract_e2e.py     # 规则契约一致性
-python verify/executor_parity.py  # 执行链路一致性
-python verify/script_contract_e2e.py # 脚本接入契约
-python verify/sim_extended_e2e.py  # 扩展模拟场景
-python verify/full_matrix_e2e.py   # 多实例与全功能矩阵
+python -m unittest discover -s tests -v   # 15 项单元测试
+
+# —— 设计与语义 ——
+python verify/ota_min.py            # 19 项：核心闭环
+python verify/ota_edge.py           # 29 项：边界
+python verify/ota_design_v11.py     # 51 项：执行语义
+python verify/ota_design_v12.py     # 25 项：v1.2 可靠性
+python verify/ota_design_v13.py     # 33 项：v1.3 执行器/版本集/审批/租约/热加载
+python verify/ota_review_fixes.py   # 10 项：交付审查修复回归
+python verify/review_v29.py         # 91 项：v2.9 全面审查回归
+
+# —— 仿真 ——
+python verify/sim_scenarios.py      # 24 项：设备故障/网络分区/五层级联
+python verify/sim_infra.py          # 16 项：MQTT/插件/广播/租约 CAS
+python verify/sim_extended_e2e.py   # 21 项：扩展模拟场景
+python verify/full_matrix_e2e.py    # 19 项：多实例与全功能矩阵
+python verify/single_host.py        # 15 项：单机部署基线（默认形态）
+
+# —— 契约与执行链路 ——
+python verify/contract_e2e.py       # 7 项：规则契约一致性
+python verify/executor_parity.py    # 22 项：执行链路一致性
+python verify/script_contract_e2e.py # 9 项：脚本接入契约
+
+# —— 端到端 ——
+python verify/web_e2e.py            # 106 项：Web 端到端
+python verify/bundle_e2e.py         # 21 项：实例迁移包
+python verify/script_subprocess_e2e.py # 43 项：真实子进程调七个入口
+python verify/cli_smoke_e2e.py      # 40 项：25 个子命令冒烟
+python verify/multiprocess_e2e.py   # 17 项：三进程共享状态目录并发
 ```
 
-合计 618 项断言 + 15 项单元测试，全部以实测状态/审计事件为证据。
+合计 **618 项断言 + 15 项单元测试**，全部以实测状态/审计事件为证据。
+上方每行注释即为该项数，逐行相加可得 618，便于复核。
 
 ## 文档
 
