@@ -313,7 +313,29 @@ def import_bundle(path: str, config_root: str, scripts_root: str = "",
                 skipped.append({"path": rel, "reason": "已存在，未覆盖"})
                 return
             os.makedirs(os.path.dirname(dst_path), exist_ok=True)
-            shutil.copy2(src_path, dst_path)
+            # 原子落地：直接 copy2 中途失败会留下半截 YAML/JSON，下次加载解析失败。
+            # 先复制到带 pid 的临时文件再替换；Windows 上目标被占用时重试。
+            tmp = "%s.%d.tmp" % (dst_path, os.getpid())
+            shutil.copy2(src_path, tmp)
+            last: Exception = OSError("replace 未执行")
+            done = False
+            for _ in range(20):
+                try:
+                    os.replace(tmp, dst_path)
+                    done = True
+                    break
+                except PermissionError as exc:
+                    last = exc
+                    time.sleep(0.01)
+                except OSError as exc:
+                    last = exc
+                    break
+            if not done:
+                try:
+                    os.remove(tmp)
+                except OSError:
+                    pass
+                raise last
             landed.append(rel)
 
         # force 只作用于实例配置：现场的规则模板、类型模板与版本档是契约，

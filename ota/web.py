@@ -49,7 +49,44 @@ from .models import Rollout, ScriptResult
 from .storage import Store
 
 WEB_ROOT = os.path.dirname(os.path.abspath(__file__))
-WEB_UI_VERSION = "2.9.1"
+WEB_UI_VERSION = "2.9.2"
+
+
+def _atomic_write_text(path: str, text: str) -> None:
+    """配置落盘走「写临时文件 + 原子替换」。
+
+    直接 `open(path, "w")` 会在写到一半时被强杀/断电留下半截 YAML，下次加载直接
+    解析失败；并发请求编辑同一实例时也会互相截断。临时文件名带 pid 隔离，
+    `os.replace` 在 Windows 上遇到目标被占用时短暂重试。
+    """
+    tmp = "%s.%d.tmp" % (path, os.getpid())
+    try:
+        with open(tmp, "w", encoding="utf-8", newline="\n") as f:
+            f.write(text)
+            f.flush()
+            os.fsync(f.fileno())
+    except OSError:
+        try:
+            os.remove(tmp)
+        except OSError:
+            pass
+        raise
+    last: Exception = OSError("replace 未执行")
+    for _ in range(20):
+        try:
+            os.replace(tmp, path)
+            return
+        except PermissionError as exc:
+            last = exc
+            time.sleep(0.01)
+        except OSError as exc:
+            last = exc
+            break
+    try:
+        os.remove(tmp)
+    except OSError:
+        pass
+    raise last
 
 
 def plain(obj: Any) -> Any:
@@ -588,8 +625,8 @@ class OtaHandler(BaseHTTPRequestHandler):
                         "device_ids": inst.device_selector.member_snapshot},
                 }
                 path = os.path.join(root, "instances", iid + ".yaml")
-                with open(path, "w", encoding="utf-8", newline="\n") as f:
-                    yaml.safe_dump(payload, f, allow_unicode=True, sort_keys=False)
+                _atomic_write_text(path, yaml.safe_dump(
+                    payload, allow_unicode=True, sort_keys=False))
                 fw.register_instance(inst)
                 fw.append_audit("instance_config_saved", b.get("operator") or "web",
                                 {"instance_id": iid, "path": path})

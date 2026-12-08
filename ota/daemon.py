@@ -75,13 +75,51 @@ class Daemon:
             return 0
 
     def _save_cursor(self) -> None:
-        """原子写：先写临时文件再替换，避免断电写坏游标。"""
+        """原子写：先写临时文件再替换，避免断电写坏游标。
+
+        v2.9.2 实测修正：原实现用固定 tmp 名 + 直接 `os.replace`，多进程并发时
+        （12 轮 x 4 进程）触发 27 次 PermissionError，并有 1 次游标文件损坏 ——
+        两个进程各自 `open(tmp, "w")` 截断同一个临时文件，内容交错后被替换进正式
+        文件；Windows 上目标文件被其他进程占用时 `os.replace` 也会直接抛错。
+
+        现改为：tmp 名带 pid 隔离 + fsync + 替换重试；仍失败则记审计并放弃本轮保存
+        （游标丢失只导致重传，上级按批次摘要幂等去重），不打断守护循环。
+        """
         if not self.cursor_path:
             return
-        tmp = self.cursor_path + ".tmp"
-        with open(tmp, "w", encoding="utf-8") as f:
-            json.dump({"audit_cursor": self.cursor, "saved_at": _now()}, f)
-        os.replace(tmp, self.cursor_path)
+        tmp = "%s.%d.tmp" % (self.cursor_path, os.getpid())
+        try:
+            with open(tmp, "w", encoding="utf-8") as f:
+                json.dump({"audit_cursor": self.cursor, "saved_at": _now()}, f)
+                f.flush()
+                os.fsync(f.fileno())
+        except OSError as exc:
+            self._drop_tmp(tmp, "write_failed", exc)
+            return
+        last: Optional[Exception] = None
+        for _ in range(20):
+            try:
+                os.replace(tmp, self.cursor_path)
+                return
+            except PermissionError as exc:
+                last = exc
+                time.sleep(0.01)
+            except OSError as exc:
+                last = exc
+                break
+        self._drop_tmp(tmp, "replace_failed", last)
+
+    def _drop_tmp(self, tmp: str, why: str, exc: Optional[Exception]) -> None:
+        """临时文件清理 + 失败留痕（不留痕会让游标静默不推进）。"""
+        try:
+            os.remove(tmp)
+        except OSError:
+            pass
+        try:
+            self.fw.append_audit("cursor_save_failed", "daemon",
+                                 {"reason": why, "error": str(exc)[:120]})
+        except Exception:
+            pass
 
     def _upload_audit(self) -> tuple:
         """审计批次上报。返回 (是否上传, 结果说明)；无上级或空批次返回 (False, 原因)。"""
