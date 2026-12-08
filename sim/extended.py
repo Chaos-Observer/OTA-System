@@ -1,10 +1,9 @@
 # -*- coding: utf-8 -*-
 """扩展模拟场景 - 验证组合故障、审批门禁、规模波次、多次回退与时间戳异常。"""
 
-import hashlib
 from typing import List
 
-from ota import Rollout, RunStatus, TaskState
+from ota import Rollout
 
 from .device import DeviceBehavior
 from .scenario import SimScenario

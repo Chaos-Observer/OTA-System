@@ -7,7 +7,7 @@
   - summary() 给出按类型/级别的统计，可直接用于断言
 """
 
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from typing import Dict, List, Optional
 
 # 边界类型清单（INFO=正常边界，WARN=异常但可恢复，CRITICAL=需人工介入）

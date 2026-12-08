@@ -24,7 +24,6 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, ROOT)
 
 from ota import AuditLog, Framework, Store  # noqa: E402
-from ota.auditor import batch_digest  # noqa: E402
 from ota.daemon import Daemon  # noqa: E402
 from ota.rules import (load_rule_template, load_type_template,  # noqa: E402
                        validate_type_template)

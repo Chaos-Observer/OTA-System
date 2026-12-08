@@ -15,8 +15,7 @@ import tempfile
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, ROOT)
 
-from ota import AuditLog, Executor, Framework, RunStatus, Store  # noqa: E402
-from ota.models import TaskState  # noqa: E402
+from ota import AuditLog, Executor, Framework, Store
 from ota.rules import load_archive, load_instance  # noqa: E402
 from sim.clock import SimClock  # noqa: E402
 from sim.device import DeviceBehavior  # noqa: E402

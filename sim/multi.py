@@ -5,11 +5,8 @@ import atexit
 import os
 import shutil
 import tempfile
-from typing import Dict, List
-
-from ota import (AuditLog, Framework, LoggingNotifier, Rollout, RunStatus,
-                 Store, TaskState)
-from ota.models import Instance, VersionArchive
+from ota import AuditLog, Framework, Store
+from ota.models import VersionArchive
 from ota.rules import load_archive, load_instance
 from sim.clock import SimClock
 from sim.device import DeviceBehavior

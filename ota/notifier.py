@@ -7,7 +7,7 @@
 
 import json
 import urllib.request
-from typing import Dict, Iterable, List, Optional
+from typing import Dict, Iterable, List
 
 
 class Notifier:

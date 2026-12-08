@@ -6,7 +6,6 @@ ScriptedRunner 实现 Executor 的 runner 协议（entrypoint, context -> dict�
 由生产 Executor 按七入口顺序调用，模拟与真实执行共用同一套编排代码。
 """
 
-import json
 from typing import Dict
 
 from .clock import SimClock

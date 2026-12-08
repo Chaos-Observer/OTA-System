@@ -45,11 +45,11 @@ def safe_int(value: Any, what: str, default: int = 0,
 
 from .auditor import as_dict
 from .engine import Framework
-from .models import Rollout, ScriptResult
+from .models import Rollout
 from .storage import Store
 
 WEB_ROOT = os.path.dirname(os.path.abspath(__file__))
-WEB_UI_VERSION = "2.10.1"
+WEB_UI_VERSION = "2.10.2"
 
 
 def _atomic_write_text(path: str, text: str) -> None:
@@ -552,7 +552,7 @@ class OtaHandler(BaseHTTPRequestHandler):
                 if action == "rollback":
                     return plain(fw.confirm_rollback(run_id, op))
                 if action == "execute":
-                    from .executor import CallableRunner, Executor
+                    from .executor import Executor
                     ex = Executor(fw, script_dir=self.state.script_dir or b.get("script_dir", ""))
                     return ex.execute_ready(run_id)
             if path == "report":

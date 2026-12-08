@@ -6,8 +6,7 @@
 """
 
 import uuid
-from datetime import datetime, timezone
-from typing import Callable, Dict, List, Optional, Tuple
+from typing import Callable, Dict, List, Optional
 
 from .models import (Instance, Run, RuleTemplate, ScriptResult, TaskState,
                      TypeTemplate, VersionArchive)

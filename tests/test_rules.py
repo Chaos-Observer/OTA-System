@@ -2,7 +2,6 @@
 """配置加载与规则校验。"""
 
 import os
-import tempfile
 import unittest
 
 from ota.rules import (load_archive, load_instance, load_rule_template,

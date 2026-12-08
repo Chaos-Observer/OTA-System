@@ -17,14 +17,13 @@
 """
 
 import hashlib
-import io
 import json
 import os
 import shutil
 import tarfile
 import tempfile
 from datetime import datetime, timezone
-from typing import Dict, List, Optional, Tuple
+from typing import Dict, List
 
 import yaml
 

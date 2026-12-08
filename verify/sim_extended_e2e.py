@@ -11,7 +11,6 @@ ROOT = os_dir = __import__("os").path.dirname(
     __import__("os").path.dirname(__import__("os").path.abspath(__file__)))
 sys.path.insert(0, ROOT)
 
-from ota import Framework, Store  # noqa: E402
 from sim.extended import (scenario_approval, scenario_combo_fault,  # noqa: E402
                           scenario_intermittent, scenario_multi_rollback,
                           scenario_scale, scenario_timestamp)

@@ -5,7 +5,6 @@
 运行：python verify/bundle_e2e.py
 """
 
-import json
 import os
 import shutil
 import subprocess
@@ -144,7 +143,6 @@ def s5(d, cfg, sd, out):
 
 def s6(d, cfg, sd, out):
     banner("S6", "Web 接口")
-    import urllib.request, urllib.error
     # 直接用 WebState 的路由函数不启服务成本高，用 CLI 已覆盖核心；
     # 这里验证 bundle 模块的 API 契约（函数签名与返回字段）
     i = inspect_bundle(out, verify=True)

@@ -32,11 +32,10 @@ import argparse
 import json
 import os
 import sys
-from typing import Optional
 
 from .auditor import AuditLog
 from .engine import Framework
-from .models import Rollout, ScriptResult
+from .models import Rollout
 from .rules import (
     load_archive, load_instance, load_rule_template, load_type_template,
     validate_archive, validate_contract, validate_instance, validate_type_template,
@@ -607,7 +606,12 @@ def build_parser() -> argparse.ArgumentParser:
     common = argparse.ArgumentParser(add_help=False)
     common.add_argument("--state-root", default=STATE_ROOT,
                         help="运行状态目录（SQLite + 审计 WAL）")
-    common.add_argument("--config-root", default=CONFIG_ROOT, help="配置文件根目录")
+    common.add_argument(
+        "--config-root", default=CONFIG_ROOT,
+        help="配置文件根目录。仅对读取配置文件的命令生效"
+             "（init / plan / reload / serve / web / bundle / script-check / "
+             "script-selftest）；其余命令操作 SQLite 里的运行状态，不读配置目录，"
+             "该参数会被忽略")
     sub = p.add_subparsers(dest="command")
 
     def add(name: str, **kw):
@@ -762,7 +766,8 @@ def build_parser() -> argparse.ArgumentParser:
 
     sp = add("script-selftest",
              help="脚本接入自检：真实调用七入口并校验回传契约（勿对生产脚本集执行）")
-    sp.add_argument("script_dir")
+    sp.add_argument("--script-dir", required=True,
+                    help="脚本集目录（与 script-check 一致）")
     sp.add_argument("--timeout", type=int, default=30,
                     help="单入口超时秒数")
     sp.set_defaults(func=cmd_script_selftest)

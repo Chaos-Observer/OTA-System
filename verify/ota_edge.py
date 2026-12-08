@@ -13,9 +13,9 @@ OTA 管理框架边界验证程序
 
 import sys
 from dataclasses import dataclass
-from typing import Dict, List
+from typing import Dict
 
-from ota_min import Framework, ScriptResult, fnv1a64
+from ota_min import Framework, ScriptResult
 
 # 独立计数，不影响 ota_min 的 19 项结果
 g_pass = 0

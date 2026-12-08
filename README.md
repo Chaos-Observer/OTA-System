@@ -60,7 +60,7 @@ python verify/sim_extended_e2e.py  # 扩展模拟场景
 python verify/full_matrix_e2e.py   # 多实例与全功能矩阵
 ```
 
-合计 578 项断言 + 15 项单元测试，全部以实测状态/审计事件为证据。
+合计 618 项断言 + 15 项单元测试，全部以实测状态/审计事件为证据。
 
 ## 文档
 
@@ -112,6 +112,8 @@ python verify/full_matrix_e2e.py   # 多实例与全功能矩阵
   逐项报告格式合规（字段/状态枚举/幂等键/时间戳可解析/时间戳不倒退）与语义提示
   （SUCCESS 但自验收未通过或版本不符会如何被框架判定）。**不需要真实硬件**。
   ⚠ 会真实调用入口，请对 MOCK 脚本集或测试环境使用。
+- `verify/cli_smoke_e2e.py`（40 项）：25 个子命令的正常路径、错误路径、退出码与
+  「无裸 Traceback」；`verify/multiprocess_e2e.py`（17 项）：三进程共享状态目录。
 - 验证覆盖真实子进程链路（`verify/script_subprocess_e2e.py`，30 项）与多进程
   部署形态（`verify/multiprocess_e2e.py`，17 项：Web + 守护 + 两个执行器进程
   共享同一状态目录）。

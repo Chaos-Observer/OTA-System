@@ -2,7 +2,6 @@
 """引擎核心不变量：锁、终态、幂等、灰度、超时、指针。"""
 
 import os
-import shutil
 import tempfile
 import unittest
 

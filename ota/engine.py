@@ -24,7 +24,7 @@ from datetime import datetime, timedelta, timezone
 from typing import Callable, Dict, Iterator, List, Optional, Tuple
 
 from .auditor import AuditLog, batch_digest
-from .errors import ErrorCode, classify
+from .errors import classify
 from .semver import parse_ver as _parse_ver
 from .notifier import AuditNotifier, Notifier
 from .version_set import VersionSetService

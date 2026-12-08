@@ -9,7 +9,7 @@
 """
 
 from dataclasses import dataclass
-from typing import Callable, Optional
+from typing import Callable
 
 from ota.models import ScriptResult
 

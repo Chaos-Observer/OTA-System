@@ -23,8 +23,6 @@ script.yaml），不校验回传；`validate_result` 只校验字段与状态枚
 不要对生产脚本集执行 —— 入口可能真的去刷写设备。
 """
 
-import json
-import os
 from datetime import datetime, timezone
 from typing import Dict, List, Optional
 

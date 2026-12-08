@@ -5,7 +5,7 @@
 统一结构。真实协议实现由运维/设备侧提供，仿真层可注入 mock 插件。
 """
 
-from abc import ABC, abstractmethod
+from abc import ABC
 from typing import Dict, List, Optional
 
 

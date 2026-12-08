@@ -12,7 +12,7 @@ import tempfile
 from typing import Dict, List, Optional
 
 from ota import AuditLog, Framework, Rollout, Store
-from ota.models import Run, ScriptResult, TaskState
+from ota.models import Run, TaskState
 from ota.rules import load_archive, load_instance
 
 from .boundary import BoundaryLog

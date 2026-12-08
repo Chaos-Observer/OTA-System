@@ -337,12 +337,12 @@ def s8():
     # 6) CLI 出口码
     import subprocess
     p = subprocess.run([sys.executable, "-m", "ota.cli", "script-selftest",
-                        ok_sd], cwd=ROOT, capture_output=True, text=True,
-                       timeout=180)
+                        "--script-dir", ok_sd], cwd=ROOT, capture_output=True,
+                       text=True, timeout=180)
     check(p.returncode == 0, "CLI 自检通过返回 0", p.stdout.strip()[-80:])
     p = subprocess.run([sys.executable, "-m", "ota.cli", "script-selftest",
-                        bad], cwd=ROOT, capture_output=True, text=True,
-                       timeout=180)
+                        "--script-dir", bad], cwd=ROOT, capture_output=True,
+                       text=True, timeout=180)
     check(p.returncode == 1, "CLI 自检不通过返回 1", p.stdout.strip()[-80:])
 
 def main():

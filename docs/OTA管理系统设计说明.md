@@ -1543,3 +1543,55 @@ Linux 上更直接失败（无 shebang、无可执行位）。**示例脚本集�
 0/1 正确。
 
 回归：565 + 13 = **578 项断言** + 15 项单元测试全部通过。
+
+---
+
+## 31. v2.10.2 CLI 覆盖盲区与代码卫生
+
+### 31.1 覆盖盲区盘点
+
+按「CLI 命令 / 错误码 / 配置校验」三个维度盘点未覆盖项：
+
+- **25 个 CLI 子命令中有 12 个没有任何验证直接引用**：`abort` / `approve` /
+  `audit` / `cascade-report` / `dispatch` / `gc-versions` / `reject` / `reload` /
+  `report` / `resolve` / `run` / `tick`。功能虽通过 Framework API 测过，但 CLI 层
+  本身（参数解析、错误处理、退出码、输出可读性）是盲区 —— `cmd_reload` 就曾因
+  `argparse.Namespace` 缺属性抛过异常。
+- 错误码：生产码在 `errors.CATALOG` 登记完整；仅模拟层用了两个自定义码
+  （`DEVICE_RESULT_REJECTED` / `FLASH_WRITE_ERROR`），不属生产契约。
+
+### 31.2 `verify/cli_smoke_e2e.py`（40 项）
+
+逐个跑 25 个子命令，覆盖：
+
+- **正常路径**：init / plan / reload / script-check / script-selftest / run /
+  status / dispatch / resolve / audit / tick / precheck / report / approve /
+  execute / audit-export / audit-import / cascade-report / gc-versions /
+  reject / abort / rollback / bundle create|inspect|verify|import
+- **错误路径**：未知切换单、缺必需参数（退出码 2）、非法枚举值（退出码 2）、
+  脚本目录不存在、未知子命令（退出码 2）、导入文件不存在、precheck 未知单 ——
+  全部要求「非零退出码 + 可读消息 + **无裸 Traceback**」
+- 全部 25 个子命令 `--help` 可用
+
+验证过程中确认了两个正确行为（此前未显式覆盖）：
+
+- **实例锁**：在途切换单存在时，后续 `run` 被拒（`实例配置已锁定，在途切换单: RUN-x`）
+- **回退前置条件**：`rollback` 要求切换单已关闭，有在途任务时给出可读原因
+
+### 31.3 参数语义澄清
+
+全局 `--config-root` 此前在多数命令上被接受却**静默忽略** —— 只有需要读配置文件的
+命令（init / plan / reload / serve / web / bundle / script-check / script-selftest）
+会用到，其余命令操作 SQLite 里的运行状态。多环境运维容易误以为指定生效。
+已在参数 help 里写明生效范围。
+
+同时把 `script-selftest` 的脚本目录参数从位置参数改为 `--script-dir`，与既有的
+`script-check` 保持一致。
+
+### 31.4 代码卫生
+
+按 AST 精确判断（`ast.Name` / `ast.Attribute` 根 / 字符串常量里的标识符，三者都
+没有才算未使用）清理未使用 import：生产包 `ota/` 与模拟层 `sim/` 共 28 处，
+`verify/` 与 `tests/` 保留（验证脚本，无害）。清理后全量回归验证。
+
+回归：578 + 40 = **618 项断言** + 15 项单元测试全部通过。
