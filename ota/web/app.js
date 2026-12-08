@@ -1,375 +1,1878 @@
-var state = {overview:null, instances:[], archives:[], runs:[], audit:null, current:null, plan:null, configFiles:[], rules:null, types:[], ops:null, capabilities:null};
-var views = ['dash','instances','archives','runs','audit','config','ops','system','bundle','simulation'];
-var catalog = [];
+/* OTA 控制台前端 — 零依赖，配套标准库 Web 服务 */
+(function () {
+"use strict";
 
-function headers(){
-  var t = document.getElementById('token').value.trim();
-  return t ? {'Authorization':'Bearer '+t} : {};
+var S = {
+  meta: null, overview: null, instances: [], archives: [], runs: [], audit: null,
+  auditRecent: null, auditPageData: null, bundleResult: null,
+  plan: null, files: [], rules: null, types: [], manifests: [], ops: null,
+  caps: null, catalog: [], current: null, view: "dash", auto: true, busy: false,
+  filters: { inst: "", instState: "all", arch: "", run: "", runState: "all", runInstance: "",
+             auditType: "", auditActor: "", auditQ: "", code: "" },
+  auditPage: 0, auditPerPage: 50, simHistory: [], simResult: null, simScenario: "", timeline: null
+};
+
+var PAGES = {
+  dash: ["仪表盘", "全局状态、级联视图与最近活动"],
+  instances: ["实例", "同类型设备共享的 OTA 实例、策略与成员"],
+  archives: ["版本档", "已发布版本、兼容性与版本集解析"],
+  runs: ["切换单", "一次目标版本切换下的全部设备任务"],
+  audit: ["审计", "哈希链事件、分页检索、导出与集中对账"],
+  config: ["配置中心", "规则、类型模板、实例配置校验与重载"],
+  ops: ["运行监控", "实例锁、任务租约、可调度任务与子节点心跳"],
+  system: ["系统能力", "错误码目录、插件 / 传输 / 通知与执行器状态"],
+  bundle: ["迁移包", "实例定义打包、逐文件校验与导入"],
+  simulation: ["模拟控制台", "确定性虚拟时钟与离散事件场景"]
+};
+
+var BADGE = {
+  SUCCESS: "ok", FAILED: "err", DEGRADED: "err", ABORTED: "err", REJECTED: "err",
+  CANCELLED: "", PENDING: "", RUNNING: "accent", RETRYING: "warn",
+  WAIT_CONFIRM: "warn", APPROVED: "ok", UNKNOWN: "",
+  INFO: "info", WARN: "warn", ERROR: "err", CRITICAL: "err"
+};
+
+var EVENT_LABEL = {
+  run_created: "创建切换单", run_approved: "审批通过", run_rejected: "审批拒绝",
+  run_closed: "切换单关闭", run_aborted: "切换单中止", task_success: "任务成功",
+  task_failed: "任务失败", task_retry: "任务重试", task_timeout: "任务超时",
+  wait_confirm: "转人工确认", alert_raised: "告警触发", precheck_passed: "前置校验通过",
+  precheck_rejected: "前置校验拒绝", progress_reported: "进度上报",
+  late_result_dropped: "迟到帧丢弃", duplicate_dropped: "幂等帧丢弃",
+  stale_result_dropped: "旧帧丢弃", target_pointer_advanced: "版本指针推进",
+  instance_unlocked: "实例解锁", instance_created: "实例创建",
+  instance_registered: "实例注册", instance_update_rejected: "实例更新被拒",
+  archive_published: "版本档发布", versions_gc: "版本回收",
+  config_reloaded: "配置重载", config_saved: "配置保存",
+  child_status_reported: "子节点上报", child_view_stale: "子节点过期",
+  child_view_recovered: "子节点恢复", rollback_confirmed: "确认回退",
+  wave_evaluated: "波次评估", result_rejected_no_precheck: "无前置校验回传被拒",
+  instance_config_saved: "实例配置保存", instance_config_deleted: "实例配置删除",
+  abort_requested: "请求中止", audit_batch_uploaded: "审计批次导入",
+  config_changed: "配置变更", daemon_step: "守护循环", daemon_step_error: "守护异常",
+  instance_locked: "实例锁定", run_aborted: "切换单中止", run_degraded: "切换单降级",
+  task_claimed: "任务领取", task_released: "任务释放"
+};
+
+var ICONS = {
+  box: '<svg viewBox="0 0 24 24"><path d="M21 8l-9-5-9 5v8l9 5 9-5V8z"/><path d="M3 8l9 5 9-5"/><path d="M12 13v8"/></svg>',
+  layers: '<svg viewBox="0 0 24 24"><path d="M12 2 2 7l10 5 10-5-10-5z"/><path d="M2 12l10 5 10-5"/><path d="M2 17l10 5 10-5"/></svg>',
+  refresh: '<svg viewBox="0 0 24 24"><path d="M21 2v6h-6"/><path d="M3 12a9 9 0 0 1 15-6.7L21 8"/><path d="M3 22v-6h6"/><path d="M21 12a9 9 0 0 1-15 6.7L3 16"/></svg>',
+  audit: '<svg viewBox="0 0 24 24"><path d="M9 5H7a2 2 0 0 0-2 2v12a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2V7a2 2 0 0 0-2-2h-2"/><rect x="9" y="3" width="6" height="4" rx="1"/><path d="M9 12h6M9 16h6"/></svg>',
+  activity: '<svg viewBox="0 0 24 24"><path d="M22 12h-4l-3 9L9 3l-3 9H2"/></svg>',
+  cpu: '<svg viewBox="0 0 24 24"><rect x="5" y="5" width="14" height="14" rx="2"/><rect x="9" y="9" width="6" height="6" rx="1"/><path d="M9 2v3M15 2v3M9 19v3M15 19v3M2 9h3M2 15h3M19 9h3M19 15h3"/></svg>',
+  package: '<svg viewBox="0 0 24 24"><path d="M21 8l-9-5-9 5v8l9 5 9-5V8z"/><path d="M3.3 7.5 12 12l8.7-4.5"/><path d="M12 22V12"/></svg>',
+  play: '<svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M10 8.5l6 3.5-6 3.5v-7z"/></svg>',
+  plus: '<svg viewBox="0 0 24 24"><path d="M12 5v14M5 12h14"/></svg>',
+  download: '<svg viewBox="0 0 24 24"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><path d="M7 10l5 5 5-5"/><path d="M12 15V3"/></svg>',
+  upload: '<svg viewBox="0 0 24 24"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><path d="M17 8l-5-5-5 5"/><path d="M12 3v12"/></svg>',
+  inbox: '<svg viewBox="0 0 24 24"><path d="M22 12h-6l-2 3h-4l-2-3H2"/><path d="M5.5 5h13l3.5 7v7a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2v-7L5.5 5z"/></svg>',
+  shield: '<svg viewBox="0 0 24 24"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/><path d="M9 12l2 2 4-4"/></svg>',
+  clock: '<svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 2"/></svg>',
+  server: '<svg viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="7" rx="2"/><rect x="3" y="13" width="18" height="7" rx="2"/><path d="M7 7.5h.01M7 16.5h.01"/></svg>',
+  alert: '<svg viewBox="0 0 24 24"><path d="M10.3 3.9 1.8 18a2 2 0 0 0 1.7 3h17a2 2 0 0 0 1.7-3L13.7 3.9a2 2 0 0 0-3.4 0z"/><path d="M12 9v4M12 17h.01"/></svg>',
+  zap: '<svg viewBox="0 0 24 24"><path d="M13 2 3 14h7l-1 8 10-12h-7l1-8z"/></svg>'
+};
+
+function $(id) { return document.getElementById(id); }
+function esc(v) {
+  return String(v == null ? "" : v).replace(/[&<>"']/g, function (c) {
+    return { "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c];
+  });
 }
-async function api(path, body){
-  var opt = body ? {method:'POST', headers:Object.assign({'Content-Type':'application/json'},headers()), body:JSON.stringify(body)} : {headers:headers()};
-  var r = await fetch('/api/'+path, opt);
-  var d = await r.json();
-  if(!d.ok) throw new Error(d.error || ('HTTP '+r.status));
+function icon(name) { return ICONS[name] || ""; }
+function fmtTime(v) {
+  if (!v) return "—";
+  var d = new Date(v);
+  if (isNaN(d.getTime())) return String(v);
+  var p = function (n) { return String(n).padStart(2, "0"); };
+  return d.getFullYear() + "-" + p(d.getMonth() + 1) + "-" + p(d.getDate()) + " " +
+    p(d.getHours()) + ":" + p(d.getMinutes()) + ":" + p(d.getSeconds());
+}
+function relTime(v) {
+  if (!v) return "—";
+  var d = new Date(v);
+  if (isNaN(d.getTime())) return String(v);
+  var s = Math.round((Date.now() - d.getTime()) / 1000);
+  if (s < 0) s = 0;
+  if (s < 60) return s + " 秒前";
+  if (s < 3600) return Math.floor(s / 60) + " 分钟前";
+  if (s < 86400) return Math.floor(s / 3600) + " 小时前";
+  return Math.floor(s / 86400) + " 天前";
+}
+function shortId(v) {
+  v = String(v || "");
+  return v.length > 26 ? v.slice(0, 15) + "…" + v.slice(-6) : v;
+}
+function shortHash(v) {
+  v = String(v || "");
+  return v.length > 22 ? v.slice(0, 14) + "…" + v.slice(-6) : v;
+}
+function badge(state, label) {
+  var k = BADGE[state] || "";
+  return '<span class="badge ' + k + '">' + esc(label || state || "—") + "</span>";
+}
+function eventLabel(t) { return EVENT_LABEL[t] || t; }
+function operator() { return sessionStorage.getItem("ota.operator") || "web"; }
+function writable() { return !!(S.meta && S.meta.writable); }
+
+/* ---------- 基础交互 ---------- */
+async function api(path, body) {
+  var headers = {};
+  var token = sessionStorage.getItem("ota.token");
+  if (token) headers.Authorization = "Bearer " + token;
+  if (body !== undefined) headers["Content-Type"] = "application/json";
+  var r = await fetch("/api/" + path, {
+    method: body === undefined ? "GET" : "POST", headers: headers,
+    body: body === undefined ? undefined : JSON.stringify(body)
+  });
+  var d;
+  try { d = await r.json(); } catch (e) { throw new Error("响应不是 JSON（HTTP " + r.status + "）"); }
+  if (!d.ok) {
+    if (r.status === 401) { openSettings("认证失败，请输入访问 token"); }
+    throw new Error(d.error || ("HTTP " + r.status));
+  }
   return d.data;
 }
-function msg(text, kind){
-  var el = document.getElementById('message');
-  el.className = 'msg' + (kind ? ' '+kind : '');
-  el.textContent = text || '';
+
+function toast(kind, title, text, ms) {
+  var box = $("toasts");
+  var n = document.createElement("div");
+  n.className = "toast " + (kind || "");
+  n.innerHTML = '<div class="body"><strong>' + esc(title) + "</strong>" +
+    (text ? "<p>" + esc(text) + "</p>" : "") + "</div>" +
+    '<button type="button" aria-label="关闭">' + "\u00d7" + "</button>";
+  var close = function () {
+    n.classList.add("leaving");
+    setTimeout(function () { if (n.parentNode) n.parentNode.removeChild(n); }, 200);
+  };
+  n.querySelector("button").addEventListener("click", close);
+  box.appendChild(n);
+  setTimeout(close, ms || (kind === "err" ? 8000 : 4200));
 }
-function esc(s){ return String(s==null?'':s).replace(/[&<>"]/g,function(c){return {'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]}); }
-function badge(s){
-  var k = s==='SUCCESS' ? 'ok' : (s==='FAILED'||s==='DEGRADED'||s==='ABORTED'||s==='REJECTED' ? 'err' : (s==='RUNNING'||s==='RETRYING' ? 'info' : ''));
-  return '<span class="badge '+k+'">'+esc(s)+'</span>';
+
+var modalCancel = null;
+function openModal(opts) {
+  $("modal-title").textContent = opts.title || "操作";
+  $("modal-body").innerHTML = opts.body || "";
+  $("modal-foot").innerHTML = opts.foot || "";
+  $("modal").querySelector(".modal-card").classList.toggle("wide", !!opts.wide);
+  $("modal").hidden = false;
+  modalCancel = opts.onCancel || null;
+  var first = $("modal-body").querySelector("input,select,textarea,button");
+  if (first) setTimeout(function () { first.focus(); }, 30);
+  if (opts.onOpen) opts.onOpen();
 }
-function tab(name){
-  views.forEach(function(v){
-    document.getElementById('v-'+v).style.display = v===name?'block':'none';
-    document.querySelector('[data-tab="'+v+'"]').classList.toggle('on', v===name);
-  });
+function closeModal() {
+  var cancel = modalCancel;
+  modalCancel = null;
+  $("modal").hidden = true;
+  $("modal-body").innerHTML = "";
+  $("modal-foot").innerHTML = "";
+  if (cancel) cancel();
 }
-function renderDash(){
-  var o = state.overview; if(!o) return;
-  var m = [['实例',o.instances],['版本档',o.archives],['切换单',o.runs],['在途',o.active_runs],['审计事件',o.audit_events]];
-  var h = '<div class="cards">'+m.map(function(x){return '<div class="metric"><div class="k">'+x[0]+'</div><div class="v">'+Math.round(x[1])+'</div></div>'}).join('')+'</div>';
-  h += '<div class="panel"><h2>状态</h2><div class="row">级联视图 '+badge(o.view_status||'UNKNOWN')+' · 审计链 '+(o.chain_valid?'<span class="badge ok">有效</span>':'<span class="badge err">异常</span>')+'</div>';
-  var cv = Object.keys(o.child_views||{});
-  h += cv.length ? '<div class="sub">子节点：'+cv.map(function(k){return esc(k)+' '+badge(o.child_views[k])}).join('　')+'</div>' : '<div class="sub">无子节点上报</div>';
-  h += '</div><div class="panel"><h2>最近切换单</h2>'+runTable(o.recent_runs)+'</div>';
-  document.getElementById('v-dash').innerHTML = h;
-}
-function runTable(runs){
-  if(!runs || !runs.length) return '<div class="sub">暂无切换单</div>';
-  var h = '<table><thead><tr><th>ID</th><th>实例</th><th>目标版本</th><th>状态</th><th>审批</th><th>成功</th><th></th></tr></thead><tbody>';
-  runs.forEach(function(r){
-    var s=r.summary||{};
-    h += '<tr><td><a href="javascript:detail(\''+esc(r.run_id)+'\')">'+esc(r.run_id)+'</a></td><td>'+esc(r.instance_id)+'</td><td>'+esc(r.target_version)+'</td><td>'+badge(r.status)+(r.closed?'':' <span class="badge info">在途</span>')+'</td><td>'+esc(r.approval_state)+'</td><td>'+Math.round(s.success||0)+'/'+Math.round(s.total||0)+'</td><td><button class="act" onclick="detail(\''+esc(r.run_id)+'\')">详情</button></td></tr>';
-  });
-  return h+'</tbody></table>';
-}
-function renderInstances(){
-  var h='<div class="panel"><h2>实例列表</h2>';
-  if(!state.instances.length) h+='<div class="sub">暂无实例，先在 config/instances 添加后执行 init</div>';
-  state.instances.forEach(function(i){
-    h += '<div class="panel" style="box-shadow:none"><div class="row"><strong>'+esc(i.instance_id)+'</strong> '+badge(i.locked_by?'LOCKED':'UNLOCKED')+'</div>';
-    h += '<div class="kv"><span class="k">设备类型</span><span>'+esc(i.device_type)+'</span>';
-    h += '<span class="k">类型模板</span><span>'+esc(i.type_id)+'</span>';
-    h += '<span class="k">目标版本</span><span>'+esc(i.target_version_ptr.version)+' · '+esc(i.target_version_ptr.artifact_hash)+'</span>';
-    h += '<span class="k">脚本集</span><span>'+esc(i.script_ref.script_set_id)+' '+esc(i.script_ref.script_version)+'</span>';
-    h += '<span class="k">成员</span><span>'+esc((i.device_selector.member_snapshot||[]).join(', '))+'</span>';
-    h += '<span class="k">策略</span><span>超时 '+i.strategy.timeout_sec+'s · 重试 '+i.strategy.retry_count+' · 并发 '+(i.strategy.concurrency||'全')+' · 审批 '+(i.strategy.require_approval?'需要':'不需要')+'</span>';
-    if(i.locked_by) h += '<span class="k">锁定于</span><span>'+esc(i.locked_by)+'</span>';
-    h += '</div>';
-    h += '<div class="row" style="margin-top:12px"><input placeholder="目标版本" id="ver-'+esc(i.instance_id)+'" value="2.0.0">';
-    h += '<input placeholder="操作者" id="op-'+esc(i.instance_id)+'" value="web">';
-    h += '<button class="act" onclick="createRun(\''+esc(i.instance_id)+'\')" '+((i.locked_by||readonly())?'disabled':'')+'>创建切换单</button></div></div>';
-    if(!readonly()) h += '<button class="act" onclick="deleteInstance(\''+esc(i.instance_id)+'\')">删除</button>';
-  });
-  if(!readonly()){
-    h += '<div class="panel" style="box-shadow:none"><h2>新增实例</h2><div class="row">';
-    h += '<input id="ni-id" placeholder="inst-xxx" style="width:130px">';
-    h += '<input id="ni-type" placeholder="device_type" value="robot-mcu-v2" style="width:140px">';
-    h += '<select id="ni-template"><option>mcu_firmware</option><option>linux_package</option><option>device_driver</option><option>kernel</option></select>';
-    h += '<input id="ni-devices" placeholder="DEV-001,DEV-002" style="width:160px">';
-    h += '<button class="act" onclick="createInstance()">创建实例</button></div></div>';
-  }
-  document.getElementById('v-instances').innerHTML = h+'</div>';
-}
-async function createInstance(){
-  try{
-    var id=document.getElementById('ni-id').value.trim();
-    var dt=document.getElementById('ni-type').value.trim();
-    var tt=document.getElementById('ni-template').value;
-    var ds=document.getElementById('ni-devices').value.split(',').map(function(x){return x.trim()}).filter(Boolean);
-    var r=await api('config/instances',{instance_id:id,device_type:dt,type_id:tt,
-      script_set_id:'scripts-'+tt,script_version:'1.0.0',script_hash:'sha256:ops',
-      member_snapshot:ds,strategy:{timeout_sec:60,retry_count:1,concurrency:0},operator:'web'});
-    msg('实例 '+r.instance_id+' 已创建','good'); await refresh();
-  }catch(e){ msg('创建失败：'+e.message,'bad'); }
-}
-async function deleteInstance(id){
-  if(!confirm('删除实例配置 '+id+'？')) return;
-  try{ await api('config/instances/delete',{instance_id:id,operator:'web'}); msg('已删除 '+id,'good'); await refresh(); }
-  catch(e){ msg('删除失败：'+e.message,'bad'); }
-}
-function renderArchives(){
-  var h='<div class="panel"><h2>版本档</h2>';
-  if(!state.archives.length) h+='<div class="sub">暂无版本档</div>';
-  h += '<table><thead><tr><th>版本集</th><th>版本</th><th>类型</th><th>哈希</th><th>安全版本</th><th>依赖</th></tr></thead><tbody>';
-  state.archives.forEach(function(a){
-    h += '<tr><td>'+esc(a.version_set_id)+'</td><td>'+esc(a.version)+'</td><td>'+esc(a.type_id)+'</td><td>'+esc(a.manifest_hash)+'</td><td>'+Math.round(a.security_version||0)+'</td><td>'+esc((a.dependencies||[]).join(', '))+'</td></tr>';
-  });
-  h += '</tbody></table></div>';
-  h += '<div class="panel"><h2>版本解析</h2><div class="row">';
-  h += '<input id="res-vs" placeholder="版本集" value="vs-robot-mcu">';
-  h += '<select id="res-policy"><option value="latest">latest</option><option value="exact">exact</option></select>';
-  h += '<input id="res-ver" placeholder="版本（exact 时填）">';
-  h += '<button class="act" onclick="resolveVersion()">解析</button></div>';
-  h += '<div id="res-result" class="sub"></div></div>';
-  if(!readonly()){
-    h += '<div class="panel"><h2>版本运维</h2><div class="row">';
-    h += '<input id="pub-file" placeholder="manifests 下的文件名" value="mcu-2.0.0.json">';
-    h += '<button class="act" onclick="publishVersion()">发布版本档</button></div>';
-    h += '<div class="row"><input id="gc-vs" placeholder="版本集" value="vs-robot-mcu">';
-    h += '<input id="gc-retain" type="number" value="5" style="width:70px">';
-    h += '<input id="gc-protect" placeholder="保护版本，逗号分隔">';
-    h += '<button class="act" onclick="gcVersions()">回收旧版本</button></div></div>';
-  }
-  document.getElementById('v-archives').innerHTML = h;
-}
-function renderRuns(){
-  var h='<div class="panel"><h2>切换单</h2>'+runTable(state.runs)+'</div>';
-  if(state.current){
-    var r=state.current;
-    h += '<div class="panel"><h2>'+esc(r.run_id)+'</h2><div class="kv">';
-    h += '<span class="k">实例 / 操作者</span><span>'+esc(r.instance_id)+' / '+esc(r.operator)+'</span>';
-    h += '<span class="k">方向 / 类型</span><span>'+esc(r.direction)+' / '+esc(r.kind)+'</span>';
-    h += '<span class="k">版本</span><span>'+esc(r.from_version)+' → '+esc(r.target_version)+'</span>';
-    h += '<span class="k">状态</span><span>'+badge(r.status)+' · 关闭='+r.closed+' · 审批='+esc(r.approval_state)+'</span>';
-    h += '<span class="k">灰度</span><span>'+esc(r.rollout.mode)+' · 阈值 '+r.rollout.abort_threshold+'</span>';
-    h += '</div><div class="row" style="margin-top:12px">';
-    if(!readonly()){
-      if(r.approval_state==='PENDING') h += '<button class="act" onclick="actRun(\''+esc(r.run_id)+'\',\'approve\')">批准</button><button class="act" onclick="actRun(\''+esc(r.run_id)+'\',\'reject\')">拒绝</button>';
-      if(!r.closed) h += '<button class="act" onclick="actRun(\''+esc(r.run_id)+'\',\'execute\')">执行可调度任务</button><button class="act" onclick="actRun(\''+esc(r.run_id)+'\',\'abort\')">中止</button>';
-      if(r.closed && (r.status==='DEGRADED'||r.status==='ABORTED')) h += '<button class="act" onclick="actRun(\''+esc(r.run_id)+'\',\'rollback\')">人工确认回退</button>';
-      h += '<button class="act" onclick="actRun(\''+esc(r.run_id)+'\',\'tick\')">超时扫描</button>';
-    }
-    h += '</div>';
-    h += '<table style="margin-top:14px"><thead><tr><th>任务</th><th>设备</th><th>状态</th><th>阶段</th><th>进度</th><th>尝试</th><th>错误</th><th>日志</th></tr></thead><tbody>';
-    (r.tasks||[]).forEach(function(t){
-      var p = Math.round(t.progress>=0?t.progress:0);
-      h += '<tr><td>'+esc(t.task_id)+'</td><td>'+esc(t.device_id)+'</td><td>'+badge(t.state)+'</td><td>'+esc(t.stage||'-')+'</td><td><div class="progress"><i style="width:'+p+'%"></i></div></td><td>'+Math.round(t.attempts)+'</td><td>'+esc(t.error_code||'-')+'</td><td>'+esc(t.log_ref||'-')+'</td></tr>';
+function confirmAction(opts) {
+  return new Promise(function (resolve) {
+    var settled = false;
+    var finish = function (v) { if (settled) return; settled = true; resolve(v); };
+    openModal({
+      title: opts.title || "确认操作",
+      body: '<p class="muted" style="font-size:12.5px">' + esc(opts.text || "") + "</p>" +
+        (opts.detail ? '<div class="code-block" style="margin-top:10px">' + esc(opts.detail) + "</div>" : ""),
+      foot: '<button class="btn" data-close="1">取消</button>' +
+        '<button class="btn ' + (opts.danger ? "btn-danger" : "btn-primary") + '" id="confirm-ok">' +
+        esc(opts.ok || "确认") + "</button>",
+      onCancel: function () { finish(false); }
     });
-    h += '</tbody></table></div>';
+    $("confirm-ok").addEventListener("click", function () {
+      finish(true);
+      closeModal();
+    });
+    $("modal-foot").querySelector("[data-close]").addEventListener("click", function () {
+      finish(false);
+      closeModal();
+    });
+  });
+}
+
+function openDrawer(title, sub, body, foot) {
+  $("drawer-title").textContent = title;
+  $("drawer-sub").textContent = sub || "";
+  $("drawer-body").innerHTML = body || "";
+  $("drawer-foot").innerHTML = foot || "";
+  $("drawer-foot").style.display = foot ? "flex" : "none";
+  $("drawer").hidden = false;
+  $("scrim").hidden = false;
+  $("drawer").setAttribute("tabindex", "-1");
+  $("drawer").focus();
+  $("drawer-body").scrollTop = 0;
+}
+function closeDrawer() {
+  $("drawer").hidden = true;
+  $("drawer-body").innerHTML = "";
+  $("drawer-foot").innerHTML = "";
+  $("drawer-foot").style.display = "flex";
+  var navOpen = document.querySelector(".app") && document.querySelector(".app").classList.contains("nav-open");
+  $("scrim").hidden = !navOpen;
+  S.current = null;
+  S.timeline = null;
+}
+function drawerOpen() { return !$("drawer").hidden; }
+function modalOpen() { return !$("modal").hidden; }
+
+function copyText(text, btn) {
+  var done = function () {
+    if (btn) { var old = btn.innerHTML; btn.innerHTML = icon("shield"); setTimeout(function () { btn.innerHTML = old; }, 900); }
+  };
+  if (navigator.clipboard && navigator.clipboard.writeText) {
+    navigator.clipboard.writeText(text).then(function () { toast("ok", "已复制", shortHash(text)); done(); },
+      function () { fallbackCopy(text); done(); });
+  } else { fallbackCopy(text); done(); }
+}
+function fallbackCopy(text) {
+  var ta = document.createElement("textarea");
+  ta.value = text; ta.style.position = "fixed"; ta.style.opacity = "0";
+  document.body.appendChild(ta); ta.select();
+  try { document.execCommand("copy"); } catch (e) { /* 忽略 */ }
+  document.body.removeChild(ta);
+}
+function copyBtn(text) {
+  return '<button class="copy" type="button" data-copy="' + esc(text) + '" title="复制" aria-label="复制">' + icon("audit") + "</button>";
+}
+
+function emptyState(title, desc, action) {
+  return '<div class="empty">' + icon("inbox") + "<strong>" + esc(title) + "</strong>" +
+    (desc ? "<p>" + esc(desc) + "</p>" : "") + (action || "") + "</div>";
+}
+function skeletonCard() {
+  return '<div class="card"><div class="card-body">' +
+    '<div class="skeleton sk-line" style="width:34%"></div>' +
+    '<div class="skeleton sk-line" style="width:88%"></div>' +
+    '<div class="skeleton sk-line" style="width:76%"></div>' +
+    '<div class="skeleton sk-line" style="width:81%"></div></div></div>';
+}
+
+/* ---------- 路由与主题 ---------- */
+function go(view, skipHistory) {
+  if (!PAGES[view]) view = "dash";
+  if (drawerOpen()) closeDrawer();
+  S.view = view;
+  Object.keys(PAGES).forEach(function (v) {
+    var sec = $("v-" + v);
+    if (sec) sec.classList.toggle("on", v === view);
+  });
+  Array.prototype.forEach.call(document.querySelectorAll(".nav-item"), function (b) {
+    b.classList.toggle("on", b.getAttribute("data-tab") === view);
+    if (b.getAttribute("data-tab") === view) b.setAttribute("aria-current", "page");
+    else b.removeAttribute("aria-current");
+  });
+  $("page-title").textContent = PAGES[view][0];
+  $("page-desc").textContent = PAGES[view][1];
+  document.querySelector(".app").classList.remove("nav-open");
+  if (!skipHistory) {
+    try { history.replaceState(null, "", "#/" + view); } catch (e) { /* 忽略 */ }
   }
-  document.getElementById('v-runs').innerHTML=h;
+  window.scrollTo({ top: 0, behavior: "instant" in window ? "instant" : "auto" });
+  renderView(view);
+  if (view === "config" && !S.plan) loadConfig();
 }
 
-function renderConfig(){
-  var p=state.plan; if(!p) return;
-  var h='<div class="panel"><h2>配置校验 <span class="badge '+(p.ok?'ok':'err')+'">'+(p.ok?'全部通过':'存在问题')+'</span></h2>';
-  h += '<div class="row">'+(!readonly()?'<button class="act" onclick="postSimple(\'config/reload\',\'重载配置\')">重载配置</button>':'')+'</div>';
-  h += '<table><thead><tr><th>类别</th><th>名称</th><th>结果</th></tr></thead><tbody>';
-  p.items.forEach(function(x){
-    h += '<tr><td>'+esc(x.kind)+'</td><td>'+esc(x.name)+'</td><td>'+(x.errors.length?'<span class="badge err">'+esc(x.errors.join('; '))+'</span>':'<span class="badge ok">通过</span>')+'</td></tr>';
-  });
-  h += '</tbody></table></div>';
-  h += '<div class="panel"><h2>配置文件</h2><table><thead><tr><th>路径</th><th>大小</th></tr></thead><tbody>';
-  (state.configFiles||[]).forEach(function(f){ h += '<tr><td>'+esc(f.path)+'</td><td>'+Math.round(f.size)+'</td></tr>'; });
-  h += '</tbody></table></div>';
-  h += '<div class="panel"><h2>元规则模板</h2><div class="kv">';
-  h += '<span class="k">规则版本</span><span>'+esc((state.rules||{}).rule_version||'-')+'</span>';
-  h += '<span class="k">强制脚本入口</span><span>'+esc(((state.rules||{}).required_script_entrypoints||[]).join(', '))+'</span>';
-  h += '<span class="k">任务状态</span><span>'+esc((((state.rules||{}).task_state_machine||{}).states||[]).join(' → '))+'</span>';
-  h += '<span class="k">回传状态枚举</span><span>'+esc((((state.rules||{}).script_result_schema||{}).status_enum||[]).join(', '))+'</span>';
-  h += '</div></div>';
-  h += '<div class="panel"><h2>类型模板</h2><table><thead><tr><th>类型</th><th>档格式</th><th>哈希</th><th>验签</th><th>脚本入口</th></tr></thead><tbody>';
-  (state.types||[]).forEach(function(t){
-    h += '<tr><td>'+esc(t.type_id)+'</td><td>'+esc(t.artifact_format)+'</td><td>'+esc(t.hash_algorithm)+'</td><td>'+esc((t.verification||{}).method||'hash')+'</td><td>'+esc((t.script_entrypoints||[]).join(', '))+'</td></tr>';
-  });
-  document.getElementById('v-config').innerHTML = h+'</tbody></table></div>';
+function renderView(view) {
+  if (view === "dash") renderDash();
+  else if (view === "instances") renderInstances();
+  else if (view === "archives") renderArchives();
+  else if (view === "runs") renderRuns();
+  else if (view === "audit") renderAudit();
+  else if (view === "config") renderConfig();
+  else if (view === "ops") renderOps();
+  else if (view === "system") renderSystem();
+  else if (view === "bundle") renderBundle();
+  else if (view === "simulation") renderSimulation();
 }
-function renderOps(){
-  var o=state.ops; if(!o) return;
-  var h='<div class="panel"><h2>调度与锁</h2><div class="kv">';
-  h += '<span class="k">级联视图</span><span>'+badge(o.view_status||'UNKNOWN')+'</span>';
-  h += '<span class="k">实例锁</span><span>'+esc(JSON.stringify(o.locks||{}))+'</span>';
-  h += '<span class="k">子节点</span><span>'+esc(JSON.stringify(o.child_views||{}))+'</span>';
-  h += '</div>';
-  var dl=Object.keys(o.dispatchable||{});
-  h += '<div class="sub" style="margin-top:10px">可调度切换单：'+(dl.length?dl.map(function(r){return esc(r)+' ('+o.dispatchable[r].length+')'}).join('　'):'无')+'</div>';
-  h += '<div class="row" style="margin-top:12px">'+(!readonly()?'<button class="act" onclick="postSimple(\'tick\',\'超时扫描\')">超时扫描</button><button class="act" onclick="postSimple(\'cascade-report\',\'级联上报\')">级联上报</button>':'')+'</div></div>';
-  h += '<div class="panel"><h2>任务租约</h2>';
-  var ls=o.leases||[];
-  h += ls.length ? '<table><thead><tr><th>任务</th><th>持有者</th><th>到期</th></tr></thead><tbody>'+ls.map(function(x){return '<tr><td>'+esc(x.task_id)+'</td><td>'+esc(x.owner)+'</td><td>'+Math.round(x.until)+'</td></tr>'}).join('')+'</tbody></table>' : '<div class="sub">无活动租约</div>';
-  document.getElementById('v-ops').innerHTML = h+'</div>';
+
+function setTheme(theme) {
+  S.theme = theme === "light" ? "light" : "dark";
+  document.documentElement.setAttribute("data-theme", S.theme);
+  localStorage.setItem("ota.theme", S.theme);
+  var btn = $("btn-theme");
+  btn.innerHTML = S.theme === "dark"
+    ? '<svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="4"/><path d="M12 2v2M12 20v2M4.9 4.9l1.4 1.4M17.7 17.7l1.4 1.4M2 12h2M20 12h2M4.9 19.1l1.4-1.4M17.7 6.3l1.4-1.4"/></svg>'
+    : '<svg viewBox="0 0 24 24"><path d="M21 12.8A9 9 0 1 1 11.2 3a7 7 0 0 0 9.8 9.8z"/></svg>';
+  btn.title = S.theme === "dark" ? "切换浅色" : "切换深色";
 }
-function renderSystem(){
-  var c=state.capabilities; if(!c) return;
-  var h='<div class="cards">';
-  h += '<div class="metric"><div class="k">错误码</div><div class="v">'+Math.round(c.error_codes.length)+'</div></div>';
-  h += '<div class="metric"><div class="k">传输</div><div style="font-size:13px;font-weight:500;margin-top:8px">'+esc(c.transport)+'</div></div>';
-  h += '<div class="metric"><div class="k">通知</div><div style="font-size:13px;font-weight:500;margin-top:8px">'+esc(c.notifier)+'</div></div>';
-  h += '<div class="metric"><div class="k">审计链</div><div style="font-size:13px;font-weight:500;margin-top:8px">'+(c.audit_chain?'有效':'异常')+'</div></div>';
-  h += '</div><div class="panel"><h2>能力状态</h2><div class="kv">';
-  h += '<span class="k">执行器</span><span>'+(c.executor?'已启用':'未启用')+'</span>';
-  h += '<span class="k">守护循环</span><span>'+(c.daemon?'已接入':'未接入')+'</span>';
-  h += '<span class="k">插件</span><span>'+esc((c.plugins||[]).join(', ')||'无')+'</span>';
-  h += '</div></div>';
-  h += '<div class="panel"><h2>错误码目录</h2><table><thead><tr><th>码</th><th>级别</th><th>可重试</th><th>说明</th></tr></thead><tbody>';
-  c.error_codes.forEach(function(e){ h += '<tr><td>'+esc(e.code)+'</td><td>'+badge(e.severity)+'</td><td>'+(e.retryable?'是':'否')+'</td><td>'+esc(e.description)+'</td></tr>'; });
-  h += '</tbody></table></div>';
-  h += '<div class="panel"><h2>审计导出与导入</h2><div class="row">';
-  h += '<input id="audit-since" placeholder="起始索引" value="0">';
-  h += '<button class="act" onclick="exportAudit()">导出到文本框</button>';
-  h += '<textarea id="audit-json" rows="4" style="width:100%;margin-top:8px;font-family:var(--font-mono);font-size:11px" placeholder="粘贴批次 JSON 后导入"></textarea>';
-  if(!readonly()) h += '<button class="act" onclick="importAudit()">导入批次</button>';
-  document.getElementById('v-system').innerHTML = h+'</div></div>';
-}
-function renderBundle(){
-  var h='<div class="panel"><h2>实例迁移包</h2>';
-  h += '<div class="sub">打包定义（配置/模板/脚本），不打包现场状态（切换单/锁/审计/成员快照）。</div>';
-  if(!readonly()){
-    h += '<div class="row" style="margin-top:12px"><input id="b-inst" placeholder="实例 ID" value="inst-robot-mcu-v2">';
-    h += '<input id="b-out" placeholder="包的绝对路径，如 /var/lib/ota/bundle.tar.gz" value="">';
-    h += '<input id="b-scripts" placeholder="脚本根目录" value="scripts">';
-    h += '</div><div class="row"><label class="sub"><input id="b-arc" type="checkbox"> 带版本档</label>';
-    h += '<label class="sub"><input id="b-mem" type="checkbox"> 带成员快照</label>';
-    h += '<button class="act" onclick="bundleCreate()">创建包</button></div>';
+
+/* ---------- 数据刷新 ---------- */
+async function refresh(opts) {
+  opts = opts || {};
+  if (S.busy) return;
+  S.busy = true;
+  if (!opts.silent && !S.overview && S.view === "dash") {
+    $("v-dash").innerHTML = '<div class="kpi-grid">' + skeletonCard() + "</div>" + skeletonCard();
   }
-  h += '<div class="row" style="margin-top:12px"><input id="b-path" placeholder="包路径" value="">';
-  h += '<button class="act" onclick="bundleInspect(false)">查看</button>';
-  h += '<button class="act" onclick="bundleInspect(true)">校验</button>';
-  if(!readonly()) h += '<button class="act" onclick="bundleImport()">导入</button>';
-  h += '</div><div id="b-result" class="sub" style="margin-top:12px;white-space:pre-wrap"></div>';
-  document.getElementById('v-bundle').innerHTML=h+'</div>';
+  try {
+    var jobs = [
+      api("meta"), api("overview"), api("instances"), api("archives"), api("runs"),
+      api("audit?last=200"), api("operations"), api("capabilities"),
+      api("simulation/catalog")
+    ];
+    var cfgJobs = (S.view === "config" || !S.plan) ? [api("config/plan"), api("config/files"),
+      api("config/rules"), api("config/types"), api("config/manifests")] : [];
+    var res = await Promise.all(jobs.concat(cfgJobs));
+    S.meta = res[0]; S.overview = res[1]; S.instances = res[2]; S.archives = res[3];
+    S.runs = res[4]; S.audit = res[5]; S.auditRecent = res[5];
+    S.ops = res[6]; S.caps = res[7]; S.catalog = res[8];
+    if (cfgJobs.length) {
+      S.plan = res[9]; S.files = res[10]; S.rules = res[11]; S.types = res[12]; S.manifests = res[13];
+    }
+    syncChrome();
+    if (!(opts.silent && isEditing())) renderView(S.view);
+    if (drawerOpen() && S.current) openRun(S.current.run_id, true).catch(function () {});
+    if (!opts.silent) toast("ok", "已刷新", "数据同步于 " + fmtTime(new Date().toISOString()));
+  } catch (e) {
+    toast("err", "加载失败", e.message);
+    $("health-dot").className = "dot bad";
+    $("node-meta").textContent = "连接失败";
+  } finally {
+    S.busy = false;
+  }
 }
-async function bundleCreate(){
-  try{
-    var out=document.getElementById('b-out').value.trim();
-    if(!out) throw new Error('请填写包的绝对路径');
-    var r=await api('bundle/create',{
-      instance_id:document.getElementById('b-inst').value.trim(),
-      output:out,
-      scripts_root:document.getElementById('b-scripts').value.trim(),
-      with_archives:document.getElementById('b-arc').checked,
-      with_members:document.getElementById('b-mem').checked,
-      operator:'web'});
-    msg('已创建 '+r.files+' 个文件的迁移包 · '+r.bundle_hash.slice(0,16),'good');
-    document.getElementById('b-path').value=r.bundle;
-    document.getElementById('b-result').textContent=JSON.stringify({files:r.files,hash:r.bundle_hash,instance:r.instance_id},null,2);
-  }catch(e){ msg('创建失败：'+e.message,'bad'); }
-}
-async function bundleInspect(verify){
-  try{
-    var p=document.getElementById('b-path').value.trim();
-    var r=await api('bundle/inspect?path='+encodeURIComponent(p)+(verify?'&verify=1':''));
-    document.getElementById('b-result').textContent=JSON.stringify({
-      instance:r.instance_id,version:r.bundle_version,files:r.files,
-      valid:r.valid,problems:r.problems},null,2);
-    msg(verify?(r.valid?'校验通过':'校验失败'):'已读取包信息',r.valid?'good':'bad');
-  }catch(e){ msg('读取失败：'+e.message,'bad'); }
-}
-async function bundleImport(){
-  try{
-    var p=document.getElementById('b-path').value.trim();
-    var r=await api('bundle/import',{path:p,scripts_root:'scripts',operator:'web'});
-    msg('已导入实例 '+r.instance_id+' · 脚本 '+r.scripts_copied.length+' 个','good');
-    document.getElementById('b-result').textContent=JSON.stringify(r,null,2);
-  }catch(e){ msg('导入失败：'+e.message,'bad'); }
-}
-function renderAudit(){
-  var a=state.audit; if(!a) return;
-  var h='<div class="panel"><h2>审计链 · '+(a.chain_valid?'<span class="badge ok">有效</span>':'<span class="badge err">异常</span>')+' · 共 '+Math.round(a.total)+' 条</h2>';
-  h += '<table><thead><tr><th>ID</th><th>类型</th><th>操作者</th><th>时间</th><th>负载</th><th>哈希</th></tr></thead><tbody>';
-  a.events.slice().reverse().forEach(function(e){
-    h += '<tr><td>'+esc(e.event_id)+'</td><td>'+esc(e.event_type)+'</td><td>'+esc(e.actor)+'</td><td>'+esc(e.timestamp)+'</td><td title="'+esc(JSON.stringify(e.payload))+'">'+esc(JSON.stringify(e.payload))+'</td><td>'+esc(e.hash)+'</td></tr>';
+
+function syncChrome() {
+  var m = S.meta || {}, o = S.overview || {};
+  $("health-dot").className = "dot " + (m.status === "ok" ? "ok" : "bad");
+  $("node-name").textContent = m.node || ("L" + (m.level || 1));
+  $("node-meta").textContent = "级别 L" + (m.level || 1) + " · " + (m.writable ? "可写" : "只读");
+  var pill = $("mode-pill");
+  pill.textContent = m.writable ? "可写" : "只读";
+  pill.className = "pill " + (m.writable ? "writable" : "readonly");
+  $("brand-sub").textContent = "管理编排层 · v" + (m.version || "2.7");
+  var counts = { instances: S.instances.length, runs: S.runs.filter(function (r) { return !r.closed; }).length,
+                 audit: (S.auditRecent && S.auditRecent.total) || 0 };
+  Array.prototype.forEach.call(document.querySelectorAll(".nav-item"), function (b) {
+    var k = b.getAttribute("data-tab");
+    var span = b.querySelector(".count");
+    if (!span) { span = document.createElement("span"); span.className = "count"; b.appendChild(span); }
+    span.textContent = counts[k] == null ? "" : counts[k];
   });
-  document.getElementById('v-audit').innerHTML=h+'</tbody></table></div>';
-}
-function renderAll(){ renderDash(); renderInstances(); renderArchives(); renderRuns(); renderAudit(); renderConfig(); renderOps(); renderSystem(); renderBundle(); renderSimulation(); }
-function readonly(){ return document.getElementById('readonly').checked; }
-async function refresh(){
-  try{
-    msg('加载中…');
-    var [o,i,a,r,au,plan,files,rules,types,ops,cap,sims] = await Promise.all([
-      api('overview'),api('instances'),api('archives'),api('runs'),api('audit'),
-      api('config/plan'),api('config/files'),api('config/rules'),api('config/types'),
-      api('operations'),api('capabilities'),api('simulation/catalog')]);
-    state.overview=o; state.instances=i; state.archives=a; state.runs=r; state.audit=au;
-    state.plan=plan; state.configFiles=files; state.rules=rules; state.types=types;
-    state.ops=ops; state.capabilities=cap; catalog=sims;
-    if(state.current){ var c=await api('runs/'+encodeURIComponent(state.current.run_id)).catch(function(){return null}); if(c) state.current=c; }
-    document.getElementById('subtitle').textContent = 'level '+o.view_status+' · '+i.length+' 个实例 · '+(au.chain_valid?'审计链有效':'审计链异常');
-    renderAll(); msg('');
-  }catch(e){ msg('加载失败：'+e.message,'bad'); }
-}
-async function detail(id){
-  try{ state.current=await api('runs/'+encodeURIComponent(id)); tab('runs'); renderRuns(); }
-  catch(e){ msg(e.message,'bad'); }
-}
-async function createRun(instId){
-  try{
-    var v=document.getElementById('ver-'+instId).value.trim();
-    var op=document.getElementById('op-'+instId).value.trim();
-    var r=await api('runs',{instance_id:instId,target_version:v,operator:op});
-    msg('切换单 '+r.run_id+' 已创建','good'); state.current=r; await refresh(); tab('runs');
-  }catch(e){ msg('建单失败：'+e.message,'bad'); }
-}
-async function actRun(id,action){
-  try{
-    var r=await api('runs/'+encodeURIComponent(id)+'/'+action,{operator:'web'});
-    msg((Array.isArray(r)?'执行 '+r.length+' 项':'操作成功')+' · '+id,'good');
-    await refresh();
-  }catch(e){ msg('操作失败：'+e.message,'bad'); }
-}
-refresh();
-setInterval(refresh, 15000);
-
-async function postSimple(path, label){
-  try{ await api(path,{operator:'web'}); msg(label+' 完成','good'); await refresh(); }
-  catch(e){ msg(label+'失败：'+e.message,'bad'); }
-}
-async function exportAudit(){
-  try{
-    var since=document.getElementById('audit-since').value.trim()||'0';
-    var b=await api('audit/batch?since='+encodeURIComponent(since));
-    document.getElementById('audit-json').value=JSON.stringify(b);
-    msg('已导出 '+b.count+' 条事件','good');
-  }catch(e){ msg('导出失败：'+e.message,'bad'); }
-}
-async function importAudit(){
-  try{
-    var raw=document.getElementById('audit-json').value.trim();
-    var r=await api('audit/import',{batch:JSON.parse(raw)});
-    msg(r.message,r.accepted?'good':'bad'); await refresh();
-  }catch(e){ msg('导入失败：'+e.message,'bad'); }
 }
 
-async function resolveVersion(){
-  try{
-    var vs=document.getElementById('res-vs').value.trim();
-    var p=document.getElementById('res-policy').value;
-    var v=document.getElementById('res-ver').value.trim();
-    var a=await api('versions/resolve?version_set='+encodeURIComponent(vs)+'&policy='+p+'&version='+encodeURIComponent(v));
-    document.getElementById('res-result').textContent = a ? (a.version_set_id+' '+a.version+' · '+a.manifest_hash+' · 安全版本 '+a.security_version) : '未找到匹配版本';
-  }catch(e){ msg('解析失败：'+e.message,'bad'); }
-}
-async function publishVersion(){
-  try{
-    var f=document.getElementById('pub-file').value.trim();
-    var a=await api('versions/publish',{path:f});
-    msg('已发布 '+a.version_set_id+' '+a.version,'good'); await refresh();
-  }catch(e){ msg('发布失败：'+e.message,'bad'); }
-}
-async function gcVersions(){
-  try{
-    var vs=document.getElementById('gc-vs').value.trim();
-    var retain=parseInt(document.getElementById('gc-retain').value,10)||5;
-    var protect=document.getElementById('gc-protect').value.split(',').map(function(x){return x.trim()}).filter(Boolean);
-    var r=await api('versions/gc',{version_set:vs,retain:retain,protect:protect});
-    msg('已回收 '+r.removed.length+' 个版本：'+(r.removed.join(', ')||'无'),'good'); await refresh();
-  }catch(e){ msg('回收失败：'+e.message,'bad'); }
+/* ---------- 仪表盘 ---------- */
+function kpi(label, value, foot, iconName, cls, text) {
+  return '<div class="kpi ' + (cls || "") + (text ? " text" : "") + '"><div class="kpi-label">' + icon(iconName) + esc(label) +
+    '</div><div class="kpi-value">' + esc(value) + '</div><div class="kpi-foot">' + esc(foot) + "</div></div>";
 }
 
+function renderDash() {
+  var o = S.overview || {};
+  var locked = S.instances.filter(function (i) { return i.locked_by; }).length;
+  var members = S.instances.reduce(function (n, i) {
+    return n + ((i.device_selector && i.device_selector.member_snapshot) || []).length;
+  }, 0);
+  var active = S.runs.filter(function (r) { return !r.closed; });
+  var h = '<div class="kpi-grid">' +
+    kpi("OTA 实例", o.instances || 0, "锁定 " + locked + " · 成员 " + members + " 台", "box", "accent") +
+    kpi("版本档", o.archives || 0, "不可变发布", "layers", "") +
+    kpi("切换单", o.runs || 0, "在途 " + active.length + " · 已关闭 " + ((o.runs || 0) - active.length), "refresh", "warn") +
+    kpi("审计事件", o.audit_events || 0, o.chain_valid ? "哈希链有效" : "哈希链异常", "audit", o.chain_valid ? "ok" : "danger") +
+    "</div>";
 
-function renderSimulation(){
-  var h='<div class="panel"><h2>模拟控制台</h2><div class="sub">脚本由业务实现，模拟即交付形态。选择场景运行，结果来自确定性虚拟时钟与生产执行器。</div>';
-  h += '<div class="row" style="margin-top:12px"><select id="sim-scene" style="min-width:280px">';
-  catalog.forEach(function(c){ h += '<option value="'+esc(c.name)+'">'+esc(c.name)+' · '+esc(c.description)+'</option>'; });
-  h += '</select><button class="act" onclick="runSimulation()">运行场景</button></div>';
-  h += '<div id="sim-result" class="sub" style="margin-top:12px;white-space:pre-wrap;font-family:var(--font-mono);font-size:12px">选择场景后点击运行</div></div>';
-  document.getElementById('v-simulation').innerHTML=h;
+  h += '<div class="card"><div class="card-head"><h2>最近切换单</h2>' +
+    '<span class="sub">按创建时间倒序</span><div class="card-actions">' +
+    '<button class="btn btn-sm btn-ghost" data-tab="runs" data-action="go">查看全部</button></div></div>' +
+    '<div class="card-body tight">' + runTable(o.recent_runs || [], false) + "</div></div>";
+
+  h += '<div class="grid-2">';
+  h += '<div class="card"><div class="card-head"><h2>最近审计</h2><span class="sub">本地 WAL · 哈希链</span>' +
+    '<div class="card-actions"><button class="btn btn-sm btn-ghost" data-tab="audit" data-action="go">审计视图</button></div></div>' +
+    '<div class="card-body">' + auditTimeline(8) + "</div></div>";
+  h += '<div class="stack">' + healthCard(o) + quickCard() + "</div>";
+  h += "</div>";
+  $("v-dash").innerHTML = h;
 }
-async function runSimulation(){
-  try{
-    var name=document.getElementById('sim-scene').value;
-    msg('正在运行 '+name+'…');
-    var r=await api('simulation/run',{scenario:name});
-    document.getElementById('sim-result').textContent=
-      '场景: '+r.scenario+'\n耗时: '+r.elapsed_sec+'s\n预期断言: '+r.expected_assertions+'\n\n'+
-      JSON.stringify(r.data,null,2);
-    msg('模拟完成：'+name,'good');
-  }catch(e){ msg('模拟失败：'+e.message,'bad'); }
+
+function quickCard() {
+  return '<div class="card"><div class="card-head"><h2>快捷操作</h2></div><div class="card-body">' +
+    '<div class="detail-row"><span class="label">实例</span><span class="value muted">创建实例、锁定检查与建单</span>' +
+    '<button class="btn btn-sm" data-action="new-instance"' + (writable() ? "" : " disabled") + '>新建实例</button></div>' +
+    '<div class="detail-row"><span class="label">切换单</span><span class="value muted">灰度、审批与执行</span>' +
+    '<button class="btn btn-sm" data-tab="runs" data-action="go">打开</button></div>' +
+    '<div class="detail-row"><span class="label">配置校验</span><span class="value muted">规则 / 模板 / 版本档一致性</span>' +
+    '<button class="btn btn-sm" data-action="reload-config"' + (writable() ? "" : " disabled") + '>重载配置</button></div>' +
+    '<div class="detail-row"><span class="label">模拟验证</span><span class="value muted">' + S.catalog.length + ' 个确定性场景</span>' +
+    '<button class="btn btn-sm" data-tab="simulation" data-action="go">运行</button></div>' +
+    "</div></div>";
 }
+
+function healthCard(o) {
+  var m = S.meta || {};
+  var kids = Object.keys(o.child_views || {});
+  var stale = (S.ops && S.ops.child_views) || {};
+  var h = '<div class="card"><div class="card-head"><h2>运行健康</h2><div class="card-actions">' +
+    '<button class="btn btn-sm btn-ghost" data-tab="ops" data-action="go">监控</button></div></div><div class="card-body">';
+  h += '<dl class="kv-grid">' +
+    "<dt>级联视图</dt><dd>" + badge(o.view_status || "UNKNOWN") + "</dd>" +
+    "<dt>审计链</dt><dd>" + (o.chain_valid ? badge("SUCCESS", "有效") : badge("FAILED", "异常")) + "</dd>" +
+    "<dt>节点</dt><dd>" + esc(m.node || "—") + " · 级别 " + esc(m.level == null ? "—" : m.level) + "</dd>" +
+    "<dt>写模式</dt><dd>" + (m.writable ? badge("RUNNING", "可写") : badge("PENDING", "只读")) + "</dd>" +
+    "<dt>执行器</dt><dd>" + ((S.caps || {}).executor ? "已启用" : "未启用（仅编排）") + "</dd>" +
+    "</dl>";
+  if (kids.length) {
+    h += '<div class="section-title" style="margin-top:16px">子节点视图</div><div class="chip-row">';
+    kids.forEach(function (k) {
+      var meta = stale[k] || {};
+      h += '<span class="chip">' + esc(k) + " " + badge(o.child_views[k]) +
+        (meta.stale ? ' <span class="badge err">过期</span>' : "") + "</span>";
+    });
+    h += "</div>";
+  } else {
+    h += '<p class="faint" style="font-size:11.5px;margin-top:14px">暂无子节点上报；最底层节点可只管理本机实例。</p>';
+  }
+  h += "</div></div>";
+  return h;
+}
+
+function auditTimeline(limit) {
+  var evs = (S.auditRecent && S.auditRecent.events) || [];
+  if (!evs.length) return emptyState("暂无审计事件", "任何写操作都会形成哈希链事件。");
+  var list = evs.slice(-limit).reverse();
+  var h = '<div class="timeline">';
+  list.forEach(function (e) {
+    var p = e.payload || {};
+    var kind = /fail|reject|abort|drop|stale|error/i.test(e.event_type) ? "err"
+      : /success|approved|advanced|ok/i.test(e.event_type) ? "ok"
+      : /wait|retry|alert|timeout|degraded/i.test(e.event_type) ? "warn" : "info";
+    var detail = p.run_id ? "切换单 " + shortId(p.run_id) : (p.instance_id || p.task_id || "");
+    var extra = p.error_code || p.reason || p.status || "";
+    h += '<div class="tl-item ' + kind + '"><div class="tl-head"><strong>' +
+      esc(eventLabel(e.event_type)) + "</strong><span class=\"tl-time\">" + esc(fmtTime(e.timestamp)) +
+      "</span></div><div class=\"tl-body\">" + esc(e.actor) +
+      (detail ? " · " + esc(detail) : "") + (extra ? " · " + esc(extra) : "") + "</div></div>";
+  });
+  return h + "</div>";
+}
+
+/* ---------- 切换单表格 ---------- */
+function runTable(runs, compact) {
+  if (!runs || !runs.length) {
+    return '<div class="table-empty">暂无切换单' + (writable() ? "，可在实例页创建。" : "。") + "</div>";
+  }
+  var h = '<div class="table-wrap"><table class="run-table"><thead><tr><th>切换单</th><th>实例</th><th>版本</th>' +
+    (compact ? "" : "<th>灰度</th>") + "<th>进度</th><th>状态</th><th>审批</th>" +
+    (compact ? "" : "<th>创建时间</th>") + '<th class="num">操作</th></tr></thead><tbody>';
+  runs.forEach(function (r) {
+    var s = r.summary || {};
+    var done = (s.success || 0) + (s.rejected || 0) + (s.wait_confirm || 0) + (s.cancelled || 0);
+    var total = s.total || 0;
+    var pct = total ? Math.round(done / total * 100) : 0;
+    var pc = r.status === "SUCCESS" ? "ok" : (r.status === "DEGRADED" || r.status === "ABORTED" ? "err" : "");
+    var ro = r.rollout || {};
+    h += '<tr class="clickable" data-open-run="' + esc(r.run_id) + '">' +
+      '<td class="nowrap"><span class="mono">' + esc(shortId(r.run_id)) + "</span>" +
+      (r.kind === "rollback" ? ' <span class="badge purple plain">回退</span>' : "") + "</td>" +
+      '<td class="nowrap">' + esc(r.instance_id) + "</td>" +
+      "<td class=\"nowrap\">" + esc(r.from_version) + ' <span class="faint">→</span> ' + esc(r.target_version) + "</td>" +
+      (compact ? "" : '<td class="nowrap">' + esc((ro.mode || "all") + (s.waves ? " · " + s.waves : "")) + "</td>") +
+      '<td><div class="progress-row"><div class="progress ' + pc + '"><i style="width:' + pct + '%"></i></div>' +
+      "<span>" + pct + "%</span></div></td>" +
+      '<td class="nowrap">' + badge(r.status) + (r.closed ? "" : ' <span class="badge info plain">在途</span>') + "</td>" +
+      '<td class="nowrap">' + badge(r.approval_state) + "</td>" +
+      (compact ? "" : '<td class="nowrap"><span title="' + esc(fmtTime(r.created_at)) + '">' +
+        esc(relTime(r.created_at)) + "</span></td>") +
+      '<td class="num"><div class="row-actions">' +
+      '<button class="btn btn-sm" data-open-run="' + esc(r.run_id) + '">详情</button>' +
+      "</div></td></tr>";
+  });
+  return h + "</tbody></table></div>";
+}
+
+function detail(id) { return openRun(id); }
+
+async function openRun(id, silent) {
+  try {
+    var r = await api("runs/" + encodeURIComponent(id));
+    S.current = r;
+    var tl = null;
+    try { tl = await api("runs/" + encodeURIComponent(id) + "/timeline"); } catch (e) { tl = null; }
+    S.timeline = tl;
+    renderRunDrawer(r, tl);
+  } catch (e) {
+    if (!silent) toast("err", "打开切换单失败", e.message);
+  }
+}
+
+function renderRunDrawer(r, tl) {
+  var s = r.summary || {};
+  var body = '<div class="drawer-section"><h3>概览</h3><dl class="kv-grid">' +
+    "<dt>实例</dt><dd>" + esc(r.instance_id) + "</dd>" +
+    "<dt>操作者</dt><dd>" + esc(r.operator) + "</dd>" +
+    "<dt>方向 / 类型</dt><dd>" + esc(r.direction) + " · " + esc(r.kind) + "</dd>" +
+    "<dt>版本</dt><dd>" + esc(r.from_version) + " → " + esc(r.target_version) + "</dd>" +
+    "<dt>目标哈希</dt><dd><span class=\"hash\">" + esc(r.target_hash) + "</span>" + copyBtn(r.target_hash || "") + "</dd>" +
+    "<dt>状态</dt><dd>" + badge(r.status) + " · " + (r.closed ? "已关闭" : "在途") + "</dd>" +
+    "<dt>审批</dt><dd>" + badge(r.approval_state) + " · 级别 " + esc(r.approval_level || 0) +
+    (r.approver ? " · " + esc(r.approver) : "") + "</dd>" +
+    "<dt>灰度</dt><dd>" + esc((r.rollout || {}).mode || "all") +
+    " · 波次 " + esc(s.waves || "—") + " · 中止阈值 " + esc((r.rollout || {}).abort_threshold) + "</dd>" +
+    "<dt>创建时间</dt><dd>" + esc(fmtTime(r.created_at)) + "（" + esc(relTime(r.created_at)) + "）</dd>" +
+    (r.rollback_of ? "<dt>回退来源</dt><dd>" + esc(r.rollback_of) + "</dd>" : "") +
+    "</dl></div>";
+
+  body += '<div class="drawer-section"><h3>任务进度</h3><div class="progress-row" style="margin-bottom:10px">' +
+    '<div class="progress ' + (r.status === "SUCCESS" ? "ok" : (r.status === "DEGRADED" ? "err" : "")) +
+    '"><i style="width:' + (s.total ? Math.round((s.success || 0) / s.total * 100) : 0) + '%"></i></div>' +
+    "<span>" + esc((s.success || 0) + "/" + (s.total || 0)) + "</span></div>" +
+    '<div class="wave-strip">' + waveStrip(r) + "</div></div>";
+
+  body += '<div class="drawer-section"><h3>设备任务</h3><div class="table-wrap"><table><thead><tr>' +
+    "<th>设备 / 任务</th><th>状态</th><th>阶段</th><th>进度</th><th>尝试</th><th>错误码</th><th>租约</th>" +
+    "</tr></thead><tbody>";
+  (r.tasks || []).forEach(function (t) {
+    var p = t.state === "SUCCESS" ? 100 : (t.progress >= 0 ? Math.round(t.progress) : 0);
+    var pc = t.state === "SUCCESS" ? "ok" : (t.state === "FAILED" || t.state === "REJECTED" ? "err"
+      : (t.state === "WAIT_CONFIRM" || t.state === "RETRYING" ? "warn" : ""));
+    body += "<tr><td><strong>" + esc(t.device_id) + "</strong><div class=\"sub mono\">" + esc(shortId(t.task_id)) + "</div></td>" +
+      "<td>" + badge(t.state) + "</td><td>" + esc(t.stage || "—") + "</td>" +
+      '<td><div class="progress-row"><div class="progress ' + pc + '"><i style="width:' + p + '%"></i></div>' +
+      "<span>" + p + "%</span></div></td>" +
+      '<td class="num">' + esc(t.attempts || 0) + "</td><td>" + (t.error_code ? esc(t.error_code) : "—") +
+      "</td><td>" + (t.claimed_by ? esc(t.claimed_by) + '<div class="sub">' + esc(relTime(t.lease_until ? new Date(t.lease_until * 1000).toISOString() : "")) + "</div>" : "—") + "</td></tr>";
+  });
+  body += "</tbody></table></div></div>";
+
+  body += '<div class="drawer-section"><h3>事件时间线</h3>' +
+    (tl && tl.events && tl.events.length ? timelineHtml(tl.events, 30)
+      : '<p class="faint" style="font-size:11.5px">暂无该切换单的时间线事件。</p>') + "</div>";
+
+  var foot = "";
+  if (writable()) {
+    if (r.approval_state === "PENDING") {
+      foot += '<button class="btn btn-primary" data-action="run" data-id="' + esc(r.run_id) + '" data-op="approve">批准</button>';
+      foot += '<button class="btn btn-danger" data-action="run" data-id="' + esc(r.run_id) + '" data-op="reject">拒绝</button>';
+    }
+    if (!r.closed) {
+      foot += '<button class="btn" data-action="run" data-id="' + esc(r.run_id) + '" data-op="execute">执行可调度任务</button>';
+      foot += '<button class="btn btn-danger" data-action="run" data-id="' + esc(r.run_id) + '" data-op="abort">中止</button>';
+    }
+    if (r.closed && (r.status === "DEGRADED" || r.status === "ABORTED")) {
+      foot += '<button class="btn btn-danger" data-action="run" data-id="' + esc(r.run_id) + '" data-op="rollback">人工确认回退</button>';
+    }
+    foot += '<button class="btn btn-ghost" data-action="run" data-id="' + esc(r.run_id) + '" data-op="tick">超时扫描</button>';
+  }
+  foot += '<button class="btn btn-ghost" data-action="close-drawer">关闭</button>';
+  openDrawer("切换单 " + shortId(r.run_id), r.instance_id + " · " + fmtTime(r.created_at), body, foot);
+}
+
+function waveStrip(r) {
+  var tasks = r.tasks || [];
+  var mode = (r.rollout || {}).mode || "all";
+  var batch = (r.rollout || {}).batch_size || 0;
+  var canary = (r.rollout || {}).canary_count || 0;
+  var groups = [];
+  if (mode === "canary") {
+    var c = Math.max(1, canary);
+    groups = [tasks.slice(0, c)];
+    var rest = tasks.slice(c);
+    if (batch > 0) { for (var i = 0; i < rest.length; i += batch) groups.push(rest.slice(i, i + batch)); }
+    else if (rest.length) groups.push(rest);
+  } else if (mode === "staged") {
+    var b = Math.max(1, batch || 1);
+    for (var j = 0; j < tasks.length; j += b) groups.push(tasks.slice(j, j + b));
+  } else if (tasks.length) groups = [tasks];
+  var doneWaves = r.waves_done || 0;
+  var h = "";
+  groups.forEach(function (g, idx) {
+    var allDone = g.every(function (t) { return ["SUCCESS", "FAILED", "REJECTED", "CANCELLED", "WAIT_CONFIRM"].indexOf(t.state) >= 0; });
+    var cls = allDone ? "done" : (idx === doneWaves ? "active" : "");
+    h += '<div class="wave ' + cls + '"><div class="wave-head"><strong>第 ' + (idx + 1) + " 波</strong><span>" +
+      g.length + " 台</span></div><div class=\"wave-bar\">";
+    g.forEach(function (t) {
+      var k = t.state === "SUCCESS" ? "ok" : (t.state === "FAILED" || t.state === "REJECTED" ? "err"
+        : (t.state === "WAIT_CONFIRM" || t.state === "RETRYING" ? "warn" : (t.state === "RUNNING" ? "run" : "")));
+      h += '<i class="' + k + '" title="' + esc(t.device_id + " · " + t.state) + '"></i>';
+    });
+    h += "</div></div>";
+  });
+  return h || '<p class="faint" style="font-size:11.5px">无任务</p>';
+}
+
+function timelineHtml(events, limit) {
+  var list = (events || []).slice(-(limit || 40)).reverse();
+  var h = '<div class="timeline">';
+  list.forEach(function (e) {
+    var p = e.payload || {};
+    var kind = /fail|reject|abort|drop|stale|error/i.test(e.event_type) ? "err"
+      : /success|approved|advanced|unlocked/i.test(e.event_type) ? "ok"
+      : /wait|retry|alert|timeout|degraded/i.test(e.event_type) ? "warn" : "info";
+    h += '<div class="tl-item ' + kind + '"><div class="tl-head"><strong>' + esc(eventLabel(e.event_type)) +
+      '</strong><span class="tl-time">' + esc(fmtTime(e.timestamp)) + "</span></div>" +
+      '<div class="tl-body">' + esc(e.actor) +
+      (p.task_id ? " · " + esc(p.task_id) : "") +
+      (p.error_code ? " · " + esc(p.error_code) : "") +
+      (p.reason ? " · " + esc(p.reason) : "") + "</div></div>";
+  });
+  return h + "</div>";
+}
+
+/* ---------- 实例 ---------- */
+function renderInstances() {
+  var h = '<div class="toolbar">' +
+    '<div class="search"><svg viewBox="0 0 24 24"><circle cx="11" cy="11" r="7"/><path d="M20 20l-3.5-3.5"/></svg>' +
+    '<input id="inst-search" placeholder="搜索实例 / 设备类型 / 成员" value="' + esc(S.filters.inst) + '"></div>' +
+    '<div class="chip-row">' +
+    instChip("all", "全部") + instChip("free", "可用") + instChip("locked", "锁定") + "</div>" +
+    '<div class="grow"></div>' +
+    '<button class="btn" data-action="refresh">' + icon("refresh") + "刷新</button>" +
+    '<button class="btn btn-primary" data-action="new-instance"' + (writable() ? "" : " disabled") + ">" + icon("plus") + "新建实例</button>" +
+    "</div><div id=\"inst-rows\"></div>";
+  $("v-instances").innerHTML = h;
+  var box = $("inst-search");
+  if (box) box.addEventListener("input", function () { S.filters.inst = box.value; renderInstanceRows(); });
+  renderInstanceRows();
+}
+function instChip(key, label) {
+  return '<button class="chip ' + (S.filters.instState === key ? "on" : "") + '" data-action="inst-filter" data-key="' +
+    key + '">' + label + "</button>";
+}
+function renderInstanceRows() {
+  var q = S.filters.inst.toLowerCase();
+  var list = S.instances.filter(function (i) {
+    if (S.filters.instState === "locked" && !i.locked_by) return false;
+    if (S.filters.instState === "free" && i.locked_by) return false;
+    if (!q) return true;
+    var members = ((i.device_selector || {}).member_snapshot || []).join(" ");
+    return (i.instance_id + " " + i.device_type + " " + i.type_id + " " + members).toLowerCase().indexOf(q) >= 0;
+  });
+  if (!list.length) {
+    $("inst-rows").innerHTML = emptyState("没有匹配的实例",
+      S.instances.length ? "调整搜索或筛选条件。" : "实例由配置文件定义；新建或执行配置重载后出现。",
+      writable() ? '<button class="btn btn-primary" data-action="new-instance">新建实例</button>' : "");
+    return;
+  }
+  var h = '<div class="card"><div class="card-body tight"><div class="table-wrap"><table class="inst-table"><thead><tr>' +
+    "<th>实例</th><th>类型模板</th><th>目标版本</th><th>成员</th><th>策略</th><th>状态</th>" +
+    '<th class="num">操作</th></tr></thead><tbody>';
+  list.forEach(function (i) {
+    var members = ((i.device_selector || {}).member_snapshot || []);
+    var st = i.strategy || {};
+    h += '<tr class="clickable" data-open-inst="' + esc(i.instance_id) + '">' +
+      '<td><strong>' + esc(i.instance_id) + "</strong><div class=\"sub mono\">" + esc(i.device_type) + "</div></td>" +
+      "<td>" + esc(i.type_id) + "</td>" +
+      '<td class="nowrap">' + esc(((i.target_version_ptr || {}).version) || "—") +
+      '<div class="sub">' + esc(((i.target_version_ptr || {}).version_set) || "") + "</div></td>" +
+      "<td>" + members.length + ' 台<div class="sub truncate" style="max-width:180px">' + esc(members.slice(0, 3).join(", ")) + (members.length > 3 ? "…" : "") + "</div></td>" +
+      '<td><span class="sub">超时 ' + esc(st.timeout_sec) + "s · 重试 " + esc(st.retry_count) + " · 并发 " +
+      esc(st.concurrency || "∞") + "</span><div class=\"sub\">" + (st.require_approval ? "需审批 L" + esc(st.approval_level || 1) : "免审批") +
+      " · " + esc(st.rollback_mode || "manual_confirm") + "</div></td>" +
+      "<td>" + (i.locked_by ? '<span class="badge warn">锁定</span><div class="sub mono">' + esc(shortId(i.locked_by)) + "</div>" : badge("SUCCESS", "可用")) + "</td>" +
+      '<td class="num"><div class="row-actions">' +
+      '<button class="btn btn-sm" data-action="new-run" data-instance="' + esc(i.instance_id) + '"' + (i.locked_by || !writable() ? " disabled" : "") + ">建单</button>" +
+      '<button class="btn btn-sm btn-ghost" data-action="edit-instance" data-id="' + esc(i.instance_id) + '"' + (i.locked_by || !writable() ? " disabled" : "") + ">编辑</button>" +
+      '<button class="btn btn-sm btn-ghost" data-action="open-inst" data-id="' + esc(i.instance_id) + '">详情</button>' +
+      "</div></td></tr>";
+  });
+  h += "</tbody></table></div></div></div>";
+  $("inst-rows").innerHTML = h;
+}
+
+function openInstance(id) {
+  var i = S.instances.filter(function (x) { return x.instance_id === id; })[0];
+  if (!i) { toast("err", "实例不存在", id); return; }
+  var ptr = i.target_version_ptr || {}, sr = i.script_ref || {}, st = i.strategy || {};
+  var ds = i.device_selector || {};
+  var related = S.runs.filter(function (r) { return r.instance_id === id; }).slice(-5).reverse();
+  var body = '<div class="drawer-section"><h3>定义</h3><dl class="kv-grid">' +
+    "<dt>实例 ID</dt><dd>" + esc(i.instance_id) + copyBtn(i.instance_id) + "</dd>" +
+    "<dt>设备类型</dt><dd>" + esc(i.device_type) + "</dd>" +
+    "<dt>类型模板</dt><dd>" + esc(i.type_id) + " · 规则 " + esc(i.rule_version || "—") + "</dd>" +
+    "<dt>版本集</dt><dd>" + esc(ptr.version_set || "—") + "</dd>" +
+    "<dt>目标版本</dt><dd>" + esc(ptr.version || "—") + "</dd>" +
+    "<dt>工件哈希</dt><dd><span class=\"hash\">" + esc(ptr.artifact_hash || "—") + "</span>" + copyBtn(ptr.artifact_hash || "") + "</dd>" +
+    "<dt>脚本集</dt><dd>" + esc(sr.script_set_id || "—") + " v" + esc(sr.script_version || "—") +
+    '<div class="sub">' + esc(sr.script_dir || sr.source || "运维维护") + "</div></dd>" +
+    "<dt>锁定</dt><dd>" + (i.locked_by ? badge("RUNNING", "锁定于 " + shortId(i.locked_by)) : "未锁定") + "</dd>" +
+    "</dl></div>";
+  body += '<div class="drawer-section"><h3>策略</h3><dl class="kv-grid">' +
+    "<dt>超时 / 重试</dt><dd>" + esc(st.timeout_sec) + " 秒 · " + esc(st.retry_count) + " 次</dd>" +
+    "<dt>并发上限</dt><dd>" + esc(st.concurrency || "不限制") + "</dd>" +
+    "<dt>允许降级</dt><dd>" + (st.allow_downgrade ? "是" : "否") + "</dd>" +
+    "<dt>回退模式</dt><dd>" + esc(st.rollback_mode || "manual_confirm") + "</dd>" +
+    "<dt>默认灰度</dt><dd>" + esc(st.default_rollout_mode || "all") + "</dd>" +
+    "<dt>审批</dt><dd>" + (st.require_approval ? "需要 · 级别 " + esc(st.approval_level || 1) : "不需要") + "</dd>" +
+    "</dl></div>";
+  body += '<div class="drawer-section"><h3>成员（' + ((ds.member_snapshot || []).length) + " 台）</h3>" +
+    (((ds.member_snapshot || []).length) ? '<div class="chip-row">' +
+      ds.member_snapshot.map(function (d) { return '<span class="chip">' + esc(d) + "</span>"; }).join("") + "</div>" +
+      '<p class="faint" style="font-size:11px;margin-top:8px">快照于 ' + esc(ds.captured_at || "—") +
+      "；排除 " + esc((ds.exclude_device_ids || []).join(", ") || "无") + "</p>"
+      : '<p class="faint">成员为空；建单会被拒绝。</p>') + "</div>";
+  body += '<div class="drawer-section"><h3>最近切换单</h3>' +
+    (related.length ? runTable(related, true) : '<p class="faint" style="font-size:11.5px">该实例暂无切换单。</p>') + "</div>";
+  var foot = "";
+  if (writable()) {
+    foot += '<button class="btn btn-primary" data-action="new-run" data-instance="' + esc(id) + '"' +
+      (i.locked_by ? " disabled" : "") + ">创建切换单</button>";
+    foot += '<button class="btn" data-action="edit-instance" data-id="' + esc(id) + '"' + (i.locked_by ? " disabled" : "") + ">编辑配置</button>";
+    foot += '<button class="btn btn-danger" data-action="delete-instance" data-id="' + esc(id) + '"' + (i.locked_by ? " disabled" : "") + ">删除</button>";
+  }
+  foot += '<button class="btn btn-ghost" data-action="close-drawer">关闭</button>';
+  openDrawer("实例 " + id, i.device_type + " · " + (ds.member_snapshot || []).length + " 台设备", body, foot);
+}
+
+var TYPE_FIELDS = {
+  mcu_firmware: "robot-mcu-v2", linux_package: "robot-mcu-v2",
+  device_driver: "robot-mcu-v2", kernel: "robot-mcu-v2"
+};
+function instanceForm(inst) {
+  inst = inst || {};
+  var ds = inst.device_selector || {}, st = inst.strategy || {}, sr = inst.script_ref || {};
+  var editing = !!inst.instance_id;
+  var typeOpts = S.types.map(function (t) {
+    return '<option value="' + esc(t.type_id) + '"' + (t.type_id === inst.type_id ? " selected" : "") + ">" +
+      esc(t.type_id) + " · " + esc(t.artifact_format || "") + "</option>";
+  }).join("");
+  var vsList = {};
+  S.archives.forEach(function (a) { vsList[a.version_set_id] = 1; });
+  var ptr = inst.target_version_ptr || {};
+  var h = '<div class="form-grid">' +
+    '<div class="field"><label>实例 ID</label><input class="input" id="f-id" value="' + esc(inst.instance_id || "") + '"' +
+    (editing ? " readonly" : "") + ' placeholder="inst-robot-mcu-v2"></div>' +
+    '<div class="field"><label>设备类型</label><input class="input" id="f-devtype" value="' + esc(inst.device_type || "robot-mcu-v2") + '" placeholder="robot-mcu-v2"></div>' +
+    '<div class="field"><label>类型模板</label><select class="select" id="f-type">' + (typeOpts || '<option value="mcu_firmware">mcu_firmware</option>') + "</select></div>" +
+    '<div class="field"><label>版本集</label><input class="input" id="f-vs" value="' + esc(ptr.version_set || Object.keys(vsList)[0] || "vs-robot-mcu") + '"></div>' +
+    '<div class="field"><label>初始目标版本</label><input class="input" id="f-ver" value="' + esc(ptr.version || "1.0.0") + '"' +
+    (editing ? " readonly" : "") + '><div class="hint">' + (editing ? "目标版本只能由切换单推进，配置不可覆盖" : "必须已发布，否则建单会被拒绝") + "</div></div>" +
+    '<div class="field"><label>工件哈希</label><input class="input" id="f-hash" value="' + esc(ptr.artifact_hash || "") + '" placeholder="留空取版本档" ' + (editing ? "readonly" : "") + "></div>" +
+    '<div class="field"><label>脚本集 ID</label><input class="input" id="f-scripts" value="' + esc(sr.script_set_id || ("scripts-" + (inst.type_id || "mcu") + "-v2")) + '"></div>' +
+    '<div class="field"><label>脚本版本</label><input class="input" id="f-scriptver" value="' + esc(sr.script_version || "1.0.0") + '"></div>' +
+    '<div class="field full"><label>成员设备（逗号分隔）</label><input class="input" id="f-members" value="' +
+    esc((ds.member_snapshot || []).join(", ")) + '" placeholder="DEV-001, DEV-002"></div>' +
+    '<div class="field full"><label>排除设备（逗号分隔）</label><input class="input" id="f-exclude" value="' +
+    esc((ds.exclude_device_ids || []).join(", ")) + '" placeholder="可选"></div>' +
+    '<div class="field"><label>超时（秒）</label><input class="input" id="f-timeout" type="number" min="1" value="' + esc(st.timeout_sec || 60) + '"></div>' +
+    '<div class="field"><label>重试次数</label><input class="input" id="f-retry" type="number" min="0" value="' + esc(st.retry_count == null ? 1 : st.retry_count) + '"></div>' +
+    '<div class="field"><label>并发上限（0 = 不限）</label><input class="input" id="f-conc" type="number" min="0" value="' + esc(st.concurrency || 0) + '"></div>' +
+    '<div class="field"><label>默认灰度</label><select class="select" id="f-rollout">' +
+    ["all", "canary", "staged"].map(function (m) { return '<option value="' + m + '"' + (st.default_rollout_mode === m ? " selected" : "") + ">" + m + "</option>"; }).join("") +
+    "</select></div>" +
+    '<div class="field"><label>回退模式</label><select class="select" id="f-rollback">' +
+    ["manual_confirm", "auto"].map(function (m) { return '<option value="' + m + '"' + (st.rollback_mode === m ? " selected" : "") + ">" + m + "</option>"; }).join("") +
+    "</select></div>" +
+    '<div class="field"><label>审批</label><label class="check"><input type="checkbox" id="f-approval"' +
+    (st.require_approval ? " checked" : "") + "> 需要审批</label></div>" +
+    '<div class="field"><label>审批级别</label><input class="input" id="f-level" type="number" min="1" max="3" value="' + esc(st.approval_level || 1) + '"></div>' +
+    '<div class="field full"><label class="check"><input type="checkbox" id="f-allowdown"' +
+    (st.allow_downgrade ? " checked" : "") + "> 允许降级（不推荐；回退请走回退单）</label></div>" +
+    "</div>";
+  return h;
+}
+
+function newInstanceModal() {
+  openModal({
+    title: "新建实例", wide: true, body: instanceForm(null),
+    foot: '<button class="btn" data-close="1">取消</button><button class="btn btn-primary" id="save-inst">创建</button>',
+    onOpen: function () {
+      $("modal-foot").querySelector("[data-close]").addEventListener("click", closeModal);
+    }
+  });
+  $("save-inst").addEventListener("click", function () { saveInstance(false); });
+}
+
+function editInstanceModal(id) {
+  var inst = S.instances.filter(function (x) { return x.instance_id === id; })[0];
+  if (!inst) return;
+  openModal({
+    title: "编辑实例 · " + id, wide: true, body: instanceForm(inst),
+    foot: '<button class="btn" data-close="1">取消</button><button class="btn btn-primary" id="save-inst">保存</button>',
+    onOpen: function () {
+      $("modal-foot").querySelector("[data-close]").addEventListener("click", closeModal);
+    }
+  });
+  $("save-inst").addEventListener("click", function () { saveInstance(true); });
+}
+
+function splitList(v) {
+  return v.split(/[,，\n]/).map(function (x) { return x.trim(); }).filter(Boolean);
+}
+
+async function saveInstance(editing) {
+  try {
+    var payload = {
+      instance_id: $("f-id").value.trim(),
+      device_type: $("f-devtype").value.trim(),
+      type_id: $("f-type").value,
+      version_set: $("f-vs").value.trim(),
+      version: $("f-ver").value.trim(),
+      artifact_hash: $("f-hash").value.trim(),
+      script_set_id: $("f-scripts").value.trim(),
+      script_version: $("f-scriptver").value.trim(),
+      script_hash: "sha256:ops-maintained",
+      member_snapshot: splitList($("f-members").value),
+      exclude_device_ids: splitList($("f-exclude").value),
+      strategy: {
+        timeout_sec: parseInt($("f-timeout").value, 10) || 60,
+        retry_count: parseInt($("f-retry").value, 10) || 0,
+        concurrency: parseInt($("f-conc").value, 10) || 0,
+        allow_downgrade: $("f-allowdown").checked,
+        rollback_mode: $("f-rollback").value,
+        default_rollout_mode: $("f-rollout").value,
+        require_approval: $("f-approval").checked,
+        approval_level: parseInt($("f-level").value, 10) || 1
+      },
+      operator: operator()
+    };
+    if (!payload.instance_id) throw new Error("实例 ID 不能为空");
+    if (!payload.member_snapshot.length) throw new Error("至少需要一个成员设备");
+    var r = await api("config/instances", payload);
+    closeModal();
+    toast("ok", editing ? "实例已更新" : "实例已创建", r.instance_id + " · " + payload.member_snapshot.length + " 台设备");
+    await refresh({ silent: true });
+    if (drawerOpen()) openInstance(r.instance_id);
+  } catch (e) { toast("err", "保存失败", e.message); }
+}
+
+function createInstance() { newInstanceModal(); }
+
+async function deleteInstance(id) {
+  var ok = await confirmAction({
+    title: "删除实例配置", danger: true, ok: "删除",
+    text: "将删除 config/instances/" + id + ".yaml。已发布的版本档、审计与切换单记录不受影响。",
+    detail: id
+  });
+  if (!ok) return;
+  try {
+    await api("config/instances/delete", { instance_id: id, operator: operator() });
+    toast("ok", "已删除", id);
+    if (drawerOpen()) closeDrawer();
+    await refresh({ silent: true });
+  } catch (e) { toast("err", "删除失败", e.message); }
+}
+
+/* ---------- 版本档 ---------- */
+function renderArchives() {
+  var h = '<div class="toolbar">' +
+    '<div class="search"><svg viewBox="0 0 24 24"><circle cx="11" cy="11" r="7"/><path d="M20 20l-3.5-3.5"/></svg>' +
+    '<input id="arch-search" placeholder="搜索版本 / 版本集 / 类型" value="' + esc(S.filters.arch) + '"></div>' +
+    '<div class="grow"></div>' +
+    '<button class="btn" data-action="resolve-version">解析版本</button>' +
+    '<button class="btn" data-action="gc-version"' + (writable() ? "" : " disabled") + ">回收旧版本</button>" +
+    '<button class="btn btn-primary" data-action="publish-version"' + (writable() ? "" : " disabled") + ">" + icon("upload") + "发布版本档</button>" +
+    "</div><div id=\"arch-rows\"></div>";
+  $("v-archives").innerHTML = h;
+  var box = $("arch-search");
+  if (box) box.addEventListener("input", function () { S.filters.arch = box.value; renderArchiveRows(); });
+  renderArchiveRows();
+}
+function renderArchiveRows() {
+  var q = S.filters.arch.toLowerCase();
+  var list = S.archives.filter(function (a) {
+    if (!q) return true;
+    return (a.version_set_id + " " + a.version + " " + a.type_id).toLowerCase().indexOf(q) >= 0;
+  });
+  if (!list.length) {
+    $("arch-rows").innerHTML = emptyState("没有匹配的版本档", "版本档发布后不可变；同名同版本不同内容会被拒绝。");
+    return;
+  }
+  var groups = {};
+  list.forEach(function (a) { (groups[a.version_set_id] = groups[a.version_set_id] || []).push(a); });
+  var h = "";
+  Object.keys(groups).forEach(function (vs) {
+    var rows = groups[vs].slice().sort(function (a, b) { return String(b.version).localeCompare(String(a.version)); });
+    h += '<div class="card"><div class="card-head"><h2>' + esc(vs) + "</h2><span class=\"sub\">" +
+      rows.length + " 个版本</span></div><div class=\"card-body tight\"><div class=\"table-wrap\"><table><thead><tr>" +
+      "<th>版本</th><th>类型</th><th>兼容型号</th><th>安全版本</th><th>依赖</th><th>工件</th><th>哈希</th>" +
+      '<th class="num">操作</th></tr></thead><tbody>';
+    rows.forEach(function (a) {
+      var comp = (a.compatibility || {}).hardware_models || [];
+      h += '<tr class="clickable" data-open-arch="' + esc(a.version_set_id + "/" + a.version) + '">' +
+        "<td><strong>" + esc(a.version) + "</strong>" + (a.immutable ? ' <span class="badge plain">不可变</span>' : "") + "</td>" +
+        "<td>" + esc(a.type_id) + "</td>" +
+        '<td><span class="sub">' + esc(comp.slice(0, 3).join(", ") || "—") + "</span></td>" +
+        '<td class="num">' + esc(a.security_version || 0) + "</td>" +
+        '<td><span class="sub">' + esc((a.dependencies || []).join(", ") || "无") + "</span></td>" +
+        '<td class="num">' + ((a.artifact_list || []).length) + "</td>" +
+        '<td><span class="hash" title="' + esc(a.manifest_hash) + '">' + esc(shortHash(a.manifest_hash)) + "</span></td>" +
+        '<td class="num"><button class="btn btn-sm" data-action="open-arch" data-id="' + esc(a.version_set_id + "/" + a.version) + '">详情</button></td></tr>';
+    });
+    h += "</tbody></table></div></div></div>";
+  });
+  $("arch-rows").innerHTML = h;
+}
+function openArchive(key) {
+  var parts = key.split("/");
+  var a = S.archives.filter(function (x) { return x.version_set_id === parts[0] && x.version === parts[1]; })[0];
+  if (!a) return;
+  var comp = a.compatibility || {};
+  var body = '<div class="drawer-section"><h3>版本档</h3><dl class="kv-grid">' +
+    "<dt>版本集</dt><dd>" + esc(a.version_set_id) + "</dd>" +
+    "<dt>版本</dt><dd>" + esc(a.version) + "</dd>" +
+    "<dt>类型</dt><dd>" + esc(a.type_id) + "</dd>" +
+    "<dt>不可变</dt><dd>" + (a.immutable ? "是" : "否") + "</dd>" +
+    "<dt>安全版本</dt><dd>" + esc(a.security_version || 0) + "</dd>" +
+    "<dt>清单哈希</dt><dd><span class=\"hash\">" + esc(a.manifest_hash) + "</span>" + copyBtn(a.manifest_hash || "") + "</dd>" +
+    "<dt>发布时间</dt><dd>" + esc(fmtTime(a.published_at)) + "</dd>" +
+    "</dl></div>";
+  body += '<div class="drawer-section"><h3>兼容性</h3><dl class="kv-grid">' +
+    "<dt>硬件型号</dt><dd>" + esc((comp.hardware_models || []).join(", ") || "—") + "</dd>" +
+    "<dt>最低当前版本</dt><dd>" + esc(comp.min_current_version || "—") + "</dd>" +
+    "<dt>依赖</dt><dd>" + esc((a.dependencies || []).join(", ") || "无") + "</dd></dl></div>";
+  body += '<div class="drawer-section"><h3>工件清单（' + ((a.artifact_list || []).length) + "）</h3>";
+  if ((a.artifact_list || []).length) {
+    body += '<div class="table-wrap"><table><thead><tr><th>文件</th><th class="num">大小</th><th>哈希</th></tr></thead><tbody>';
+    a.artifact_list.forEach(function (f) {
+      body += "<tr><td>" + esc(f.name) + '</td><td class="num">' + esc(f.size) + " B</td>" +
+        '<td><span class="hash">' + esc(shortHash(f.hash)) + "</span></td></tr>";
+    });
+    body += "</tbody></table></div>";
+  } else { body += '<p class="faint">无工件</p>'; }
+  body += "</div>";
+  openDrawer("版本 " + a.version, a.version_set_id + " · " + a.type_id, body,
+    '<button class="btn btn-ghost" data-action="close-drawer">关闭</button>');
+}
+
+function publishVersionModal() {
+  var names = (S.manifests || []).map(function (m) {
+    return '<option value="' + esc(m.name) + '">' + esc(m.name) + " · " + esc(m.version_set_id + " " + m.version) + "</option>";
+  }).join("");
+  var body = '<div class="field"><label>manifests 目录下的文件</label><select class="select" id="pub-file">' +
+    (names || '<option value="">（无可用 manifest）</option>') + "</select>" +
+    '<div class="hint">只接受文件名，禁止路径穿越；发布前按类型模板校验。</div></div>';
+  openModal({
+    title: "发布版本档", body: body,
+    foot: '<button class="btn" data-close="1">取消</button><button class="btn btn-primary" id="do-publish">发布</button>',
+    onOpen: function () { $("modal-foot").querySelector("[data-close]").addEventListener("click", closeModal); }
+  });
+  $("do-publish").addEventListener("click", async function () {
+    try {
+      var f = $("pub-file").value.trim();
+      if (!f) throw new Error("请选择 manifest 文件");
+      var a = await api("versions/publish", { path: f });
+      closeModal(); toast("ok", "已发布", a.version_set_id + " " + a.version);
+      await refresh({ silent: true });
+    } catch (e) { toast("err", "发布失败", e.message); }
+  });
+}
+function publishVersion() { publishVersionModal(); }
+
+function resolveVersionModal() {
+  var vs = {};
+  S.archives.forEach(function (a) { vs[a.version_set_id] = 1; });
+  var opts = Object.keys(vs).map(function (v) { return '<option value="' + esc(v) + '">' + esc(v) + "</option>"; }).join("");
+  var body = '<div class="form-grid"><div class="field"><label>版本集</label><select class="select" id="res-vs">' +
+    (opts || '<option value="vs-robot-mcu">vs-robot-mcu</option>') + "</select></div>" +
+    '<div class="field"><label>策略</label><select class="select" id="res-policy"><option value="latest">latest</option>' +
+    '<option value="exact">exact</option></select></div>' +
+    '<div class="field full"><label>版本（exact 时必填）</label><input class="input" id="res-ver" placeholder="2.0.0"></div>' +
+    '<div class="field full"><label>设备类型（可选）</label><input class="input" id="res-dev" placeholder="robot-mcu-v2"></div></div>' +
+    '<div id="res-result" class="code-block" style="margin-top:12px">尚未解析</div>';
+  openModal({
+    title: "版本集解析", body: body,
+    foot: '<button class="btn" data-close="1">关闭</button><button class="btn btn-primary" id="do-resolve">解析</button>',
+    onOpen: function () {
+      $("modal-foot").querySelector("[data-close]").addEventListener("click", closeModal);
+      $("res-policy").addEventListener("change", function () {
+        $("res-ver").disabled = $("res-policy").value !== "exact";
+      });
+      $("res-ver").disabled = true;
+    }
+  });
+  $("do-resolve").addEventListener("click", async function () {
+    try {
+      var q = "versions/resolve?version_set=" + encodeURIComponent($("res-vs").value) +
+        "&policy=" + $("res-policy").value + "&version=" + encodeURIComponent($("res-ver").value.trim()) +
+        "&device_type=" + encodeURIComponent($("res-dev").value.trim());
+      var a = await api(q);
+      $("res-result").textContent = a
+        ? "版本集: " + a.version_set_id + "\n版本: " + a.version + "\n类型: " + a.type_id +
+          "\n清单哈希: " + a.manifest_hash + "\n安全版本: " + a.security_version +
+          "\n兼容: " + ((a.compatibility || {}).hardware_models || []).join(", ")
+        : "未找到匹配版本";
+    } catch (e) { $("res-result").textContent = "解析失败: " + e.message; }
+  });
+}
+function resolveVersion() { resolveVersionModal(); }
+
+function gcVersionModal() {
+  var vs = {};
+  S.archives.forEach(function (a) { vs[a.version_set_id] = 1; });
+  var opts = Object.keys(vs).map(function (v) { return '<option value="' + esc(v) + '">' + esc(v) + "</option>"; }).join("");
+  var body = '<div class="form-grid"><div class="field"><label>版本集</label><select class="select" id="gc-vs">' +
+    (opts || '<option value="vs-robot-mcu">vs-robot-mcu</option>') + "</select></div>" +
+    '<div class="field"><label>保留数量</label><input class="input" id="gc-retain" type="number" min="1" value="5"></div>' +
+    '<div class="field full"><label>保护版本（逗号分隔）</label><input class="input" id="gc-protect" placeholder="2.0.0"></div></div>' +
+    '<p class="faint" style="font-size:11.5px;margin-top:6px">回收不可变版本档；目标版本与保护版本不会被删除。</p>';
+  openModal({
+    title: "回收旧版本", body: body,
+    foot: '<button class="btn" data-close="1">取消</button><button class="btn btn-danger" id="do-gc">回收</button>',
+    onOpen: function () { $("modal-foot").querySelector("[data-close]").addEventListener("click", closeModal); }
+  });
+  $("do-gc").addEventListener("click", async function () {
+    try {
+      var r = await api("versions/gc", {
+        version_set: $("gc-vs").value, retain: parseInt($("gc-retain").value, 10) || 5,
+        protect: splitList($("gc-protect").value)
+      });
+      closeModal();
+      toast("ok", "回收完成", r.removed.length ? "已移除 " + r.removed.join(", ") : "没有可回收版本");
+      await refresh({ silent: true });
+    } catch (e) { toast("err", "回收失败", e.message); }
+  });
+}
+function gcVersions() { gcVersionModal(); }
+
+/* ---------- 切换单 ---------- */
+function renderRuns() {
+  var insts = {};
+  S.runs.forEach(function (r) { insts[r.instance_id] = 1; });
+  var opts = '<option value="">全部实例</option>' + Object.keys(insts).map(function (i) {
+    return '<option value="' + esc(i) + '"' + (S.filters.runInstance === i ? " selected" : "") + ">" + esc(i) + "</option>";
+  }).join("");
+  var h = '<div class="toolbar">' +
+    '<div class="search"><svg viewBox="0 0 24 24"><circle cx="11" cy="11" r="7"/><path d="M20 20l-3.5-3.5"/></svg>' +
+    '<input id="run-search" placeholder="搜索切换单 / 实例 / 版本" value="' + esc(S.filters.run) + '"></div>' +
+    '<select class="select sm" id="run-instance">' + opts + "</select>" +
+    '<div class="chip-row">' + runChip("all", "全部") + runChip("active", "在途") + runChip("success", "成功") +
+    runChip("degraded", "降级") + runChip("pending", "待审批") + "</div>" +
+    '<div class="grow"></div>' +
+    '<button class="btn" data-action="refresh">' + icon("refresh") + "刷新</button>" +
+    "</div><div id=\"run-rows\"></div>";
+  $("v-runs").innerHTML = h;
+  $("run-search").addEventListener("input", function () { S.filters.run = $("run-search").value; renderRunRows(); });
+  $("run-instance").addEventListener("change", function () { S.filters.runInstance = $("run-instance").value; renderRunRows(); });
+  renderRunRows();
+}
+function runChip(key, label) {
+  return '<button class="chip ' + (S.filters.runState === key ? "on" : "") + '" data-action="run-filter" data-key="' +
+    key + '">' + label + "</button>";
+}
+function renderRunRows() {
+  var q = S.filters.run.toLowerCase();
+  var list = S.runs.filter(function (r) {
+    if (S.filters.runInstance && r.instance_id !== S.filters.runInstance) return false;
+    if (S.filters.runState === "active" && r.closed) return false;
+    if (S.filters.runState === "success" && r.status !== "SUCCESS") return false;
+    if (S.filters.runState === "degraded" && r.status !== "DEGRADED" && r.status !== "ABORTED") return false;
+    if (S.filters.runState === "pending" && r.approval_state !== "PENDING") return false;
+    if (!q) return true;
+    return (r.run_id + " " + r.instance_id + " " + r.target_version + " " + r.status)
+      .toLowerCase().indexOf(q) >= 0;
+  }).slice().reverse();
+  if (!list.length) {
+    $("run-rows").innerHTML = emptyState("没有匹配的切换单",
+      S.runs.length ? "调整筛选条件。" : "在实例页选择实例后创建切换单。");
+    return;
+  }
+  $("run-rows").innerHTML = runTable(list, false);
+}
+
+function createRun(instId) {
+  var inst = S.instances.filter(function (i) { return i.instance_id === instId; })[0];
+  if (!inst) { toast("err", "实例不存在", instId); return; }
+  var vs = (inst.target_version_ptr || {}).version_set || "vs-robot-mcu";
+  var versions = S.archives.filter(function (a) { return a.version_set_id === vs; })
+    .map(function (a) { return a.version; });
+  var opts = versions.map(function (v) { return '<option value="' + esc(v) + '">' + esc(v) + "</option>"; }).join("");
+  var current = (inst.target_version_ptr || {}).version || "1.0.0";
+  var st = inst.strategy || {};
+  var body = '<div class="form-grid">' +
+    '<div class="field full"><label>实例</label><input class="input" value="' + esc(instId) + '" readonly></div>' +
+    '<div class="field"><label>目标版本</label><select class="select" id="cr-ver">' + (opts || '<option value="">无已发布版本</option>') + "</select>" +
+    '<div class="hint">当前 ' + esc(current) + " · 版本集 " + esc(vs) + "</div></div>" +
+    '<div class="field"><label>操作者</label><input class="input" id="cr-op" value="' + esc(operator()) + '"></div>' +
+    '<div class="field"><label>灰度模式</label><select class="select" id="cr-mode">' +
+    ["all", "canary", "staged"].map(function (m) {
+      return '<option value="' + m + '"' + (st.default_rollout_mode === m ? " selected" : "") + ">" + m + "</option>";
+    }).join("") + "</select></div>" +
+    '<div class="field"><label>波次大小 / canary 数</label><input class="input" id="cr-batch" type="number" min="0" value="1"></div>' +
+    '<div class="field full"><label>中止阈值（失败率 0–1）</label><input class="input" id="cr-threshold" type="number" min="0" max="1" step="0.05" value="' +
+    esc((st.default_rollout_mode && st.default_rollout_mode !== "all") ? 0.2 : 0.1) + '"></div>' +
+    "</div>" +
+    '<label class="check" style="margin-top:4px"><input type="checkbox" id="cr-dry"> 仅创建不执行（创建后自动打开详情）</label>';
+  openModal({
+    title: "创建切换单 · " + instId, wide: true, body: body,
+    foot: '<button class="btn" data-close="1">取消</button><button class="btn btn-primary" id="do-run">创建</button>',
+    onOpen: function () {
+      $("modal-foot").querySelector("[data-close]").addEventListener("click", closeModal);
+      $("cr-dry").checked = true;
+    }
+  });
+  $("do-run").addEventListener("click", async function () {
+    try {
+      var ver = $("cr-ver").value;
+      if (!ver) throw new Error("没有可用的目标版本");
+      var mode = $("cr-mode").value;
+      var batch = parseInt($("cr-batch").value, 10) || 0;
+      var rollout = { mode: mode, canary_count: mode === "canary" ? batch : 0,
+                      batch_size: mode === "all" ? 0 : batch,
+                      abort_threshold: parseFloat($("cr-threshold").value) || 0.1 };
+      var r = await api("runs", {
+        instance_id: instId, operator: $("cr-op").value.trim() || operator(),
+        target_version: ver, rollout: rollout
+      });
+      closeModal();
+      toast("ok", "切换单已创建", r.run_id);
+      await refresh({ silent: true });
+      go("runs", true);
+      openRun(r.run_id);
+    } catch (e) { toast("err", "建单失败", e.message); }
+  });
+}
+
+var OP_LABEL = { approve: "批准", reject: "拒绝", abort: "中止", execute: "执行",
+                 rollback: "人工确认回退", tick: "超时扫描" };
+async function actRun(id, action, extra) {
+  var label = OP_LABEL[action] || action;
+  if (action === "abort" || action === "rollback" || action === "reject") {
+    var ok = await confirmAction({
+      title: label + "切换单", danger: action !== "tick", ok: label,
+      text: action === "abort" ? "中止会取消未启动任务并关闭切换单，不可恢复。"
+        : action === "rollback" ? "将基于原切换单的 from_version 新建回退切换单。"
+        : "拒绝审批会取消全部任务并关闭切换单。",
+      detail: id
+    });
+    if (!ok) return;
+  }
+  try {
+    var payload = Object.assign({ operator: operator() }, extra || {});
+    if (action === "approve") payload.level = (S.current && S.current.approval_level) || 1;
+    var r = await api("runs/" + encodeURIComponent(id) + "/" + action, payload);
+    var msg = action === "execute" && Array.isArray(r) ? "已执行 " + r.length + " 项可调度任务"
+      : action === "tick" ? "超时扫描完成" + (r && r.timeouts && r.timeouts.length ? " · " + r.timeouts.length + " 项超时" : "")
+      : label + " 成功";
+    toast("ok", msg, id);
+    await refresh({ silent: true });
+    if (drawerOpen()) openRun(id);
+  } catch (e) { toast("err", label + "失败", e.message); }
+}
+
+/* ---------- 审计 ---------- */
+function renderAudit() {
+  var total = (S.auditPageData && S.auditPageData.total) || (S.auditRecent && S.auditRecent.total) || 0;
+  var chain = S.auditRecent ? S.auditRecent.chain_valid : (S.audit && S.audit.chain_valid);
+  var types = {};
+  var src = (S.auditRecent && S.auditRecent.events) || [];
+  src.forEach(function (e) { types[e.event_type] = 1; });
+  if (S.filters.auditType) types[S.filters.auditType] = 1;
+  var typeOpts = '<option value="">全部类型</option>' + Object.keys(types).sort().map(function (t) {
+    return '<option value="' + esc(t) + '"' + (S.filters.auditType === t ? " selected" : "") + ">" +
+      esc(eventLabel(t)) + " · " + esc(t) + "</option>";
+  }).join("");
+  var h = '<div class="card"><div class="card-head"><h2>审计事件</h2>' +
+    (chain ? badge("SUCCESS", "哈希链有效") : badge("FAILED", "哈希链异常")) +
+    '<span class="sub">共 ' + total + " 条 · 每页 " + S.auditPerPage + '</span><div class="card-actions">' +
+    '<button class="btn btn-sm" data-action="export-audit">' + icon("download") + "导出批次</button>" +
+    '<button class="btn btn-sm" data-action="import-audit"' + (writable() ? "" : " disabled") + ">" +
+    icon("upload") + "导入批次</button>" +
+    '<button class="btn btn-sm btn-ghost" data-action="refresh">' + icon("refresh") + "刷新</button></div></div>" +
+    '<div class="card-body"><div class="toolbar">' +
+    '<select class="select sm" id="audit-type" style="min-width:190px">' + typeOpts + "</select>" +
+    '<input class="input sm" id="audit-actor" placeholder="操作者" value="' + esc(S.filters.auditActor) + '" style="width:130px">' +
+    '<input class="input sm" id="audit-q" placeholder="关键字（切换单 / 任务 / 错误码 / 负载）" value="' +
+    esc(S.filters.auditQ) + '" style="width:280px">' +
+    '<div class="grow"></div><span class="faint" style="font-size:11px">按时间倒序 · 点击行查看负载</span>' +
+    '</div><div id="audit-rows"></div></div></div>';
+  $("v-audit").innerHTML = h;
+  var typeSel = $("audit-type");
+  typeSel.addEventListener("change", function () {
+    S.filters.auditType = typeSel.value; S.auditPage = 0; loadAudit();
+  });
+  var actor = $("audit-actor");
+  var q = $("audit-q");
+  var timer = null;
+  var onFilter = function () {
+    S.filters.auditActor = actor.value.trim();
+    S.filters.auditQ = q.value.trim();
+    S.auditPage = 0;
+    clearTimeout(timer);
+    timer = setTimeout(loadAudit, 260);
+  };
+  actor.addEventListener("input", onFilter);
+  q.addEventListener("input", onFilter);
+  loadAudit();
+}
+
+async function loadAudit() {
+  var box = $("audit-rows");
+  if (!box) return;
+  box.innerHTML = '<div class="table-empty">加载审计事件…</div>';
+  var qs = "audit?offset=" + (S.auditPage * S.auditPerPage) + "&limit=" + S.auditPerPage;
+  if (S.filters.auditType) qs += "&type=" + encodeURIComponent(S.filters.auditType);
+  if (S.filters.auditActor) qs += "&actor=" + encodeURIComponent(S.filters.auditActor);
+  if (S.filters.auditQ) qs += "&q=" + encodeURIComponent(S.filters.auditQ);
+  try {
+    S.auditPageData = await api(qs);
+    renderAuditRows();
+  } catch (e) {
+    box.innerHTML = emptyState("审计加载失败", e.message);
+  }
+}
+
+function renderAuditRows() {
+  var d = S.auditPageData;
+  var box = $("audit-rows");
+  if (!d || !box) return;
+  var evs = d.events || [];
+  if (!evs.length) {
+    box.innerHTML = emptyState("没有匹配的审计事件", "调整类型、操作者或关键字后重试。");
+    return;
+  }
+  var h = '<div class="table-wrap"><table><thead><tr><th>时间</th><th>事件</th><th>操作者</th>' +
+    '<th>摘要</th><th>哈希</th></tr></thead><tbody>';
+  evs.forEach(function (e) {
+    var p = e.payload || {};
+    var bits = [];
+    if (p.run_id) bits.push("切换单 " + shortId(p.run_id));
+    if (p.task_id && p.task_id !== p.run_id) bits.push("任务 " + shortId(p.task_id));
+    if (p.instance_id) bits.push(p.instance_id);
+    if (p.status) bits.push(String(p.status));
+    if (p.error_code) bits.push(String(p.error_code));
+    if (p.reason) bits.push(String(p.reason));
+    h += '<tr class="clickable" data-open-event="' + esc(e.event_id) + '">' +
+      '<td class="nowrap"><span title="' + esc(fmtTime(e.timestamp)) + '">' + esc(fmtTime(e.timestamp)) + "</span></td>" +
+      "<td>" + esc(eventLabel(e.event_type)) + '<div class="sub mono">' + esc(e.event_type) + "</div></td>" +
+      "<td>" + esc(e.actor) + "</td>" +
+      '<td class="truncate" style="max-width:420px">' + esc(bits.join(" · ")) + "</td>" +
+      '<td><span class="hash">' + esc(shortHash(e.hash)) + "</span></td></tr>";
+  });
+  h += "</tbody></table></div>";
+  var pages = Math.max(1, Math.ceil(d.total / S.auditPerPage));
+  var page = Math.floor(d.offset / S.auditPerPage);
+  var from = d.total ? d.offset + 1 : 0;
+  var to = d.offset + evs.length;
+  h += '<div class="pager"><span>第 ' + from + "–" + to + " 条 / 共 " + d.total + " 条 · 第 " +
+    (page + 1) + " / " + pages + " 页</span><div class=\"right\">" +
+    '<button class="btn btn-sm" data-action="audit-page" data-page="prev"' + (page <= 0 ? " disabled" : "") + ">上一页</button>" +
+    '<button class="btn btn-sm" data-action="audit-page" data-page="next"' + (page >= pages - 1 ? " disabled" : "") + ">下一页</button>" +
+    "</div></div>";
+  box.innerHTML = h;
+}
+
+function openEvent(id) {
+  var list = (S.auditPageData && S.auditPageData.events) || [];
+  var e = list.filter(function (x) { return x.event_id === id; })[0];
+  if (!e) return;
+  var body = '<div class="drawer-section"><h3>事件</h3><dl class="kv-grid">' +
+    "<dt>事件 ID</dt><dd><span class=\"mono\">" + esc(e.event_id) + "</span>" + copyBtn(e.event_id) + "</dd>" +
+    "<dt>类型</dt><dd>" + esc(eventLabel(e.event_type)) + " <span class=\"faint mono\">" + esc(e.event_type) + "</span></dd>" +
+    "<dt>操作者</dt><dd>" + esc(e.actor) + "</dd>" +
+    "<dt>时间</dt><dd>" + esc(fmtTime(e.timestamp)) + "</dd>" +
+    "<dt>来源级别</dt><dd>" + esc(e.origin_level == null ? "—" : e.origin_level) + "</dd>" +
+    "<dt>前序哈希</dt><dd><span class=\"hash\">" + esc(e.prev_hash) + "</span></dd>" +
+    "<dt>本事件哈希</dt><dd><span class=\"hash\">" + esc(e.hash) + "</span>" + copyBtn(e.hash) + "</dd>" +
+    "</dl></div>" +
+    '<div class="drawer-section"><h3>负载</h3><pre class="code-block">' +
+    esc(JSON.stringify(e.payload || {}, null, 2)) + "</pre></div>";
+  openDrawer("审计事件", e.event_type + " · " + fmtTime(e.timestamp), body,
+    '<button class="btn btn-ghost" data-action="close-drawer">关闭</button>');
+}
+
+async function exportAudit() {
+  try {
+    var b = await api("audit/batch?since=0");
+    downloadJson("ota-audit-batch-" + new Date().toISOString().slice(0, 19).replace(/[:T]/g, "") + ".json", b);
+    toast("ok", "已导出审计批次", b.count + " 条 · " + shortHash(b.batch_hash));
+  } catch (e) { toast("err", "导出失败", e.message); }
+}
+
+function importAudit() {
+  var body = '<div class="field"><label>批次 JSON</label><textarea class="textarea" id="imp-json" rows="9" placeholder="粘贴 audit/batch 导出的 JSON"></textarea></div>' +
+    '<div class="field"><label>或选择文件</label><input class="input" type="file" id="imp-file" accept=".json,application/json"></div>' +
+    '<p class="faint" style="font-size:11.5px">导入按事件哈希去重；链校验失败会拒绝。</p>';
+  openModal({
+    title: "导入审计批次", wide: true, body: body,
+    foot: '<button class="btn" data-close="1">取消</button><button class="btn btn-primary" id="do-import">导入</button>',
+    onOpen: function () {
+      $("modal-foot").querySelector("[data-close]").addEventListener("click", closeModal);
+      $("imp-file").addEventListener("change", function () {
+        var f = this.files && this.files[0];
+        if (!f) return;
+        var fr = new FileReader();
+        fr.onload = function () { $("imp-json").value = String(fr.result || ""); };
+        fr.readAsText(f);
+      });
+    }
+  });
+  $("do-import").addEventListener("click", async function () {
+    try {
+      var raw = $("imp-json").value.trim();
+      if (!raw) throw new Error("批次 JSON 为空");
+      var r = await api("audit/import", { batch: JSON.parse(raw) });
+      closeModal();
+      toast(r.accepted ? "ok" : "err", r.accepted ? "导入成功" : "导入被拒", r.message);
+      await refresh({ silent: true });
+    } catch (e) { toast("err", "导入失败", e.message); }
+  });
+}
+
+function downloadJson(name, obj) {
+  var blob = new Blob([JSON.stringify(obj, null, 2)], { type: "application/json" });
+  var url = URL.createObjectURL(blob);
+  var a = document.createElement("a");
+  a.href = url; a.download = name; document.body.appendChild(a); a.click();
+  setTimeout(function () { document.body.removeChild(a); URL.revokeObjectURL(url); }, 50);
+}
+
+/* ---------- 配置中心 ---------- */
+async function loadConfig(force) {
+  if (S.plan && !force) { renderConfig(); return; }
+  try {
+    var res = await Promise.all([api("config/plan"), api("config/files"), api("config/rules"),
+      api("config/types"), api("config/manifests")]);
+    S.plan = res[0]; S.files = res[1]; S.rules = res[2]; S.types = res[3]; S.manifests = res[4];
+    renderConfig();
+  } catch (e) { toast("err", "配置加载失败", e.message); }
+}
+
+function renderConfig() {
+  if (!S.plan) {
+    $("v-config").innerHTML = skeletonCard() + skeletonCard();
+    loadConfig(false);
+    return;
+  }
+  var p = S.plan;
+  var bad = p.items.filter(function (x) { return x.errors.length; });
+  var rules = S.rules || {};
+  var sm = (rules.task_state_machine || {}).states || [];
+  var se = (rules.script_result_schema || {}).status_enum || [];
+  var h = '<div class="card"><div class="card-head"><h2>配置校验</h2>' +
+    (p.ok ? badge("SUCCESS", "全部通过") : badge("FAILED", bad.length + " 项问题")) +
+    '<span class="sub">' + p.items.length + " 项 · 契约 / 类型 / 实例 / 版本档</span>" +
+    '<div class="card-actions">' +
+    '<button class="btn btn-sm" data-action="plan-recheck">重新校验</button>' +
+    '<button class="btn btn-sm btn-primary" data-action="reload-config"' + (writable() ? "" : " disabled") + ">重载配置</button>" +
+    "</div></div><div class=\"card-body tight\"><div class=\"table-wrap\"><table><thead><tr>" +
+    "<th>类别</th><th>名称</th><th>结果</th></tr></thead><tbody>";
+  p.items.forEach(function (x) {
+    h += "<tr><td>" + esc(x.kind) + "</td><td>" + esc(x.name) + "</td><td>" +
+      (x.errors.length ? '<span class="badge err">' + esc(x.errors.join("; ")) + "</span>" : badge("SUCCESS", "通过")) +
+      "</td></tr>";
+  });
+  h += "</tbody></table></div></div></div>";
+
+  h += '<div class="grid-2"><div class="card"><div class="card-head"><h2>配置文件</h2><span class="sub">' +
+    S.files.length + ' 个 · 监视变更</span></div><div class="card-body tight"><div class="table-wrap"><table>' +
+    '<thead><tr><th>路径</th><th class="num">大小</th><th>状态</th></tr></thead><tbody>';
+  S.files.forEach(function (f) {
+    h += "<tr><td><span class=\"mono\">" + esc(f.path) + "</span></td>" +
+      '<td class="num">' + (f.size ? (f.size + " B") : "—") + "</td><td>" +
+      (f.exists ? badge("SUCCESS", "存在") : badge("FAILED", "缺失")) + "</td></tr>";
+  });
+  h += "</tbody></table></div></div></div>";
+
+  h += '<div class="card"><div class="card-head"><h2>元规则模板</h2><span class="sub">规则版本 ' +
+    esc(rules.rule_version || "—") + '</span></div><div class="card-body"><dl class="kv-grid">' +
+    "<dt>规则版本</dt><dd>" + esc(rules.rule_version || "—") + "</dd>" +
+    "<dt>强制脚本入口</dt><dd>" + esc((rules.required_script_entrypoints || []).join(", ") || "—") + "</dd>" +
+    "<dt>任务状态机</dt><dd>" + esc(sm.join(" → ") || "—") + "</dd>" +
+    "<dt>回传状态枚举</dt><dd>" + esc(se.join(", ") || "—") + "</dd>" +
+    "<dt>失败重试限制</dt><dd>" + esc(rules.max_retry == null ? "策略字段" : rules.max_retry) + "</dd>" +
+    "</dl></div></div></div>";
+
+  h += '<div class="card"><div class="card-head"><h2>类型模板</h2><span class="sub">' + S.types.length +
+    ' 类设备</span></div><div class="card-body tight"><div class="table-wrap"><table><thead><tr>' +
+    "<th>类型</th><th>工件格式</th><th>哈希算法</th><th>验签</th><th>脚本入口</th><th>允许型号</th>" +
+    "</tr></thead><tbody>";
+  S.types.forEach(function (t) {
+    var pre = (t.preconditions || {}).hardware_models || [];
+    h += "<tr><td><strong>" + esc(t.type_id) + "</strong></td><td>" + esc(t.artifact_format || "—") + "</td>" +
+      "<td>" + esc(t.hash_algorithm || "—") + "</td><td>" + esc((t.verification || {}).method || "hash") + "</td>" +
+      "<td>" + (t.script_entrypoints || []).length + " 个</td><td>" + esc(pre.join(", ") || "—") + "</td></tr>";
+  });
+  h += "</tbody></table></div></div></div>";
+  $("v-config").innerHTML = h;
+}
+
+/* ---------- 运行监控 ---------- */
+function renderOps() {
+  var o = S.ops || {};
+  var locks = o.locks || {};
+  var leases = o.leases || [];
+  var disp = o.dispatchable || {};
+  var kids = o.child_views || {};
+  var h = '<div class="kpi-grid">' +
+    kpi("实例锁", Object.keys(locks).filter(function (k) { return locks[k]; }).length, "在途切换单占用", "shield", "") +
+    kpi("活动租约", leases.length, "执行器领取中", "clock", leases.length ? "warn" : "") +
+    kpi("可调度任务", Object.keys(disp).reduce(function (n, k) { return n + disp[k].length; }, 0), "当前波次内", "zap", "accent") +
+    kpi("级联视图", o.view_status || "UNKNOWN", Object.keys(kids).length + " 个子节点", "server", "") +
+    "</div>";
+  h += '<div class="grid-2"><div class="card"><div class="card-head"><h2>实例锁</h2>' +
+    '<div class="card-actions"><button class="btn btn-sm" data-action="tick"' + (writable() ? "" : " disabled") +
+    ">超时扫描</button><button class=\"btn btn-sm\" data-action=\"cascade\"" + (writable() ? "" : " disabled") +
+    ">级联上报</button></div></div><div class=\"card-body tight\">";
+  var lockRows = Object.keys(locks);
+  if (!lockRows.length) {
+    h += '<div class="table-empty">无实例</div>';
+  } else {
+    h += '<div class="table-wrap"><table><thead><tr><th>实例</th><th>锁定切换单</th><th>状态</th></tr></thead><tbody>';
+    lockRows.forEach(function (k) {
+      h += "<tr><td>" + esc(k) + "</td><td>" + (locks[k] ? '<span class="mono">' + esc(locks[k]) + "</span>" : "—") +
+        "</td><td>" + (locks[k] ? badge("RUNNING", "锁定") : badge("SUCCESS", "空闲")) + "</td></tr>";
+    });
+    h += "</tbody></table></div>";
+  }
+  h += "</div></div>";
+
+  h += '<div class="card"><div class="card-head"><h2>任务租约</h2><span class="sub">SQLite CAS 租约</span></div>' +
+    '<div class="card-body tight">';
+  if (!leases.length) {
+    h += '<div class="table-empty">无活动租约</div>';
+  } else {
+    h += '<div class="table-wrap"><table><thead><tr><th>任务</th><th>持有者</th><th>到期</th><th class="num">剩余</th></tr></thead><tbody>';
+    leases.forEach(function (x) {
+      var left = Math.max(0, Math.round((x.until || 0) - Date.now() / 1000));
+      h += '<tr><td><span class="mono">' + esc(shortId(x.task_id)) + "</span></td><td>" + esc(x.owner || "—") +
+        '</td><td class="nowrap">' + esc(x.until ? fmtTime(new Date(x.until * 1000).toISOString()) : "—") +
+        '</td><td class="num">' + left + "s</td></tr>";
+    });
+    h += "</tbody></table></div>";
+  }
+  h += "</div></div></div>";
+
+  h += '<div class="grid-2"><div class="card"><div class="card-head"><h2>可调度任务</h2>' +
+    '<span class="sub">审批通过 + 当前波次 + 并发限制</span></div><div class="card-body tight">';
+  var dkeys = Object.keys(disp);
+  if (!dkeys.length) {
+    h += '<div class="table-empty">当前没有可调度任务</div>';
+  } else {
+    h += '<div class="table-wrap"><table><thead><tr><th>切换单</th><th>实例</th><th class="num">可调度</th><th>任务</th></tr></thead><tbody>';
+    dkeys.forEach(function (k) {
+      var run = S.runs.filter(function (r) { return r.run_id === k; })[0] || {};
+      h += '<tr><td><a href="#/runs" data-open-run="' + esc(k) + '" class="mono">' + esc(shortId(k)) + "</a></td><td>" +
+        esc(run.instance_id || "—") + '</td><td class="num">' + disp[k].length + "</td><td>" +
+        '<span class="sub mono">' + esc(disp[k].slice(0, 4).map(shortId).join(", ")) +
+        (disp[k].length > 4 ? " +" + (disp[k].length - 4) : "") + "</span></td></tr>";
+    });
+    h += "</tbody></table></div>";
+  }
+  h += "</div></div>";
+
+  h += '<div class="card"><div class="card-head"><h2>子节点视图</h2><span class="sub">心跳过期会标记 stale</span></div>' +
+    '<div class="card-body tight">';
+  var nkeys = Object.keys(kids);
+  if (!nkeys.length) {
+    h += '<div class="table-empty">暂无子节点上报</div>';
+  } else {
+    h += '<div class="table-wrap"><table><thead><tr><th>节点</th><th>级别</th><th>状态</th><th>最后上报</th><th>心跳</th></tr></thead><tbody>';
+    nkeys.forEach(function (n) {
+      var m = kids[n] || {};
+      h += "<tr><td>" + esc(n) + "</td><td>L" + esc(m.level == null ? "—" : m.level) + "</td><td>" +
+        badge(m.status || "UNKNOWN") + '</td><td class="nowrap">' +
+        (m.last_seen ? esc(fmtTime(new Date(m.last_seen * 1000).toISOString())) : "—") + "</td><td>" +
+        (m.stale ? badge("FAILED", "过期") : badge("SUCCESS", "正常")) + "</td></tr>";
+    });
+    h += "</tbody></table></div>";
+  }
+  h += "</div></div></div>";
+  $("v-ops").innerHTML = h;
+}
+
+/* ---------- 系统能力 ---------- */
+function renderSystem() {
+  var c = S.caps || {};
+  var codes = c.error_codes || [];
+  var sev = S.filters.codeSev || "all";
+  var h = '<div class="kpi-grid">' +
+    kpi("错误码", codes.length, "稳定编码目录", "alert", "") +
+    kpi("插件", (c.plugins || []).length, "已注册扩展", "cpu", "") +
+    kpi("传输", c.transport || "—", "默认单机进程内", "server", "") +
+    kpi("审计链", c.audit_chain ? "有效" : "异常", chainsDesc(), "audit", c.audit_chain ? "ok" : "danger") +
+    "</div>";
+  h += '<div class="card"><div class="card-head"><h2>能力状态</h2></div><div class="card-body"><dl class="kv-grid">' +
+    "<dt>执行器</dt><dd>" + (c.executor ? badge("SUCCESS", "已启用") : "未启用（仅编排）") + "</dd>" +
+    "<dt>守护循环</dt><dd>" + (c.daemon ? badge("SUCCESS", "已接入") : "未接入") + "</dd>" +
+    "<dt>插件</dt><dd>" + esc((c.plugins || []).join(", ") || "无") + "</dd>" +
+    "<dt>传输</dt><dd>" + esc(c.transport || "—") + "</dd>" +
+    "<dt>通知</dt><dd>" + esc(c.notifier || "—") + "</dd>" +
+    "<dt>审计导出</dt><dd><button class=\"btn btn-sm\" data-action=\"export-audit\">导出批次 JSON</button></dd>" +
+    "</dl></div></div>";
+  h += '<div class="card"><div class="card-head"><h2>错误码目录</h2><span class="sub">按严重级别分类</span></div>' +
+    '<div class="card-body"><div class="toolbar">' +
+    '<input class="input sm" id="code-search" placeholder="搜索错误码 / 说明" value="' + esc(S.filters.code) + '" style="width:240px">' +
+    '<div class="chip-row">' + codeChip("all", "全部") + codeChip("INFO", "INFO") +
+    codeChip("WARN", "WARN") + codeChip("CRITICAL", "CRITICAL") + "</div></div>" +
+    '<div id="code-rows"></div></div></div>';
+  $("v-system").innerHTML = h;
+  var box = $("code-search");
+  box.addEventListener("input", function () { S.filters.code = box.value; renderCodeRows(); });
+  renderCodeRows();
+}
+function chainsDesc() {
+  var a = S.auditRecent || S.audit || {};
+  return (a.total || 0) + " 条事件";
+}
+function codeChip(key, label) {
+  return '<button class="chip ' + ((S.filters.codeSev || "all") === key ? "on" : "") +
+    '" data-action="code-filter" data-key="' + key + '">' + label + "</button>";
+}
+function renderCodeRows() {
+  var box = $("code-rows");
+  if (!box) return;
+  var codes = ((S.caps || {}).error_codes) || [];
+  var q = (S.filters.code || "").toLowerCase();
+  var sev = S.filters.codeSev || "all";
+  var list = codes.filter(function (e) {
+    if (sev !== "all" && e.severity !== sev) return false;
+    return !q || (e.code + " " + e.description).toLowerCase().indexOf(q) >= 0;
+  });
+  if (!list.length) {
+    box.innerHTML = emptyState("没有匹配的错误码", "调整筛选条件。");
+    return;
+  }
+  var h = '<div class="table-wrap"><table><thead><tr><th>错误码</th><th>级别</th><th>可重试</th><th>说明</th></tr></thead><tbody>';
+  list.forEach(function (e) {
+    h += '<tr><td><span class="mono">' + esc(e.code) + "</span></td><td>" + badge(e.severity) +
+      "</td><td>" + (e.retryable ? "是" : "否") + "</td><td>" + esc(e.description) + "</td></tr>";
+  });
+  box.innerHTML = h + "</tbody></table></div>";
+}
+
+/* ---------- 迁移包 ---------- */
+function renderBundle() {
+  var opts = S.instances.map(function (i) {
+    return '<option value="' + esc(i.instance_id) + '">' + esc(i.instance_id) + "</option>";
+  }).join("");
+  var h = '<div class="grid-2"><div class="card"><div class="card-head"><h2>创建迁移包</h2>' +
+    '<span class="sub">打包定义，不打包现场事实</span></div><div class="card-body">' +
+    '<div class="field"><label>实例</label><select class="select" id="b-inst">' + (opts || '<option value="">无实例</option>') + "</select></div>" +
+    '<div class="field"><label>输出路径（绝对路径）</label><input class="input" id="b-out" placeholder="例如 /var/lib/ota/inst-robot.tar.gz"></div>' +
+    '<div class="field"><label>脚本根目录</label><input class="input" id="b-scripts" value="scripts" placeholder="scripts"></div>' +
+    '<div class="field"><label class="check"><input type="checkbox" id="b-arc"> 包含版本档</label>' +
+    '<label class="check" style="margin-top:4px"><input type="checkbox" id="b-mem"> 保留成员快照（标记待核对）</label></div>' +
+    '<button class="btn btn-primary" data-action="bundle-create"' + (writable() ? "" : " disabled") + ">" +
+    icon("package") + "创建包</button></div></div>" +
+    '<div class="card"><div class="card-head"><h2>检查 / 导入</h2><span class="sub">逐文件 SHA-256</span></div><div class="card-body">' +
+    '<div class="field"><label>包路径</label><input class="input" id="b-path" placeholder="bundle.tar.gz 的绝对路径"></div>' +
+    '<div class="row" style="display:flex;gap:8px;flex-wrap:wrap">' +
+    '<button class="btn" data-action="bundle-inspect">查看</button>' +
+    '<button class="btn" data-action="bundle-verify">校验</button>' +
+    '<button class="btn btn-primary" data-action="bundle-import"' + (writable() ? "" : " disabled") + '>导入</button></div>' +
+    '<p class="faint" style="font-size:11.5px;margin-top:10px">包内 manifest 逐文件哈希，pack/unpack 都校验；篡改即拒绝。导入默认清空成员快照。</p>' +
+    '<div id="b-result" style="margin-top:14px"></div></div></div></div>' +
+    '<div class="card"><div class="card-head"><h2>迁移边界</h2></div><div class="card-body"><dl class="kv-grid">' +
+    "<dt>包含</dt><dd>实例定义、类型模板、规则版本、脚本集、可选版本档</dd>" +
+    "<dt>不包含</dt><dd>切换单、实例锁、任务租约、审计链、设备实时状态</dd>" +
+    "<dt>导入后</dt><dd>需重新对齐成员与目标版本；审计从新节点本地重新累积</dd>" +
+    "</dl></div></div>";
+  $("v-bundle").innerHTML = h;
+  if (S.bundleResult) $("b-result").innerHTML = S.bundleResult;
+}
+function renderBundleResult(html) {
+  S.bundleResult = html;
+  var box = $("b-result");
+  if (box) box.innerHTML = html;
+}
+async function bundleCreate() {
+  try {
+    var out = $("b-out").value.trim();
+    if (!out) throw new Error("请填写输出包路径（绝对路径）");
+    var r = await api("bundle/create", {
+      instance_id: $("b-inst").value, output: out,
+      scripts_root: $("b-scripts").value.trim(), with_archives: $("b-arc").checked,
+      with_members: $("b-mem").checked, operator: operator()
+    });
+    $("b-path").value = r.bundle;
+    toast("ok", "迁移包已创建", r.files + " 个文件 · " + shortHash(r.bundle_hash));
+    renderBundleResult('<dl class="kv-grid">' +
+      "<dt>实例</dt><dd>" + esc(r.instance_id) + "</dd>" +
+      "<dt>文件数</dt><dd>" + esc(r.files) + "</dd>" +
+      "<dt>包哈希</dt><dd><span class=\"hash\">" + esc(r.bundle_hash) + "</span></dd>" +
+      "<dt>路径</dt><dd><span class=\"mono\">" + esc(r.bundle) + "</span></dd></dl>");
+  } catch (e) { toast("err", "创建失败", e.message); }
+}
+async function bundleInspect(verify) {
+  try {
+    var p = $("b-path").value.trim();
+    if (!p) throw new Error("请填写包路径");
+    var r = await api("bundle/inspect?path=" + encodeURIComponent(p) + (verify ? "&verify=1" : ""));
+    var m = r.manifest || {};
+    var h = '<dl class="kv-grid">' +
+      "<dt>实例</dt><dd>" + esc(r.instance_id) + "</dd>" +
+      "<dt>包版本</dt><dd>" + esc(r.bundle_version) + "</dd>" +
+      "<dt>文件数</dt><dd>" + esc(r.files) + "</dd>" +
+      "<dt>校验</dt><dd>" + (r.valid ? badge("SUCCESS", "通过") : badge("FAILED", "失败")) + "</dd>" +
+      (m.created_at ? "<dt>创建时间</dt><dd>" + esc(fmtTime(m.created_at)) + "</dd>" : "") +
+      (m.script_set_id ? "<dt>脚本集</dt><dd>" + esc(m.script_set_id) + " v" + esc(m.script_version || "") + "</dd>" : "") +
+      "</dl>";
+    if ((r.problems || []).length) {
+      h += '<div class="code-block" style="margin-top:10px">' +
+        esc(r.problems.slice(0, 20).map(function (x) { return x.path + ": " + x.reason; }).join("\n")) + "</div>";
+    }
+    renderBundleResult(h);
+    toast(verify ? (r.valid ? "ok" : "err") : "info", verify ? (r.valid ? "校验通过" : "校验失败") : "已读取包信息",
+      r.files + " 个文件");
+  } catch (e) { toast("err", "读取失败", e.message); }
+}
+async function bundleImport() {
+  var p = $("b-path").value.trim();
+  if (!p) { toast("err", "导入失败", "请填写包路径"); return; }
+  var ok = await confirmAction({
+    title: "导入迁移包", ok: "导入", text: "将覆盖同名实例定义与脚本文件；现场状态不会导入。",
+    detail: p
+  });
+  if (!ok) return;
+  try {
+    var r = await api("bundle/import", { path: p, scripts_root: "scripts", operator: operator() });
+    toast("ok", "已导入实例 " + r.instance_id, "脚本 " + r.scripts_copied.length + " 个 · " + r.note);
+    renderBundleResult('<div class="code-block">' + esc(JSON.stringify(r, null, 2)) + "</div>");
+    await refresh({ silent: true });
+  } catch (e) { toast("err", "导入失败", e.message); }
+}
+
+/* ---------- 模拟控制台 ---------- */
+function renderSimulation() {
+  var opts = S.catalog.map(function (c) {
+    return '<option value="' + esc(c.name) + '"' + (S.simScenario === c.name ? " selected" : "") + ">" +
+      esc(c.name) + " · " + esc(c.description) + "</option>";
+  }).join("");
+  var h = '<div class="card"><div class="card-head"><h2>模拟场景</h2><span class="sub">' +
+    S.catalog.length + ' 个确定性场景 · 虚拟时钟</span></div><div class="card-body">' +
+    '<div class="row" style="display:flex;gap:8px;flex-wrap:wrap;align-items:center">' +
+    '<select class="select" id="sim-scene" style="min-width:340px">' + (opts || '<option value="">无场景</option>') + "</select>" +
+    '<button class="btn btn-primary" data-action="sim-run">' + icon("play") + "运行场景</button>" +
+    '<span class="faint" style="font-size:11.5px">结果来自生产执行器与确定性虚拟时钟</span></div>' +
+    '<div id="sim-result" style="margin-top:14px">' + (S.simResult || '<p class="faint" style="font-size:12px">选择场景后运行；脚本由业务实现，模拟即交付形态。</p>') + "</div></div></div>" +
+    '<div class="card"><div class="card-head"><h2>运行历史</h2><span class="sub">本次会话</span></div><div class="card-body tight">';
+  if (!S.simHistory.length) {
+    h += '<div class="table-empty">尚未运行场景</div>';
+  } else {
+    h += '<div class="table-wrap"><table><thead><tr><th>场景</th><th class="num">耗时</th><th class="num">预期断言</th><th>时间</th></tr></thead><tbody>';
+    S.simHistory.forEach(function (x) {
+      h += '<tr><td class="mono">' + esc(x.scenario) + '</td><td class="num">' + esc(x.elapsed) + "s</td>" +
+        '<td class="num">' + esc(x.assertions) + "</td><td>" + esc(fmtTime(x.at)) + "</td></tr>";
+    });
+    h += "</tbody></table></div>";
+  }
+  h += "</div></div>";
+  $("v-simulation").innerHTML = h;
+}
+async function runSimulation() {
+  var sel = $("sim-scene");
+  if (!sel || !sel.value) { toast("err", "无可用场景", "请先确认模拟注册表"); return; }
+  var name = sel.value;
+  S.simScenario = name;
+  var box = $("sim-result");
+  box.innerHTML = '<p class="faint">正在运行 ' + esc(name) + "…</p>";
+  try {
+    var r = await api("simulation/run", { scenario: name });
+    S.simHistory.unshift({ scenario: r.scenario, elapsed: r.elapsed_sec, assertions: r.expected_assertions, at: r.ran_at || new Date().toISOString() });
+    S.simHistory = S.simHistory.slice(0, 12);
+    S.simResult = '<div class="kpi-grid" style="margin-bottom:12px">' +
+      kpi("场景", r.scenario, r.description || "", "play", "accent", true) +
+      kpi("耗时", r.elapsed_sec + "s", "虚拟时钟 + 生产执行器", "clock", "") +
+      kpi("预期断言", r.expected_assertions, "确定性可复现", "shield", "ok") + "</div>" +
+      '<details><summary class="muted" style="cursor:pointer;font-size:12px">结构化结果</summary>' +
+      '<pre class="code-block" style="margin-top:8px">' + esc(JSON.stringify(r.data, null, 2)) + "</pre></details>";
+    box.innerHTML = S.simResult;
+    toast("ok", "模拟完成", name + " · " + r.elapsed_sec + "s");
+    renderSimulationHistoryOnly();
+  } catch (e) {
+    box.innerHTML = emptyState("模拟失败", e.message);
+    toast("err", "模拟失败", e.message);
+  }
+}
+function renderSimulationHistoryOnly() {
+  var h = '<div class="card"><div class="card-head"><h2>运行历史</h2><span class="sub">本次会话</span></div>' +
+    '<div class="card-body tight">';
+  if (!S.simHistory.length) {
+    h += '<div class="table-empty">尚未运行场景</div>';
+  } else {
+    h += '<div class="table-wrap"><table><thead><tr><th>场景</th><th class="num">耗时</th>' +
+      '<th class="num">预期断言</th><th>时间</th></tr></thead><tbody>';
+    S.simHistory.forEach(function (x) {
+      h += '<tr><td class="mono">' + esc(x.scenario) + '</td><td class="num">' + esc(x.elapsed) +
+        's</td><td class="num">' + esc(x.assertions) + "</td><td>" + esc(fmtTime(x.at)) + "</td></tr>";
+    });
+    h += "</tbody></table></div>";
+  }
+  h += "</div></div>";
+  var cards = document.querySelectorAll("#v-simulation > .card");
+  if (cards.length > 1) cards[1].outerHTML = h;
+}
+
+/* ---------- 连接设置 ---------- */
+function openSettings(hint) {
+  var m = S.meta || {};
+  var body = (hint ? '<p class="badge err" style="margin-bottom:12px">' + esc(hint) + "</p>" : "") +
+    '<div class="field"><label>访问 Token（Bearer）</label><input class="input" id="set-token" type="password" autocomplete="off" placeholder="服务端 --token 的值；未启用则留空" value="' +
+    esc(sessionStorage.getItem("ota.token") || "") + '"></div>' +
+    '<div class="field"><label>操作者</label><input class="input" id="set-op" value="' + esc(operator()) + '"></div>' +
+    '<div class="field"><label>服务信息</label><div class="code-block">' +
+    esc(JSON.stringify({ node: m.node, level: m.level, writable: m.writable,
+                         config_root: m.config_root, version: m.version,
+                         token_required: m.token_required }, null, 2)) + "</div></div>" +
+    '<p class="faint" style="font-size:11.5px">Token 与操作者只保存在本标签页 sessionStorage，不落盘。</p>';
+  openModal({
+    title: "连接设置", body: body,
+    foot: '<button class="btn" data-close="1">取消</button><button class="btn" id="test-conn">测试连接</button>' +
+      '<button class="btn btn-primary" id="save-settings">保存</button>',
+    onOpen: function () {
+      $("modal-foot").querySelector("[data-close]").addEventListener("click", closeModal);
+    }
+  });
+  $("test-conn").addEventListener("click", function () {
+    var t = $("set-token").value.trim();
+    fetch("/api/health", { headers: t ? { Authorization: "Bearer " + t } : {} })
+      .then(function (r) { return r.json(); })
+      .then(function (d) {
+        if (d.ok) toast("ok", "连接正常", "节点 " + d.data.node + " · L" + d.data.level + " · " + (d.data.writable ? "可写" : "只读"));
+        else toast("err", "连接失败", d.error || "未知错误");
+      })
+      .catch(function (e) { toast("err", "连接失败", e.message); });
+  });
+  $("save-settings").addEventListener("click", async function () {
+    sessionStorage.setItem("ota.token", $("set-token").value.trim());
+    sessionStorage.setItem("ota.operator", $("set-op").value.trim() || "web");
+    closeModal();
+    toast("ok", "设置已保存", "当前操作者 " + operator());
+    await refresh({ silent: true });
+  });
+}
+
+/* ---------- 动作分发 ---------- */
+function handleAction(action, el) {
+  var id = el.getAttribute("data-id") || "";
+  switch (action) {
+    case "refresh": refresh(); break;
+    case "settings": openSettings(); break;
+    case "close-drawer": closeDrawer(); break;
+    case "new-instance": newInstanceModal(); break;
+    case "edit-instance": editInstanceModal(id); break;
+    case "delete-instance": deleteInstance(id); break;
+    case "open-inst": openInstance(id); break;
+    case "inst-filter": S.filters.instState = el.getAttribute("data-key") || "all"; renderInstances(); break;
+    case "new-run": createRun(el.getAttribute("data-instance") || id); break;
+    case "run": actRun(id, el.getAttribute("data-op")); break;
+    case "run-filter": S.filters.runState = el.getAttribute("data-key") || "all"; renderRuns(); break;
+    case "open-arch": openArchive(id); break;
+    case "publish-version": publishVersionModal(); break;
+    case "resolve-version": resolveVersionModal(); break;
+    case "gc-version": gcVersionModal(); break;
+    case "audit-page": {
+      var dir = el.getAttribute("data-page");
+      S.auditPage = Math.max(0, S.auditPage + (dir === "next" ? 1 : -1));
+      loadAudit();
+      break;
+    }
+    case "export-audit": exportAudit(); break;
+    case "import-audit": importAudit(); break;
+    case "reload-config": postSimple("config/reload", "配置重载"); break;
+    case "plan-recheck": loadConfig(true); break;
+    case "tick": postSimple("tick", "超时扫描"); break;
+    case "cascade": postSimple("cascade-report", "级联上报"); break;
+    case "code-filter": S.filters.codeSev = el.getAttribute("data-key") || "all"; renderSystem(); break;
+    case "bundle-create": bundleCreate(); break;
+    case "bundle-inspect": bundleInspect(false); break;
+    case "bundle-verify": bundleInspect(true); break;
+    case "bundle-import": bundleImport(); break;
+    case "sim-run": runSimulation(); break;
+    case "go": go(el.getAttribute("data-tab")); break;
+    default: break;
+  }
+}
+
+async function postSimple(path, label) {
+  try {
+    var r = await api(path, { operator: operator() });
+    var extra = (r && r.timeouts && r.timeouts.length) ? " · " + r.timeouts.length + " 项超时"
+      : (r && r.loaded ? " · 已加载 " + r.loaded.length + " 个实例" : "");
+    toast("ok", label + " 完成", extra.replace(/^ · /, ""));
+    await refresh({ silent: true });
+  } catch (e) { toast("err", label + "失败", e.message); }
+}
+
+/* ---------- 事件绑定 ---------- */
+function isEditing() {
+  var el = document.activeElement;
+  return !!(el && /INPUT|TEXTAREA|SELECT/.test(el.tagName));
+}
+
+function bind() {
+  $("btn-theme").addEventListener("click", function () { setTheme(S.theme === "dark" ? "light" : "dark"); });
+  $("btn-refresh").addEventListener("click", function () { refresh(); });
+  $("btn-settings").addEventListener("click", function () { openSettings(); });
+  $("btn-drawer-close").addEventListener("click", closeDrawer);
+  $("btn-modal-close").addEventListener("click", closeModal);
+  $("btn-menu").addEventListener("click", function () {
+    var app = document.querySelector(".app");
+    app.classList.toggle("nav-open");
+    $("scrim").hidden = !app.classList.contains("nav-open") && !drawerOpen();
+  });
+  $("auto-refresh").addEventListener("change", function () {
+    S.auto = this.checked;
+    toast("info", S.auto ? "自动刷新已开启" : "自动刷新已暂停", "间隔 15 秒");
+  });
+  var gs = $("global-search");
+  var searchTimer = null;
+  gs.addEventListener("input", function () {
+    var v = gs.value.trim();
+    clearTimeout(searchTimer);
+    searchTimer = setTimeout(function () {
+      if (!v) { S.filters.inst = ""; S.filters.arch = ""; S.filters.run = ""; renderView(S.view); return; }
+      if (S.view === "instances") { S.filters.inst = v; renderInstances(); }
+      else if (S.view === "archives") { S.filters.arch = v; renderArchives(); }
+      else if (S.view === "audit") { S.filters.auditQ = v; S.auditPage = 0; loadAudit(); }
+      else { S.filters.run = v; go("runs"); }
+    }, 220);
+  });
+  $("scrim").addEventListener("click", function () {
+    var app = document.querySelector(".app");
+    if (drawerOpen()) closeDrawer();
+    app.classList.remove("nav-open");
+    $("scrim").hidden = !drawerOpen() && !app.classList.contains("nav-open");
+  });
+  document.addEventListener("click", function (e) {
+    var copyEl = e.target.closest("[data-copy]");
+    if (copyEl) { copyText(copyEl.getAttribute("data-copy"), copyEl); return; }
+    var tabEl = e.target.closest("[data-tab]");
+    if (tabEl) { go(tabEl.getAttribute("data-tab")); return; }
+    var closeEl = e.target.closest("[data-close]");
+    if (closeEl) { closeModal(); return; }
+    // 按钮动作必须先于行级详情，否则行内按钮会被行点击吞掉
+    var actEl = e.target.closest("[data-action]");
+    if (actEl) { handleAction(actEl.getAttribute("data-action"), actEl); return; }
+    var runEl = e.target.closest("[data-open-run]");
+    if (runEl) { openRun(runEl.getAttribute("data-open-run")); return; }
+    var instEl = e.target.closest("[data-open-inst]");
+    if (instEl) { openInstance(instEl.getAttribute("data-open-inst")); return; }
+    var archEl = e.target.closest("[data-open-arch]");
+    if (archEl) { openArchive(archEl.getAttribute("data-open-arch")); return; }
+    var evEl = e.target.closest("[data-open-event]");
+    if (evEl) { openEvent(evEl.getAttribute("data-open-event")); }
+  });
+  document.addEventListener("keydown", function (e) {
+    var typing = isEditing();
+    if (e.key === "/" && !typing) {
+      e.preventDefault();
+      $("global-search").focus();
+    } else if (e.key === "Escape") {
+      if (modalOpen()) closeModal();
+      else if (drawerOpen()) closeDrawer();
+      else document.querySelector(".app").classList.remove("nav-open");
+    } else if ((e.key === "r" || e.key === "R") && !typing && !e.metaKey && !e.ctrlKey) {
+      refresh();
+    }
+  });
+  window.addEventListener("hashchange", function () {
+    var v = (location.hash || "").replace(/^#\/?/, "");
+    if (PAGES[v] && v !== S.view) go(v, true);
+  });
+}
+
+function init() {
+  var saved = localStorage.getItem("ota.theme");
+  var prefersLight = window.matchMedia && window.matchMedia("(prefers-color-scheme: light)").matches;
+  setTheme(saved || (prefersLight ? "light" : "dark"));
+  var hash = (location.hash || "").replace(/^#\/?/, "");
+  var view = PAGES[hash] ? hash : "dash";
+  bind();
+  go(view, true);
+  refresh({ silent: true });
+  setInterval(function () {
+    if (S.auto && !document.hidden && !modalOpen() && !drawerOpen() && !isEditing()) {
+      refresh({ silent: true });
+    }
+  }, 15000);
+}
+
+init();
+})();
+

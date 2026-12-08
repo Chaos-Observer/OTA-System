@@ -4,8 +4,20 @@
 场景函数放在 sim/ 下，返回结构化 dict；本模块只做注册、元数据与超时保护。
 """
 
+import glob
+import os
+import shutil
+import tempfile
+import threading
 import time
 from typing import Callable, Dict
+
+_SIM_LOCK = threading.Lock()   # 串行运行，避免并发清理对方的沙箱目录
+
+def _sandboxes():
+    base = tempfile.gettempdir()
+    return (set(glob.glob(os.path.join(base, "ota_sim_*"))) |
+            set(glob.glob(os.path.join(base, "multi_*"))))
 
 # 场景名 -> (函数, 说明, 预期断言数)
 SCENARIOS: Dict[str, tuple] = {}
@@ -27,13 +39,26 @@ def run_scenario(name: str, params: dict = None) -> dict:
         raise ValueError("未知场景: " + name)
     fn, desc, expected = SCENARIOS[name]
     params = params or {}
-    t0 = time.time()
-    data = fn(**params) if params else fn()
-    elapsed = round(time.time() - t0, 3)
+    with _SIM_LOCK:
+        before = _sandboxes()
+        t0 = time.time()
+        try:
+            data = fn(**params) if params else fn()
+        finally:
+            # 场景运行完即清理本次新建的沙箱，长期运行的 Web 服务不会堆积。
+            # Windows 上必须先关闭 SQLite 连接，否则文件被占用导致删除失败。
+            try:
+                from sim.scenario import SimScenario
+                SimScenario.close_all()
+            except Exception:
+                pass
+            for d in _sandboxes() - before:
+                shutil.rmtree(d, ignore_errors=True)
+        elapsed = round(time.time() - t0, 3)
     return {
         "scenario": name, "description": desc, "elapsed_sec": elapsed,
         "expected_assertions": expected, "data": data,
-        "ran_at": __import__("datetime").datetime.now().isoformat(timespec="seconds"),
+        "ran_at": __import__("datetime").datetime.now().astimezone().isoformat(timespec="seconds"),
     }
 
 

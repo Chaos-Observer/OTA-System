@@ -329,11 +329,100 @@ def s12():
     check("模拟控制台" in html, "页面标签 模拟控制台", "存在")
 
 
+def headers_of(path):
+    url = "http://127.0.0.1:%d%s" % (PORT, path)
+    with urllib.request.urlopen(url, timeout=5) as resp:
+        return resp.status, {k.lower(): v for k, v in resp.headers.items()}
+
+
+def s13():
+    banner("S13", "控制台增强：元信息 / 审计分页 / 时间线 / 安全头")
+    code, body, _ = req("/api/meta")
+    m = body.get("data", {})
+    check(code == 200 and m.get("status") == "ok" and m.get("writable") is True
+          and bool(m.get("node")), "meta 接口", m.get("version") + "/" + str(m.get("node")))
+    check(bool(m.get("version")) and bool(m.get("config_root"))
+          and m.get("features", {}).get("simulation") is True, "meta 字段完整", m.get("features"))
+
+    st, hd = headers_of("/")
+    csp = hd.get("content-security-policy", "")
+    check(st == 200 and "default-src 'self'" in csp and "script-src 'self'" in csp,
+          "CSP 安全头", csp[:56])
+    check(hd.get("x-frame-options") == "DENY" and hd.get("referrer-policy") == "no-referrer",
+          "防嵌套与 Referrer 策略", hd.get("x-frame-options"))
+
+    code, body, _ = req("/api/audit?offset=0&limit=2")
+    d = body.get("data", {})
+    check(code == 200 and len(d.get("events", [])) == 2 and d.get("limit") == 2
+          and d.get("total", 0) >= 2, "审计分页", "%s/%s" % (d.get("offset"), d.get("total")))
+    first_id = d["events"][0]["event_id"]
+    code, body2, _ = req("/api/audit?offset=1&limit=2")
+    check(body2["data"]["events"][0]["event_id"] != first_id, "审计翻页位移", first_id)
+    code, body3, _ = req("/api/audit?last=3")
+    check(len(body3["data"]["events"]) == 3 and "offset" not in body3["data"],
+          "审计 last 兼容", len(body3["data"]["events"]))
+    code, body4, _ = req("/api/audit?type=instance_created")
+    evs = body4["data"]["events"]
+    check(bool(evs) and all(e["event_type"] == "instance_created" for e in evs),
+          "审计按类型过滤", len(evs))
+    code, body5, _ = req("/api/audit?q=robot-mcu")
+    check(body5["data"]["total"] >= 1, "审计关键字过滤", body5["data"]["total"])
+
+    runs = req("/api/runs")[1]["data"]
+    rid = runs[0]["run_id"]
+    code, body6, _ = req("/api/runs/%s/timeline" % rid)
+    t = body6.get("data", {})
+    related = all(
+        e["payload"].get("run_id") == rid
+        or str(e["payload"].get("task_id", "")).startswith(rid + "-")
+        for e in t.get("events", []))
+    check(code == 200 and t.get("count", 0) >= 5 and related,
+          "切换单时间线（含任务事件）", t.get("count"))
+
+    code, body7, _ = req("/api/config/manifests")
+    ms = body7.get("data", [])
+    check(code == 200 and len(ms) == 2 and all(x["name"].endswith(".json") for x in ms),
+          "manifest 列表", len(ms))
+
+    ok1 = req("/api/simulation/run", "POST", {"scenario": "extended.approval"})
+    ok2 = req("/api/simulation/run", "POST", {"scenario": "extended.approval"})
+    check(ok1[0] == 200 and ok1[1].get("ok") and ok2[0] == 200 and ok2[1].get("ok"),
+          "模拟可重复运行（沙箱隔离）",
+          "%.3fs / %.3fs" % (ok1[1]["data"]["elapsed_sec"], ok2[1]["data"]["elapsed_sec"]))
+
+    iid = "inst-e2e-meta"
+    payload = {
+        "instance_id": iid, "device_type": "robot-mcu-v2", "type_id": "mcu_firmware",
+        "member_snapshot": ["DEV-META"], "version": "1.0.0",
+        "script_set_id": "scripts-mcu-v2", "script_version": "1.0.0",
+        "strategy": {"timeout_sec": 60, "retry_count": 1, "concurrency": 0},
+    }
+    code, body8, _ = req("/api/config/instances", "POST", payload)
+    check(code == 200, "新建实例配置", body8.get("data", {}).get("instance_id"))
+    code, body9, _ = req("/api/instances")
+    check(any(i["instance_id"] == iid for i in body9["data"]),
+          "新实例进入运行库（无需手动 reload）", len(body9["data"]))
+    req("/api/config/instances/" + iid + "/delete", "POST", {"instance_id": iid})
+
+    html = req("/")[1].decode("utf-8")
+    js = req("/app.js")[1].decode("utf-8")
+    css = req("/style.css")[1].decode("utf-8")
+    check("onclick=" not in html, "HTML 无内联事件（CSP 兼容）", "无 onclick")
+    check("lang=\"zh-CN\"" in html and "viewport" in html and "skip-link" in html,
+          "HTML 语义与可访问性", "lang/viewport/skip-link")
+    check("data-theme" in html and "--accent" in css and 'html[data-theme="light"]' in css,
+          "设计令牌与双主题", "--accent + light")
+    check("prefers-reduced-motion" in css, "动效降级", "reduced-motion")
+    for fn in ("loadAudit", "openEvent", "openInstance", "setTheme", "openDrawer",
+               "confirmAction", "renderCodeRows"):
+        check(fn in js, "前端函数 " + fn, "存在")
+
+
 def main():
     shutil.rmtree(WORK, ignore_errors=True)
     p = start(PORT, writable=True)
     try:
-        for f in (s1, s2, s3, s4, s5, s6, s7, s8, s9, s10, s11, s12):
+        for f in (s1, s2, s3, s4, s5, s6, s7, s8, s9, s10, s11, s12, s13):
             f()
     finally:
         stop(p)

@@ -1,7 +1,9 @@
 # -*- coding: utf-8 -*-
 """多实例与全功能矩阵模拟 - 每组场景返回可断言的结构化结果。"""
 
+import atexit
 import os
+import shutil
 import tempfile
 from typing import Dict, List
 
@@ -17,6 +19,7 @@ from ota.executor import Executor
 
 def base(clock=None, notifier=None):
     d = tempfile.mkdtemp(prefix="multi_")
+    atexit.register(shutil.rmtree, d, True)
     clk = clock or SimClock()
     fw = Framework(1, Store(os.path.join(d, "ota.db")),
                    AuditLog(os.path.join(d, "audit.wal")), clock=clk,

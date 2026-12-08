@@ -5,7 +5,10 @@
 不修改 ota/ 包任何代码。
 """
 
+import atexit
 import os
+import shutil
+import tempfile
 from typing import Dict, List, Optional
 
 from ota import AuditLog, Framework, Rollout, Store
@@ -39,8 +42,9 @@ class SimScenario:
         self.boundary = BoundaryLog(self.clock)
         self.clock.boundary = self.boundary
         self.network = Network(self.clock, self.boundary)
-        self.root = os.path.join(ROOT, ".ota-state", "sim_%s_%d" % (name, os.getpid()))
-        os.makedirs(self.root, exist_ok=True)
+        # 每次运行使用独立临时目录：重复运行同一场景不会复用上一次的锁与切换单
+        self.root = tempfile.mkdtemp(prefix="ota_sim_%s_" % name)
+        atexit.register(shutil.rmtree, self.root, True)
         self.nodes: List[SimNode] = []
         self.trace: List[dict] = []
         for level in range(1, levels + 1):
@@ -60,6 +64,23 @@ class SimScenario:
         self.started: set = set()
         self.daemon_count = 0
         self._synced = False
+        SimScenario._open.append(self)
+
+    _open = []
+
+    def close(self) -> None:
+        """关闭底层 SQLite 连接，便于 Windows 上删除沙箱目录。"""
+        for node in self.nodes:
+            try:
+                node.fw.store.close()
+            except Exception:
+                pass
+
+    @classmethod
+    def close_all(cls) -> None:
+        for sc in list(cls._open):
+            sc.close()
+        cls._open.clear()
 
     @property
     def fw(self) -> Framework:

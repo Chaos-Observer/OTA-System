@@ -1,45 +1,145 @@
 <!DOCTYPE html>
-<html lang="zh-CN">
+<html lang="zh-CN" data-theme="dark">
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
-<title>OTA 实例管理</title>
+<meta name="color-scheme" content="dark light">
+<meta name="description" content="OTA 管理编排控制台：实例、版本档、切换单、审计、级联视图与模拟验证">
+<title>OTA 控制台 · 管理编排层</title>
 <link rel="stylesheet" href="/style.css">
 </head>
 <body>
-<div class="wrap">
-  <div class="top">
-    <div><h1>OTA 实例管理</h1><div class="sub" id="subtitle">正在连接…</div></div>
-    <div class="row" style="margin:0">
-      <label class="sub">Token <input id="token" type="password" placeholder="可选" style="width:110px"></label>
-      <label class="sub"><input id="readonly" type="checkbox" checked> 只读</label>
-      <button class="act" onclick="refresh()">刷新</button>
+<a class="skip-link" href="#content">跳到主内容</a>
+<div class="app">
+  <aside class="sidebar" id="sidebar" aria-label="主导航">
+    <div class="brand">
+      <span class="brand-mark" aria-hidden="true">OTA</span>
+      <span class="brand-text"><strong>OTA 控制台</strong><small id="brand-sub">管理编排层</small></span>
     </div>
+    <nav class="nav" id="nav">
+      <button class="nav-item on" data-tab="dash" type="button">
+        <svg viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="3" width="7" height="7" rx="1.5"/><rect x="14" y="3" width="7" height="7" rx="1.5"/><rect x="3" y="14" width="7" height="7" rx="1.5"/><rect x="14" y="14" width="7" height="7" rx="1.5"/></svg>
+        <span>仪表盘</span>
+      </button>
+      <button class="nav-item" data-tab="instances" type="button">
+        <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M21 8l-9-5-9 5v8l9 5 9-5V8z"/><path d="M3 8l9 5 9-5"/><path d="M12 13v8"/></svg>
+        <span>实例</span>
+      </button>
+      <button class="nav-item" data-tab="archives" type="button">
+        <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 2 2 7l10 5 10-5-10-5z"/><path d="M2 12l10 5 10-5"/><path d="M2 17l10 5 10-5"/></svg>
+        <span>版本档</span>
+      </button>
+      <button class="nav-item" data-tab="runs" type="button">
+        <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M21 2v6h-6"/><path d="M3 12a9 9 0 0 1 15-6.7L21 8"/><path d="M3 22v-6h6"/><path d="M21 12a9 9 0 0 1-15 6.7L3 16"/></svg>
+        <span>切换单</span>
+      </button>
+      <button class="nav-item" data-tab="audit" type="button">
+        <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M9 5H7a2 2 0 0 0-2 2v12a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2V7a2 2 0 0 0-2-2h-2"/><rect x="9" y="3" width="6" height="4" rx="1"/><path d="M9 12h6M9 16h6"/></svg>
+        <span>审计</span>
+      </button>
+      <button class="nav-item" data-tab="config" type="button">
+        <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 21v-7M4 10V3M12 21v-9M12 8V3M20 21v-5M20 12V3"/><circle cx="4" cy="12" r="2"/><circle cx="12" cy="8" r="2"/><circle cx="20" cy="14" r="2"/></svg>
+        <span>配置中心</span>
+      </button>
+      <button class="nav-item" data-tab="ops" type="button">
+        <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M22 12h-4l-3 9L9 3l-3 9H2"/></svg>
+        <span>运行监控</span>
+      </button>
+      <button class="nav-item" data-tab="system" type="button">
+        <svg viewBox="0 0 24 24" aria-hidden="true"><rect x="5" y="5" width="14" height="14" rx="2"/><rect x="9" y="9" width="6" height="6" rx="1"/><path d="M9 2v3M15 2v3M9 19v3M15 19v3M2 9h3M2 15h3M19 9h3M19 15h3"/></svg>
+        <span>系统能力</span>
+      </button>
+      <button class="nav-item" data-tab="bundle" type="button">
+        <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M21 8l-9-5-9 5v8l9 5 9-5V8z"/><path d="M3.3 7.5 12 12l8.7-4.5"/><path d="M12 22V12"/></svg>
+        <span>迁移包</span>
+      </button>
+      <button class="nav-item" data-tab="simulation" type="button">
+        <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M10 8.5l6 3.5-6 3.5v-7z"/></svg>
+        <span>模拟控制台</span>
+      </button>
+    </nav>
+    <div class="side-foot">
+      <div class="node-card" id="node-card">
+        <span class="dot" id="health-dot" title="服务状态"></span>
+        <span class="node-info"><strong id="node-name">节点 …</strong><small id="node-meta">正在连接</small></span>
+      </div>
+      <button class="icon-btn" id="btn-settings" type="button" title="连接设置" aria-label="连接设置">
+        <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.7 1.7 0 0 0 .3 1.9l.1.1a2 2 0 1 1-2.8 2.8l-.1-.1a1.7 1.7 0 0 0-1.9-.3 1.7 1.7 0 0 0-1 1.5V21a2 2 0 1 1-4 0v-.1a1.7 1.7 0 0 0-1.1-1.5 1.7 1.7 0 0 0-1.9.3l-.1.1a2 2 0 1 1-2.8-2.8l.1-.1a1.7 1.7 0 0 0 .3-1.9 1.7 1.7 0 0 0-1.5-1H3a2 2 0 1 1 0-4h.1a1.7 1.7 0 0 0 1.5-1.1 1.7 1.7 0 0 0-.3-1.9l-.1-.1a2 2 0 1 1 2.8-2.8l.1.1a1.7 1.7 0 0 0 1.9.3H9a1.7 1.7 0 0 0 1-1.5V3a2 2 0 1 1 4 0v.1a1.7 1.7 0 0 0 1 1.5 1.7 1.7 0 0 0 1.9-.3l.1-.1a2 2 0 1 1 2.8 2.8l-.1.1a1.7 1.7 0 0 0-.3 1.9V9a1.7 1.7 0 0 0 1.5 1H21a2 2 0 1 1 0 4h-.1a1.7 1.7 0 0 0-1.5 1z"/></svg>
+      </button>
+    </div>
+  </aside>
+
+  <div class="main">
+    <header class="topbar">
+      <button class="icon-btn only-mobile" id="btn-menu" type="button" aria-label="打开导航">
+        <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 6h18M3 12h18M3 18h18"/></svg>
+      </button>
+      <div class="page-head">
+        <h1 id="page-title">仪表盘</h1>
+        <p id="page-desc">全局状态、级联视图与最近活动</p>
+      </div>
+      <div class="topbar-actions">
+        <div class="search" role="search">
+          <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="11" cy="11" r="7"/><path d="M20 20l-3.5-3.5"/></svg>
+          <input id="global-search" type="search" placeholder="搜索实例 / 切换单 / 版本" aria-label="全局搜索" autocomplete="off">
+          <kbd>/</kbd>
+        </div>
+        <label class="switch" title="每 15 秒自动刷新">
+          <input type="checkbox" id="auto-refresh" checked>
+          <span>自动</span>
+        </label>
+        <span class="pill" id="mode-pill">只读</span>
+        <button class="icon-btn" id="btn-theme" type="button" title="切换主题" aria-label="切换主题">
+          <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M21 12.8A9 9 0 1 1 11.2 3a7 7 0 0 0 9.8 9.8z"/></svg>
+        </button>
+        <button class="icon-btn" id="btn-refresh" type="button" title="刷新（R）" aria-label="刷新">
+          <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M21 2v6h-6"/><path d="M3 12a9 9 0 0 1 15-6.7L21 8"/><path d="M3 22v-6h6"/><path d="M21 12a9 9 0 0 1-15 6.7L3 16"/></svg>
+        </button>
+      </div>
+    </header>
+
+    <main class="content" id="content" tabindex="-1">
+      <section class="view on" id="v-dash" role="region" aria-label="仪表盘"></section>
+      <section class="view" id="v-instances" role="region" aria-label="实例"></section>
+      <section class="view" id="v-archives" role="region" aria-label="版本档"></section>
+      <section class="view" id="v-runs" role="region" aria-label="切换单"></section>
+      <section class="view" id="v-audit" role="region" aria-label="审计"></section>
+      <section class="view" id="v-config" role="region" aria-label="配置中心"></section>
+      <section class="view" id="v-ops" role="region" aria-label="运行监控"></section>
+      <section class="view" id="v-system" role="region" aria-label="系统能力"></section>
+      <section class="view" id="v-bundle" role="region" aria-label="迁移包"></section>
+      <section class="view" id="v-simulation" role="region" aria-label="模拟控制台"></section>
+    </main>
   </div>
-  <div id="message"></div>
-  <div class="tabs">
-    <button class="tab on" data-tab="dash" onclick="tab('dash')">仪表盘</button>
-    <button class="tab" data-tab="instances" onclick="tab('instances')">实例</button>
-    <button class="tab" data-tab="archives" onclick="tab('archives')">版本档</button>
-    <button class="tab" data-tab="runs" onclick="tab('runs')">切换单</button>
-    <button class="tab" data-tab="audit" onclick="tab('audit')">审计</button>
-    <button class="tab" data-tab="config" onclick="tab('config')">配置中心</button>
-    <button class="tab" data-tab="ops" onclick="tab('ops')">运行监控</button>
-    <button class="tab" data-tab="system" onclick="tab('system')">系统能力</button>
-    <button class="tab" data-tab="bundle" onclick="tab('bundle')">迁移包</button>
-    <button class="tab" data-tab="simulation" onclick="tab('simulation')">模拟控制台</button>
-  </div>
-  <div id="v-dash"></div>
-  <div id="v-instances" style="display:none"></div>
-  <div id="v-archives" style="display:none"></div>
-  <div id="v-runs" style="display:none"></div>
-  <div id="v-audit" style="display:none"></div>
-  <div id="v-config" style="display:none"></div>
-  <div id="v-ops" style="display:none"></div>
-  <div id="v-system" style="display:none"></div>
-  <div id="v-bundle" style="display:none"></div>
-  <div id="v-simulation" style="display:none"></div>
 </div>
+
+<div class="toasts" id="toasts" role="status" aria-live="polite"></div>
+<div class="scrim" id="scrim" hidden></div>
+
+<aside class="drawer" id="drawer" hidden role="dialog" aria-modal="true" aria-labelledby="drawer-title">
+  <header class="drawer-head">
+    <div><h2 id="drawer-title">详情</h2><p id="drawer-sub" class="muted"></p></div>
+    <button class="icon-btn" id="btn-drawer-close" type="button" aria-label="关闭详情">
+      <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M6 6l12 12M18 6L6 18"/></svg>
+    </button>
+  </header>
+  <div class="drawer-body" id="drawer-body"></div>
+  <footer class="drawer-foot" id="drawer-foot"></footer>
+</aside>
+
+<div class="modal" id="modal" hidden role="dialog" aria-modal="true" aria-labelledby="modal-title">
+  <div class="modal-card">
+    <header class="modal-head">
+      <h2 id="modal-title">操作</h2>
+      <button class="icon-btn" id="btn-modal-close" type="button" aria-label="关闭对话框">
+        <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M6 6l12 12M18 6L6 18"/></svg>
+      </button>
+    </header>
+    <div class="modal-body" id="modal-body"></div>
+    <footer class="modal-foot" id="modal-foot"></footer>
+  </div>
+</div>
+
 <script src="/app.js"></script>
 </body>
 </html>

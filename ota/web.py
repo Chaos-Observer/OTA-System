@@ -26,6 +26,7 @@ from .models import Rollout, ScriptResult
 from .storage import Store
 
 WEB_ROOT = os.path.dirname(os.path.abspath(__file__))
+WEB_UI_VERSION = "2.8"
 
 
 def plain(obj: Any) -> Any:
@@ -65,9 +66,13 @@ class WebState:
 
     def fw(self) -> Framework:
         from .auditor import AuditLog
-        return Framework(self.level, Store(os.path.join(self.state_root, "ota.db")),
-                         AuditLog(os.path.join(self.state_root, "audit.wal")),
-                         node_id=self.node_id)
+        f = Framework(self.level, Store(os.path.join(self.state_root, "ota.db")),
+                      AuditLog(os.path.join(self.state_root, "audit.wal")),
+                      node_id=self.node_id)
+        # 每次请求都是新框架实例：从持久化的子视图重算本级视图，
+        # 否则仪表盘与级联上报会显示初始的 UNKNOWN。
+        f.recompute_view()
+        return f
 
 
 class ApiError(Exception):
@@ -95,6 +100,12 @@ class OtaHandler(BaseHTTPRequestHandler):
         self.send_header("Content-Length", str(len(body)))
         self.send_header("Cache-Control", "no-store")
         self.send_header("X-Content-Type-Options", "nosniff")
+        self.send_header("Referrer-Policy", "no-referrer")
+        self.send_header("X-Frame-Options", "DENY")
+        self.send_header("Content-Security-Policy",
+                         "default-src 'self'; script-src 'self'; "
+                         "style-src 'self' 'unsafe-inline'; img-src 'self' data:; "
+                         "connect-src 'self'; frame-ancestors 'none'; base-uri 'none'")
         self.end_headers()
         self.wfile.write(body)
 
@@ -184,6 +195,20 @@ class OtaHandler(BaseHTTPRequestHandler):
         parts = [x for x in path.split("/") if x]
 
         if method == "GET":
+            if path == "meta":
+                return {
+                    "status": "ok", "version": WEB_UI_VERSION,
+                    "level": fw.level, "node": fw.node_id,
+                    "writable": self.state.writable,
+                    "token_required": bool(self.state.token),
+                    "config_root": self.state.config_root,
+                    "state_root": self.state.state_root,
+                    "features": {
+                        "executor": bool(self.state.script_dir),
+                        "daemon": bool(self.state.daemon),
+                        "audit": True, "bundle": True, "simulation": True,
+                    },
+                }
             if path == "overview":
                 return self._overview(fw)
             if path == "instances":
@@ -205,10 +230,43 @@ class OtaHandler(BaseHTTPRequestHandler):
                 if not run:
                     raise ApiError(404, "切换单不存在")
                 return plain(run)
+            if len(parts) == 3 and parts[0] == "runs" and parts[2] == "timeline":
+                run = fw.get_run(parts[1])
+                if not run:
+                    raise ApiError(404, "切换单不存在")
+                events = []
+                task_ids = {t.task_id for t in run.tasks}
+                for e in fw.audit.events():
+                    payload = getattr(e, "payload", {}) or {}
+                    # 任务级事件的 payload 只有 task_id，没有 run_id
+                    if (payload.get("run_id") == run.run_id
+                            or payload.get("task_id") in task_ids):
+                        events.append(as_dict(e))
+                return {"run_id": run.run_id, "count": len(events), "events": events}
             if path == "audit":
                 evs = fw.audit.events(q.get("type") or None)
-                return {"chain_valid": fw.audit.chain_valid(),
-                        "total": len(evs), "events": [as_dict(e) for e in evs[-int(q.get("last", "200")):]]}
+                actor = (q.get("actor") or "").strip()
+                keyword = (q.get("q") or "").strip().lower()
+                if actor:
+                    evs = [e for e in evs if getattr(e, "actor", "") == actor]
+                if keyword:
+                    kept = []
+                    for e in evs:
+                        blob = json.dumps(as_dict(e), ensure_ascii=False, sort_keys=True).lower()
+                        if keyword in blob:
+                            kept.append(e)
+                    evs = kept
+                total = len(evs)
+                if ("last" in q) and ("offset" not in q) and ("limit" not in q):
+                    tail = evs[-int(q.get("last", "200")):]
+                    return {"chain_valid": fw.audit.chain_valid(), "total": total,
+                            "events": [as_dict(e) for e in tail]}
+                offset = max(0, int(q.get("offset", "0")))
+                limit = max(1, min(500, int(q.get("limit", "50"))))
+                page = evs[offset:offset + limit]
+                return {"chain_valid": fw.audit.chain_valid(), "total": total,
+                        "offset": offset, "limit": limit,
+                        "events": [as_dict(e) for e in page]}
             if path == "health":
                 return {"status": "ok", "level": fw.level, "node": self.state.node_id,
                         "writable": self.state.writable, "config_root": self.state.config_root}
@@ -233,6 +291,27 @@ class OtaHandler(BaseHTTPRequestHandler):
                 return [{"path": os.path.relpath(p, self.state.config_root),
                          "size": os.path.getsize(p) if os.path.exists(p) else 0,
                          "exists": os.path.exists(p)} for p in w.paths]
+            if path == "config/manifests":
+                from .rules import load_archive, load_type_template, validate_archive
+                d = os.path.join(self.state.config_root, "manifests")
+                out = []
+                for f in sorted(os.listdir(d)) if os.path.isdir(d) else []:
+                    if not f.endswith(".json"):
+                        continue
+                    item = {"name": f, "version_set_id": "", "version": "",
+                            "type_id": "", "errors": []}
+                    try:
+                        arc = load_archive(os.path.join(d, f))
+                        item.update({"version_set_id": arc.version_set_id,
+                                     "version": arc.version, "type_id": arc.type_id})
+                        tt_path = os.path.join(self.state.config_root, "types",
+                                               arc.type_id + ".yaml")
+                        item["errors"] = (validate_archive(arc, load_type_template(tt_path))
+                                          if os.path.isfile(tt_path) else ["类型模板不存在"])
+                    except Exception as exc:
+                        item["errors"] = [str(exc)]
+                    out.append(item)
+                return out
             if path == "config/plan":
                 from .rules import (load_archive, load_instance, load_rule_template,
                                     load_type_template, validate_archive, validate_contract,
@@ -402,8 +481,7 @@ class OtaHandler(BaseHTTPRequestHandler):
                 path = os.path.join(root, "instances", iid + ".yaml")
                 with open(path, "w", encoding="utf-8", newline="\n") as f:
                     yaml.safe_dump(payload, f, allow_unicode=True, sort_keys=False)
-                if old:
-                    fw.register_instance(inst)
+                fw.register_instance(inst)
                 fw.append_audit("instance_config_saved", b.get("operator") or "web",
                                 {"instance_id": iid, "path": path})
                 return plain(inst)
@@ -484,7 +562,10 @@ class OtaHandler(BaseHTTPRequestHandler):
                 name = b.get("scenario", "")
                 if name not in SCENARIOS:
                     raise ApiError(404, "未知模拟场景: " + name)
-                return run_scenario(name, b.get("params", {}))
+                try:
+                    return run_scenario(name, b.get("params", {}))
+                except ValueError as e:
+                    raise ApiError(400, "模拟场景执行失败: " + str(e))
             if path == "bundle/create":
                 from .bundle import create_bundle
                 out = b.get("output", "")
