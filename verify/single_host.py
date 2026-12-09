@@ -23,7 +23,8 @@ from ota import (AuditLog, CallableRunner, ConfigWatcher, Executor, Framework,  
 from ota.rules import config_paths, load_archive, load_instance  # noqa: E402
 from sim.plugins import CanPlugin, SerialPlugin, SshPlugin  # noqa: E402
 
-WORK = os.path.join(ROOT, ".ota-state", "single_host_%d" % os.getpid())
+from _sandbox import work_dir  # noqa: E402
+WORK = work_dir("single_host_%d" % os.getpid())
 PASS = FAIL = 0
 
 
@@ -166,7 +167,9 @@ def s5():
         with open(cfg, "w", encoding="utf-8") as f:
             f.write(original.replace("device_ids: [DEV-001, DEV-002, DEV-003]",
                                      "device_ids: [EVIL-001]"))
-        rc = cmd_reload(argparse.Namespace())
+        # 必须带 state_root：否则 cmd_reload 会用默认 .ota-state，
+        # 把验证产物写进项目的状态目录（v2.10.3 实测残留 ota.db）。
+        rc = cmd_reload(argparse.Namespace(state_root=d))
         cur = fw.store.load_instance(inst.instance_id)
         check(rc == 0 and cur.device_selector.member_snapshot == ["DEV-001", "DEV-002", "DEV-003"],
               "reload 跳过锁定实例，成员清单未被覆盖", cur.device_selector.member_snapshot)

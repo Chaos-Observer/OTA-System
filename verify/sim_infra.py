@@ -25,7 +25,8 @@ from sim.mqtt import MqttTransport  # noqa: E402
 from sim.network import Network  # noqa: E402
 from sim.plugins import BrokenPlugin, CanPlugin, SerialPlugin, SshPlugin  # noqa: E402
 
-WORK = os.path.join(ROOT, ".ota-state", "sim_infra_%d" % os.getpid())
+from _sandbox import work_dir  # noqa: E402
+WORK = work_dir("sim_infra_%d" % os.getpid())
 PASS = FAIL = 0
 
 

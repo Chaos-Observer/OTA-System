@@ -19,7 +19,8 @@ from ota.daemon import Daemon  # noqa: E402
 from ota.rules import load_archive, load_instance  # noqa: E402
 from ota.version_set import VersionArchive  # noqa: E402
 
-WORK = os.path.join(ROOT, ".ota-state", "review_fixes_%d" % os.getpid())
+from _sandbox import work_dir  # noqa: E402
+WORK = work_dir("review_fixes_%d" % os.getpid())
 PASS = FAIL = 0
 
 

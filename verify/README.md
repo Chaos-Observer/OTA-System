@@ -18,9 +18,20 @@
 - `script_contract_e2e.py` — 业务脚本接入契约：目录校验、模拟描述、生产执行，9 项断言
 - `sim_extended_e2e.py` — 扩展模拟：审批门禁、组合故障、120 台波次、多次回退、时间戳异常、间歇分区，21 项断言
 - `full_matrix_e2e.py` — 多实例与全功能矩阵：注册/共享版本集/设备互斥/独立推进/级联、版本集/通知/审批/租约/审计，19 项断言
-- Web 端到端新增 S11/S12：实例配置增删改与模拟控制台，81 项断言
+- `review_v29.py` — v2.9 全面审查回归：跨进程审计写入、游标并发、配置落盘原子化等，91 项断言
+- `script_subprocess_e2e.py` — 真实子进程调用七个脚本入口，校验回传契约，43 项断言
+- `cli_smoke_e2e.py` — 25 个子命令冒烟，40 项断言
+- `multiprocess_e2e.py` — 三进程（web + serve + execute）共享状态目录并发，17 项断言
 
-合计 402 项断言全部通过。另有 `tests/` 标准单元测试 15 项（`python -m unittest discover -s tests`）。前两份结果见 `docs/最小闭环验证报告.md`，v1.1 见设计说明第 9 节。
+合计 **618 项断言**全部通过。另有 `tests/` 标准单元测试 16 项（`python -m unittest discover -s tests`）。前两份结果见 `docs/最小闭环验证报告.md`，v1.1 见设计说明第 9 节。
+
+## 工作目录
+
+所有脚本用 `_sandbox.work_dir()` 建沙箱，**默认放系统临时目录**
+（`%TEMP%/ota_verify/<prefix>_<pid>`），退出时自动清理，不写项目里的 `.ota-state`。
+原因见设计说明 32 节：Windows 上句柄未释放就删不掉，而脚本里有守护线程、
+`multiprocessing` 子进程、Web 服务器线程，清理成功率不稳定 —— 放 temp 后即使
+偶发删不掉也不会污染项目的状态目录。
 
 ## 目的
 

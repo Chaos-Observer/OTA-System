@@ -54,6 +54,27 @@ class TestAuditLog(unittest.TestCase):
         other = dict(as_dict(e), payload={"v": 999})
         self.assertNotEqual(batch_digest(batch), batch_digest([other]))
 
+    def test_close_gates_releases_handles(self):
+        """close_gates 必须真正释放仲裁连接，否则状态目录在 Windows 上删不掉。
+
+        回归背景（v2.10.3）：`_GATES` 按 WAL 路径永久缓存仲裁器，连接在进程存活
+        期间不放；验证脚本跑完删不掉工作目录，每条残留几十 MB，累积到 246 MB。
+        """
+        import shutil
+        from ota.auditor import close_gates
+
+        d = tempfile.mkdtemp()
+        wal = os.path.join(d, "a.wal")
+        log = AuditLog(wal)
+        log.append("a", "op", payload={"v": 1})
+        # 连接此刻应处于打开状态（刚写过，未到空闲释放窗口）
+        self.assertGreaterEqual(close_gates(), 1, "应至少释放一个仲裁连接")
+        # 释放后必须能删掉目录（Windows 上句柄未放会 WinError 32）
+        shutil.rmtree(d, ignore_errors=False)
+        self.assertFalse(os.path.exists(d))
+        # 幂等：无缓存时再调不报错
+        self.assertEqual(close_gates(), 0)
+
 
 if __name__ == "__main__":
     unittest.main()

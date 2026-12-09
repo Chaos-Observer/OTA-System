@@ -24,7 +24,8 @@ import urllib.request
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, ROOT)
 
-WORK = os.path.join(ROOT, ".ota-state", "web_e2e_%d" % os.getpid())
+from _sandbox import work_dir  # noqa: E402
+WORK = work_dir("web_e2e_%d" % os.getpid())
 PORT = 18300 + os.getpid() % 500
 PASS = FAIL = 0
 

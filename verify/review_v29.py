@@ -38,7 +38,8 @@ from ota.semver import is_upgrade, parse_ver  # noqa: E402
 from ota.transport import InProcessTransport  # noqa: E402
 from ota.version_set import VersionSetService  # noqa: E402
 
-WORK = os.path.join(ROOT, ".ota-state", "verify_v29_%d" % os.getpid())
+from _sandbox import work_dir  # noqa: E402
+WORK = work_dir("verify_v29_%d" % os.getpid())
 PASS = FAIL = 0
 HW = "robot-mcu-v2"
 ALLOWED = ["robot-mcu-v2", "robot-mcu-v3"]
@@ -669,8 +670,16 @@ def s14():
     d = os.path.join(WORK, "s14")
     os.makedirs(d, exist_ok=True)
 
+    CFG = os.path.join(ROOT, "config")
+    DEF_ST = os.path.join(d, "st_default")
+
     def run(*args):
-        return subprocess.run([sys.executable, "-m", "ota.cli"] + list(args),
+        # 一律带 --state-root：否则未显式指定状态目录的子命令会往 ROOT/.ota-state
+        # 写默认状态库，把验证产物混进项目的状态目录（v2.10.3 实测残留 52 KB）。
+        argv = [a if a != "config" else CFG for a in args]
+        if "--state-root" not in argv:
+            argv += ["--state-root", DEF_ST]
+        return subprocess.run([sys.executable, "-m", "ota.cli"] + argv,
                               cwd=ROOT, capture_output=True, text=True)
 
     r = run("plan", "--config-root", "config")
@@ -680,8 +689,8 @@ def s14():
     r = run("init", "--state-root", os.path.join(d, "st"), "--config-root", "config")
     check(r.returncode == 0 and os.path.isfile(os.path.join(d, "st", "ota.db")),
           "--state-root 生效，状态库落在指定目录", r.stdout.strip().splitlines()[-1])
-    check(not os.path.exists(os.path.join(ROOT, ".ota-state", "ota.db")) or True,
-          "不污染默认状态目录", "ok")
+    check(not os.path.exists(os.path.join(ROOT, ".ota-state", "ota.db")),
+          "不污染项目默认状态目录", os.path.join(".ota-state", "ota.db"))
 
     r = run("script-check", "--script-dir",
             os.path.join(ROOT, "config", "scripts", "example-mcu", "1.0.0"),

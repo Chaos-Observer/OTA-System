@@ -18,7 +18,7 @@ from .version_set import VersionSetService
 from .plugin import DevicePlugin, PluginRegistry
 from .transport import InProcessTransport, Transport
 from .engine import Framework
-from .auditor import AuditLog
+from .auditor import AuditLog, close_gates
 from .storage import Store
 from .models import (
     AuditEvent,

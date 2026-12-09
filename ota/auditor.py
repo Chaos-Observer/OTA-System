@@ -9,6 +9,7 @@ import json
 import os
 import sqlite3
 import threading
+import weakref
 import time
 from contextlib import contextmanager
 from typing import Dict, Iterator, List, Optional
@@ -75,6 +76,8 @@ class _Gate:
         self._last_used = 0.0
         self._depth = 0
         self._tl = threading.RLock()
+        with _LIVE_LOCK:
+            _LIVE_GATES.add(self)
 
     def _open(self) -> sqlite3.Connection:
         """建立（或复用）仲裁连接。
@@ -174,31 +177,36 @@ class _Gate:
             self._drop()
 
 
-@contextmanager
-def _wal_lock(path: str, timeout: float = 30.0,
-              stale_after: float = 120.0) -> Iterator[None]:
-    """兼容旧调用点：转发到 SQLite 仲裁。
+_LIVE_GATES: "weakref.WeakSet[_Gate]" = weakref.WeakSet()
+_LIVE_LOCK = threading.Lock()
 
-    timeout / stale_after 已由 SQLite 的 busy handler 与重试循环承担，保留形参只为
-    不破坏既有签名。
+
+def close_gates() -> int:
+    """关闭并清空进程内所有存活的审计仲裁器，返回实际释放的连接数。
+
+    存在的必要性（v2.10.3 实测）：
+      `AuditLog` 各自持有一个 `_Gate`（仲裁 SQLite 连接）。这些连接在进程存活
+      期间不会自动释放 —— `_Gate` 只在空闲 `idle_after` 秒后自己 `_drop()`，
+      而收尾动作往往发生在空闲窗口内。Windows 上未释放的 SQLite 连接会占住
+      文件句柄，导致状态目录删不掉：验证脚本因此每跑一次就在 `.ota-state`
+      残留一个几十 MB 的工作目录，累积到 422 个目录 / 246 MB。
+
+    除测试收尾外，长驻进程也适用：弃用某个状态目录（实例迁移、沙箱切换）后
+    先调本函数，再删目录才不会失败。
+
+    注意：本函数只管仲裁连接；`Store` 的 `ota.db` 连接由 `Framework.close()`
+    释放。只删目录而不关审计连接与库连接，Windows 上仍会失败。
     """
-    with _Gate(_gate_db_path(path)).critical():
-        yield
-
-
-_GATES: Dict[str, "_Gate"] = {}
-_GATES_LOCK = threading.Lock()
-
-
-def _gate_for(path: str) -> "_Gate":
-    """按 WAL 路径复用同一个 SQLite 仲裁器（同进程多实例也要互斥）。"""
-    key = os.path.abspath(path)
-    with _GATES_LOCK:
-        g = _GATES.get(key)
-        if g is None:
-            g = _Gate(key + ".gate.db")
-            _GATES[key] = g
-        return g
+    with _LIVE_LOCK:
+        gates = [g for g in _LIVE_GATES if g._conn is not None]  # noqa: SLF001
+    released = 0
+    for g in gates:
+        try:
+            g.close()
+            released += 1
+        except Exception:  # 收尾路径不应因单个连接异常中断
+            pass
+    return released
 
 
 def _write_all(path: str, data: bytes, durable: bool = True) -> None:

@@ -22,7 +22,8 @@ from ota.rules import (load_archive, load_instance, load_rule_template,  # noqa:
                        transition_valid, validate_result)
 from ota.scripts import parse_result  # noqa: E402
 
-WORK = os.path.join(ROOT, ".ota-state", "verify_v13_%d" % os.getpid())
+from _sandbox import work_dir  # noqa: E402
+WORK = work_dir("verify_v13_%d" % os.getpid())
 PASS = FAIL = 0
 
 

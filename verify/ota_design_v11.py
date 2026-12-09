@@ -23,7 +23,8 @@ from ota import (AuditLog, Framework, Rollout, RunStatus, ScriptResult,  # noqa:
                  Store, TaskState)
 from ota.rules import load_archive, load_instance  # noqa: E402
 
-WORK = os.path.join(ROOT, ".ota-state", "verify_v11_" + str(os.getpid()))
+from _sandbox import work_dir  # noqa: E402
+WORK = work_dir("verify_v11_%d" % os.getpid())
 HW = "robot-mcu-v2"
 ALLOWED = ["robot-mcu-v2", "robot-mcu-v3"]
 

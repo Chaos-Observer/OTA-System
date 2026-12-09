@@ -28,7 +28,8 @@ from ota.daemon import Daemon  # noqa: E402
 from ota.rules import (load_rule_template, load_type_template,  # noqa: E402
                        validate_type_template)
 
-WORK = os.path.join(ROOT, ".ota-state", "verify_v12_" + str(os.getpid()))
+from _sandbox import work_dir  # noqa: E402
+WORK = work_dir("verify_v12_%d" % os.getpid())
 g_pass = 0
 g_fail = 0
 
