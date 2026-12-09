@@ -614,11 +614,140 @@ def s14():
         stop(p)
 
 
+def s15():
+    banner("S15", "审计分段轮转：跨段接链、全链校验、视图范围")
+    import socket
+    from ota.auditor import AuditLog as _Audit, list_segments, segment_path
+
+    s = socket.socket()
+    s.bind(("127.0.0.1", 0))
+    port = s.getsockname()[1]
+    s.close()
+    d = os.path.join(WORK, "rotstate")
+    shutil.rmtree(d, ignore_errors=True)
+    os.makedirs(d)
+
+    # 先用生产 API 建初始数据，再用小阈值把审计写成多段（模拟长期运行后的现场）
+    from ota import Framework, Store
+    from ota.rules import load_archive, load_instance
+    fw = Framework(1, Store(os.path.join(d, "ota.db")),
+                   _Audit(os.path.join(d, "audit.wal")), node_id="rot")
+    fw.register_instance(load_instance(os.path.join(ROOT, "config", "instances",
+                                                   "robot-mcu-v2.yaml")))
+    for fn in ("mcu-1.0.0.json", "mcu-2.0.0.json"):
+        fw.publish_archive(load_archive(os.path.join(ROOT, "config", "manifests", fn)))
+    fw.audit.close()
+    fw.store.close()
+
+    wal = os.path.join(d, "audit.wal")
+    lg = _Audit(wal, max_events=15)
+    for i in range(80):
+        lg.append("daemon_step", "daemon", payload={"i": i})
+    segs = list_segments(wal)
+    rot_events = lg.count()
+    lg.close()
+    check(len(segs) >= 3, "小阈值写满多段", "%d 个封存段" % len(segs))
+
+    def count_lines(path):
+        with open(path, "rb") as f:
+            return len([x for x in f.read().split(b"\n") if x.strip()])
+
+    p = start(port, name="rotstate")
+    try:
+        # 计数必须在 start() 之后数：start 会对同一状态目录再 seed 一次，
+        # 那时又会写一条审计事件。之后全是 GET，不会再增事件。
+        files = [q for _n, q in list_segments(wal)] + [wal]
+        want_events = sum(count_lines(q) for q in files)
+        # ---- 健康与列表：段数要露出来 ----
+        code, body, _ = req("/api/health", port=port)
+        h = body["data"]
+        check(code == 200 and h["audit_segments"] == len(segs) + 1,
+              "health 报出段数（含活动段）", h.get("audit_segments"))
+        check(h["audit_bytes"] > 0 and h["audit_truncated"] is False,
+              "health 报出总字节且未截断", h.get("audit_bytes"))
+        check(h["audit_chain"] is True, "health 的链有效", h.get("audit_chain"))
+
+        code, body, _ = req("/api/audit?last=50", port=port)
+        a = body["data"]
+        check(a["segments"] == len(segs) + 1 and a["segment"] == len(segs) + 1,
+              "审计列表带分段信息", "segments=%s segment=%s"
+              % (a.get("segments"), a.get("segment")))
+        check(a["chain_valid"] is True and a["truncated"] is False,
+              "列表链有效、未截断", a.get("total"))
+        check(len(a["events"]) > 0 and a["events"][0]["event_id"].startswith("E"),
+              "活动段事件可读", a["events"][-1]["event_id"] if a["events"] else "-")
+
+        # ---- 跨段全链校验 ----
+        code, body, _ = req("/api/audit/verify", port=port)
+        v = body["data"]
+        check(code == 200 and v["ok"] is True, "跨段全链校验通过", v.get("reason"))
+        check(v["events"] == want_events,
+              "校验计数与逐文件行数一致", "%s vs %s" % (v.get("events"), want_events))
+        check(v["segments"] == len(segs) + 1, "校验返回段数口径一致", v.get("segments"))
+        check(len(v["files"]) == len(segs) + 1 and v["files"][-1]["active"] is True,
+              "分段清单最后一段是活动段", len(v.get("files") or []))
+
+        # ---- CLI 手工轮转 ----
+        out = subprocess.run([sys.executable, "-m", "ota.cli", "audit-rotate",
+                              "--state-root", d], cwd=ROOT,
+                             capture_output=True, text=True, timeout=120)
+        check(out.returncode == 0 and "已轮转" in out.stdout,
+              "CLI 手工轮转", out.stdout.strip().splitlines()[:1])
+        out = subprocess.run([sys.executable, "-m", "ota.cli", "audit",
+                              "--state-root", d, "--all", "--last", "1"], cwd=ROOT,
+                             capture_output=True, text=True, timeout=120)
+        check("全链校验" in out.stdout, "CLI --all 输出全链校验结论",
+              out.stdout.strip().splitlines()[-1:] or "")
+
+        # ---- 封存段被篡改：全链校验必须失败 ----
+        victim = segs[0][1]
+        with open(victim, "rb") as f:
+            raw = f.read()
+        lines = [x for x in raw.split(b"\n") if x.strip()]
+        rec = json.loads(lines[-1])
+        rec["payload"]["i"] = 9999
+        lines[-1] = json.dumps(rec, ensure_ascii=False, sort_keys=True).encode("utf-8")
+        with open(victim, "wb") as f:
+            f.write(b"\n".join(lines) + b"\n")
+        code, body, _ = req("/api/audit/verify", port=port)
+        v = body["data"]
+        check(code == 200 and v["ok"] is False,
+              "封存段被改后全链校验失败", v.get("reason", "")[:40])
+        check(v["file"] == os.path.basename(victim),
+              "定位到具体段文件", v.get("file"))
+        code, body, _ = req("/api/audit?last=5", port=port)
+        check(body["data"]["chain_valid"] is True,
+              "视图级链仍报有效（说明范围只到活动段，不是全链）",
+              body["data"].get("total"))
+        with open(victim, "wb") as f:      # 复原，继续验证下一项
+            f.write(raw)
+
+        # ---- 段落被删：编号缺口必须暴露 ----
+        os.remove(victim)
+        code, body, _ = req("/api/audit/verify", port=port)
+        v = body["data"]
+        check(v["ok"] is False and "不连续" in v.get("reason", ""),
+              "删掉一段后报编号不连续", v.get("reason", "")[:44])
+
+        # ---- 只读实例也能做全链校验（GET，不需 writable）----
+        p2 = start(port + 1, name="rotstate", writable=False)
+        try:
+            code, body, _ = req("/api/audit/verify", port=port + 1)
+            check(code == 200 and body["data"]["ok"] is False,
+                  "只读模式可发起全链校验", code)
+        finally:
+            stop(p2)
+
+    finally:
+        stop(p)
+
+
 def main():
     shutil.rmtree(WORK, ignore_errors=True)
     p = start(PORT, writable=True)
     try:
-        for f in (s1, s2, s3, s4, s5, s6, s7, s8, s9, s10, s11, s12, s13, s14):
+        for f in (s1, s2, s3, s4, s5, s6, s7, s8, s9, s10, s11, s12,
+                  s13, s14, s15):
             f()
     finally:
         stop(p)

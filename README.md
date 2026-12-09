@@ -41,7 +41,7 @@ python -m ota.cli bundle verify --bundle bundle.tar.gz
 ## 验证
 
 ```bash
-python -m unittest discover -s tests -v   # 44 项单元测试
+python -m unittest discover -s tests -v   # 59 项单元测试
 
 # —— 设计与语义 ——
 python verify/ota_min.py            # 19 项：核心闭环
@@ -65,15 +65,15 @@ python verify/executor_parity.py    # 22 项：执行链路一致性
 python verify/script_contract_e2e.py # 9 项：脚本接入契约
 
 # —— 端到端 ——
-python verify/web_e2e.py            # 144 项：Web 端到端（含配置/脚本/版本档管理）
+python verify/web_e2e.py            # 162 项：Web 端到端（含配置/脚本/版本档/审计轮转）
 python verify/bundle_e2e.py         # 21 项：实例迁移包
 python verify/script_subprocess_e2e.py # 43 项：真实子进程调七个入口
 python verify/cli_smoke_e2e.py      # 40 项：25 个子命令冒烟
 python verify/multiprocess_e2e.py   # 17 项：三进程共享状态目录并发
 ```
 
-合计 **656 项断言 + 44 项单元测试**，全部以实测状态/审计事件为证据。
-上方每行注释即为该项数，逐行相加可得 656，便于复核。
+合计 **674 项断言 + 59 项单元测试**，全部以实测状态/审计事件为证据。
+上方每行注释即为该项数，逐行相加可得 674，便于复核。
 
 ## 文档
 
@@ -154,9 +154,11 @@ python verify/multiprocess_e2e.py   # 17 项：三进程共享状态目录并发
 `runs/<id>/timeline`、`config/manifests`。响应启用 CSP（`script-src 'self'`）、
 `X-Frame-Options: DENY`、`Referrer-Policy: no-referrer`。
 
-`python verify/web_e2e.py` 覆盖 144 项：静态资源、认证与只读、写链路、安全头、审计分页、
-时间线、实例运行库同步、模拟沙箱隔离，以及配置中心（S14）：配置文件读写与校验、
-路径穿越拒绝、规则模板编辑、脚本集列表/入口编辑/zip 导入、版本档上传并发布。
+`python verify/web_e2e.py` 覆盖 162 项：静态资源、认证与只读、写链路、安全头、审计分页、
+时间线、实例运行库同步、模拟沙箱隔离，配置中心（S14）：配置文件读写与校验、
+路径穿越拒绝、规则模板编辑、脚本集列表/入口编辑/zip 导入、版本档上传并发布，
+以及审计分段轮转（S15）：跨段接链、段数口径、封存段篡改定位、删段报缺口、
+只读实例发起全链校验、CLI 手工轮转。
 
 详见 [部署与运维手册](docs/部署与运维手册.md) 第 13 节。
 

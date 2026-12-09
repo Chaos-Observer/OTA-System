@@ -48,11 +48,21 @@ STATE_ROOT = ".ota-state"
 
 
 def make_framework(level: int = 1, node_id: str = "",
-                   stale_after: float = 0.0, state_root: str = "") -> Framework:
+                   stale_after: float = 0.0, state_root: str = "",
+                   audit_rotate_mb: float = 0,
+                   audit_rotate_events: int = 0) -> Framework:
+    """构造框架实例。
+
+    `audit_rotate_mb` / `audit_rotate_events` 都为 0 表示审计不轮转，与 v2.11
+    完全一致；只有常驻的 serve 默认打开（见 --audit-rotate-mb）。
+    """
     root = state_root or STATE_ROOT
     os.makedirs(root, exist_ok=True)
     store = Store(os.path.join(root, "ota.db"))
-    audit = AuditLog(os.path.join(root, "audit.wal"))
+    audit = AuditLog(
+        os.path.join(root, "audit.wal"),
+        max_bytes=int(audit_rotate_mb * 1024 * 1024) if audit_rotate_mb else 0,
+        max_events=int(audit_rotate_events or 0))
     return Framework(level, store, audit, node_id=node_id, stale_after=stale_after)
 
 
@@ -282,12 +292,45 @@ def cmd_status(args) -> int:
 def cmd_audit(args) -> int:
     fw = make_framework(state_root=getattr(args, "state_root", STATE_ROOT))
     events = fw.audit.events(args.type)
+    st = fw.audit.rotation_stats()
     print("审计事件数=%d 哈希链有效=%s" % (len(events), fw.audit.chain_valid()))
+    print("  分段=%d 活动段序号=%d 段内事件=%d 合计字节=%d"
+          % (st["segments"], st["segment"], st["active_events"],
+             st["total_bytes"]))
     for e in events[-args.last:]:
         print("  %s %s actor=%s payload=%s" %
               (e.event_id, e.event_type, e.actor,
                json.dumps(e.payload, ensure_ascii=False)))
-    return 0 if fw.audit.chain_valid() else 1
+    rc = 0 if fw.audit.chain_valid() else 1
+    if getattr(args, "all", False):
+        # 上面的 chain_valid 只看内存视图（轮转后即活动段）；--all 才跨段读全部
+        va = fw.audit.verify_all()
+        print("全链校验: %s（事件=%d 段=%d）" %
+              ("通过" if va["ok"] else "失败", va["events"], va["segments"]))
+        if not va["ok"]:
+            print("  首个异常下标=%d 文件=%s 原因=%s"
+                  % (va["first_bad"], va["file"], va["reason"]))
+            rc = 1
+    return rc
+
+
+def cmd_audit_rotate(args) -> int:
+    """手工封存当前审计段（归档/巡检前的显式动作）。"""
+    fw = make_framework(state_root=getattr(args, "state_root", STATE_ROOT))
+    before = fw.audit.rotation_stats()["segments"]
+    if not fw.audit.rotate_now():
+        print("未轮转：活动段为空，或文件正被其他进程占用（可稍后重试）")
+        return 1
+    st = fw.audit.rotation_stats()
+    print("已轮转：分段 %d -> %d，新活动段内事件=%d，合计字节=%d"
+          % (before, st["segments"], st["active_events"], st["total_bytes"]))
+    va = fw.audit.verify_all()
+    print("全链校验: %s（事件=%d）" %
+          ("通过" if va["ok"] else "失败", va["events"]))
+    if not va["ok"]:
+        print("  首个异常下标=%d 文件=%s 原因=%s"
+              % (va["first_bad"], va["file"], va["reason"]))
+    return 0 if va["ok"] else 1
 
 
 def cmd_cascade_report(args) -> int:
@@ -465,7 +508,9 @@ def cmd_reload(args) -> int:
 def cmd_serve(args) -> int:
     from .daemon import Daemon
     fw = make_framework(args.level, args.node, stale_after=args.stale_after,
-                        state_root=getattr(args, "state_root", STATE_ROOT))
+                        state_root=getattr(args, "state_root", STATE_ROOT),
+                        audit_rotate_mb=getattr(args, "audit_rotate_mb", 0),
+                        audit_rotate_events=getattr(args, "audit_rotate_events", 0))
     upper = None
     if args.upper_level > 0:
         upper = make_framework(args.upper_level, state_root=args.upper_state)
@@ -661,7 +706,12 @@ def build_parser() -> argparse.ArgumentParser:
     sp = add("audit", help="查询审计链")
     sp.add_argument("--type", help="按事件类型过滤")
     sp.add_argument("--last", type=int, default=50)
+    sp.add_argument("--all", action="store_true",
+                    help="跨段校验整条链（含已封存段；默认只看当前视图）")
     sp.set_defaults(func=cmd_audit)
+
+    sp = add("audit-rotate", help="手工封存当前审计段")
+    sp.set_defaults(func=cmd_audit_rotate)
 
     sp = add("cascade-report", help="向上级上报汇总视图")
     sp.add_argument("--run", required=True)
@@ -705,6 +755,11 @@ def build_parser() -> argparse.ArgumentParser:
     sp.add_argument("--watch-config", action="store_true", help="监视配置变更并热加载")
     sp.add_argument("--heartbeat-every", type=int, default=0,
                     help="空转轮次每隔多少轮写一条 daemon_step 审计；0=每轮都写")
+    sp.add_argument("--audit-rotate-mb", type=float, default=256.0,
+                    help="审计段超过该大小(MB)自动封存为新段；0=不轮转"
+                         "（单文件默认 1.9GB/年，常驻部署建议保持默认 256）")
+    sp.add_argument("--audit-rotate-events", type=int, default=0,
+                    help="审计段超过该事件数自动封存；0=不按条数轮转")
     sp.set_defaults(func=cmd_serve)
 
     sp = add("execute", help="执行一次可调度任务")

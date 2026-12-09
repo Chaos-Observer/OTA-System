@@ -7,12 +7,14 @@
 
 import json
 import os
+import re
 import sqlite3
 import threading
 import weakref
 import time
 from contextlib import contextmanager
-from typing import Dict, Iterator, List, Optional
+from datetime import datetime, timezone
+from typing import Dict, Iterator, List, Optional, Tuple
 
 from .models import AuditEvent
 
@@ -244,6 +246,12 @@ def fnv1a64(s: str) -> str:
     return format(h, "016x")
 
 
+def _encode_event(e: AuditEvent) -> bytes:
+    """事件 -> 一行 UTF-8（含换行符）。写盘与估算长度共用，避免两处格式漂移。"""
+    return (json.dumps(as_dict(e), ensure_ascii=False, sort_keys=True)
+            + "\n").encode("utf-8")
+
+
 def as_dict(e: AuditEvent) -> dict:
     """审计事件转可序列化字典（级联批次/落盘共用）。"""
     return {
@@ -270,6 +278,193 @@ def event_hash(e: AuditEvent) -> str:
     return fnv1a64(material)
 
 
+# ---------------- 分段（轮转） ----------------
+#
+# 为什么要有分段：`audit.wal` 是单文件追加，守护循环每小时都能写满上千条，
+# 默认参数下实测 5.4 MB/天、1.91 GB/年，单文件既不能归档也不能删。
+#
+# 为什么不能"到点就把旧文件挪走、新文件从头写"：那样每条链都得从 GENESIS 起，
+# 文件边界上就断了，而且**看不出来** —— 每段单独校验都是完美的。
+#
+# 这里的做法：封存段 `audit-000001.wal`、`audit-000002.wal`…（定长编号，只增
+# 不复用），新段的第一条记录是一条真实事件 `audit_segment_start`，它的
+# `prev_hash` 就是上一段末条的哈希。于是"链"在文件边界上是字面连续的：按编号
+# 顺序把文件串起来顺序读，就是一条完整链，不需要任何外部索引旁证。
+#
+# 编号必须连续（从 1 开始）：`verify_segments()` 会检查，段落被悄悄删掉会暴露。
+
+SEGMENT_RE = re.compile(r"^audit-(\d{6})\.wal$")
+
+
+def segment_path(wal_path: str, n: int) -> str:
+    """第 n 段的封存路径（与活动段同目录）。"""
+    return os.path.join(os.path.dirname(os.path.abspath(wal_path)),
+                        "audit-%06d.wal" % n)
+
+
+def list_segments(wal_path: str) -> List[Tuple[int, str]]:
+    """已封存段，按序号升序返回 [(序号, 路径)]。
+
+    只认 `audit-000001.wal` 这种定长编号，活动段 `audit.wal` 不算在内。
+    不做模糊匹配：编号可解析才能证明"没有段落被悄悄删掉"。
+    """
+    d = os.path.dirname(os.path.abspath(wal_path))
+    out: List[Tuple[int, str]] = []
+    try:
+        names = os.listdir(d)
+    except FileNotFoundError:
+        return out
+    for name in names:
+        m = SEGMENT_RE.match(name)
+        if m:
+            out.append((int(m.group(1)), os.path.join(d, name)))
+    out.sort()
+    return out
+
+
+def _seq_of(event_id: str) -> int:
+    """`E123` -> 123。非标准 ID 返回 0（调用方据此不做假设）。"""
+    if isinstance(event_id, str) and event_id.startswith("E"):
+        try:
+            return int(event_id[1:])
+        except ValueError:
+            return 0
+    return 0
+
+
+def _event_from(d: Dict) -> AuditEvent:
+    """字典 -> AuditEvent。缺字段抛 KeyError，由调用方决定是"损坏"还是"跳过"。"""
+    return AuditEvent(
+        event_id=d["event_id"], prev_hash=d["prev_hash"],
+        event_type=d["event_type"], actor=d["actor"],
+        target=d.get("target", {}), payload=d.get("payload", {}),
+        timestamp=d["timestamp"], hash=d["hash"],
+        origin_level=d.get("origin_level", 1))
+
+
+def _scan_records(path: str) -> Tuple[List[AuditEvent], int]:
+    """全量解析一个段文件，返回 (事件列表, 无法解析的行数)。"""
+    events: List[AuditEvent] = []
+    bad = 0
+    try:
+        with open(path, "rb") as f:
+            data = f.read()
+    except FileNotFoundError:
+        return events, bad
+    for raw in data.split(b"\n"):
+        line = raw.strip()
+        if not line:
+            continue
+        try:
+            events.append(_event_from(json.loads(line.decode("utf-8"))))
+        except (ValueError, KeyError, TypeError, UnicodeDecodeError):
+            bad += 1
+    return events, bad
+
+
+def _last_event(path: str) -> Optional[AuditEvent]:
+    """取一个段文件的末条可解析事件（从尾部反读，不全量扫描）。
+
+    单条事件实测 326 字节，所以 64 KB 的尾部窗口一次就够；窗口内一行都没有时
+    逐步放大窗口，最后退回全量扫描 —— 只有文件被外部改坏才会走到那条路上。
+
+    末行写了一半（进程在 write 中途被杀）时 `json.loads` 失败，就退回到前一条，
+    这正好是"最后一条真正落盘的事件"，接链哈希要的就是它。
+    """
+    try:
+        with open(path, "rb") as f:
+            f.seek(0, os.SEEK_END)
+            size = f.tell()
+            window = 65536
+            while size > 0:
+                start = max(0, size - window)
+                f.seek(start)
+                data = f.read(size - start)
+                if start > 0:
+                    cut = data.find(b"\n")     # 窗口首部可能是半行，丢掉
+                    body = data[cut + 1:] if cut >= 0 else b""
+                else:
+                    body = data
+                for raw in reversed(body.split(b"\n")):
+                    line = raw.strip()
+                    if not line:
+                        continue
+                    try:
+                        return _event_from(json.loads(line.decode("utf-8")))
+                    except (ValueError, KeyError, TypeError, UnicodeDecodeError):
+                        continue
+                if start == 0:
+                    return None
+                window *= 4
+    except FileNotFoundError:
+        return None
+    return None
+
+
+def segments_info(wal_path: str) -> List[Dict]:
+    """分段清单（含活动段），供界面展示与运维排查。"""
+    out: List[Dict] = []
+    for n, p in list_segments(wal_path):
+        try:
+            st = os.stat(p)
+        except OSError:
+            continue
+        out.append({"segment": n, "file": os.path.basename(p), "active": False,
+                    "bytes": st.st_size, "mtime": int(st.st_mtime)})
+    try:
+        st = os.stat(wal_path)
+    except OSError:
+        return out
+    out.append({"segment": (out[-1]["segment"] + 1) if out else 1,
+                "file": os.path.basename(wal_path), "active": True,
+                "bytes": st.st_size, "mtime": int(st.st_mtime)})
+    return out
+
+
+def verify_segments(wal_path: str) -> Dict:
+    """跨段校验整条链：封存段按编号升序接上活动段，逐条重算哈希。
+
+    与 `AuditLog.verify()` 的分工：那个只看本进程内存里的视图（轮转后即活动段），
+    所以能挂在每次 Web 请求上；这个要读全部封存段，成本 O(全部事件)，只在显式
+    校验/运维巡检时跑。
+
+    返回 {ok, events, segments, first_bad, file, reason}；`first_bad` 是全局下标，
+    -1 表示全链有效。
+    """
+    seals = list_segments(wal_path)
+    # 段数口径与 segments_info() 一致：含活动段，免得界面与校验各说一个数
+    total_segments = len(seals) + (1 if os.path.exists(wal_path) else 0)
+    for i, (n, _p) in enumerate(seals, start=1):
+        if n != i:
+            return {"ok": False, "events": 0, "segments": total_segments,
+                    "first_bad": 0, "file": None,
+                    "reason": "段编号不连续：缺少 audit-%06d.wal" % i}
+    files = [(os.path.basename(p), p) for _n, p in seals]
+    if os.path.exists(wal_path):
+        files.append((os.path.basename(wal_path), wal_path))
+    if not files:
+        return {"ok": True, "events": 0, "segments": 0,
+                "first_bad": -1, "file": None, "reason": ""}
+    prev = "GENESIS"
+    total = 0
+    for name, path in files:
+        events, bad = _scan_records(path)
+        if bad:
+            return {"ok": False, "events": total, "segments": total_segments,
+                    "first_bad": total, "file": name,
+                    "reason": "有 %d 行无法解析" % bad}
+        for j, e in enumerate(events):
+            if e.prev_hash != prev or e.hash != event_hash(e):
+                return {"ok": False, "events": total + len(events),
+                        "segments": total_segments, "first_bad": total + j,
+                        "file": name,
+                        "reason": "第 %d 条哈希断裂（%s）" % (total + j + 1, name)}
+            prev = e.hash
+        total += len(events)
+    return {"ok": True, "events": total, "segments": total_segments,
+            "first_bad": -1, "file": None, "reason": ""}
+
+
 class AuditLog:
     """append-only 审计日志，带前序哈希。
 
@@ -277,7 +472,8 @@ class AuditLog:
     因此 prev_hash 与 event_id 始终连续；`refresh()` 可增量读取外部新增事件。
     """
 
-    def __init__(self, wal_path: str, durable: Optional[bool] = None):
+    def __init__(self, wal_path: str, durable: Optional[bool] = None,
+                 max_bytes: int = 0, max_events: int = 0):
         self.wal_path = wal_path
         self._lock = threading.RLock()
         # 落盘策略：默认 fsync（断电不丢事件）。可用环境变量 OTA_AUDIT_FSYNC=0
@@ -291,11 +487,32 @@ class AuditLog:
         self._events: List[AuditEvent] = []
         self._offset = 0            # 已读入的字节数
         self.corrupted: List[Dict] = []   # 无法解析的行（证据缺失，不静默丢弃）
+        # ---- 分段轮转（v2.12）----
+        # 两个阈值都为 0 表示不轮转：默认行为与 v2.11 完全一致，只有显式配置
+        # 才启用（`serve --audit-rotate-mb`）。库用户/测试因此不受影响。
+        self.max_bytes = max(0, int(max_bytes or 0))
+        self.max_events = max(0, int(max_events or 0))
+        self._segment = 1            # 本进程认的活动段序号（1 = 从未轮转）
+        # 活动段内的事件数。不能用 len(_events)：轮转方内存里仍留着旧段事件，
+        # 用它判断 max_events 会导致"每次 append 都轮转一次"。
+        self._active_events = 0
+        # _events[0] 之前那条事件的哈希。重启后内存里只有活动段，校验要从这里
+        # 起步才算得对；从未轮转过时它就是 GENESIS，与旧行为完全一样。
+        self._base_hash = "GENESIS"
+        self._last_seq = 0           # 全局事件序号，跨段单调（event_id 靠它不重号）
+        self._truncated = False      # 活动段曾被外部截断（证据缺失，chain_valid 报假）
+        self.rotations = 0
         self._load()
 
     # ---- 读取 ----
     def _load(self) -> None:
         with self._lock:
+            # 先看封存段：本进程若在轮转之后才起来，内存里只装活动段，链的起点
+            # 和事件序号都从封存段末条接过来。
+            self._adopt_segments()
+            # 轮转中断（改名完成、新段未建）时活动段不存在。只读进程不会 append，
+            # 不在这里修就会看到"0 条事件 + 链有效"——比报错更误导。
+            self._ensure_active()
             self._read_new_lines()
 
     def _read_new_lines(self) -> int:
@@ -307,10 +524,8 @@ class AuditLog:
             # 并发追加期间可能返回陈旧值，导致漏读或误判截断。
             f.seek(0, os.SEEK_END)
             size = f.tell()
-            if size < self._offset:        # 文件被截断或轮转：重新开始
-                self._events = []
-                self._offset = 0
-                self.corrupted = []
+            if size < self._offset:        # 文件变小：轮转（我们落后了）或被截断
+                self._on_shrink()
             if size == self._offset:
                 return 0
             f.seek(self._offset)
@@ -323,24 +538,184 @@ class AuditLog:
             if not line:
                 continue
             try:
-                d = json.loads(line.decode("utf-8"))
-                self._events.append(AuditEvent(
-                    event_id=d["event_id"],
-                    prev_hash=d["prev_hash"],
-                    event_type=d["event_type"],
-                    actor=d["actor"],
-                    target=d.get("target", {}),
-                    payload=d.get("payload", {}),
-                    timestamp=d["timestamp"],
-                    hash=d["hash"],
-                    origin_level=d.get("origin_level", 1),
-                ))
+                self._events.append(_event_from(json.loads(line.decode("utf-8"))))
                 added += 1
-            except (ValueError, KeyError, UnicodeDecodeError) as exc:
+            except (ValueError, KeyError, TypeError, UnicodeDecodeError) as exc:
                 # 损坏行不阻断启动，但记入 corrupted 并让 chain_valid() 报 False
                 self.corrupted.append({"offset": self._offset, "error": str(exc)[:120]})
         self._offset += len(data) - len(tail)
+        self._active_events += added
+        if self._events:
+            seq = _seq_of(self._events[-1].event_id)
+            if seq:
+                self._last_seq = seq
         return added
+
+    # ---- 分段轮转 ----
+    def _on_shrink(self) -> None:
+        """活动段变小：要么是轮转（我们落后了），要么是被外部截断。
+
+        两种情况偏移都失效，但语义完全不同，必须分开处理：
+          - 轮转：接上封存段的哈希继续写，链仍是完整的；
+          - 截断：证据被破坏。这里置 `_truncated` 让 chain_valid() 报假，而不是
+            像旧实现那样静默从 GENESIS 重新起链 —— 后者会让"被删掉一段"看起来
+            和正常文件一模一样，这是审计日志最不该有的行为。
+        """
+        if self._adopt_segments():
+            return
+        self._events = []
+        self._offset = 0
+        self._active_events = 0
+        self.corrupted = []
+        self._base_hash = "GENESIS"
+        self._last_seq = 0
+        self._truncated = True
+
+    def _adopt_segments(self) -> bool:
+        """发现比本地视图更新的封存段时，把视图切到最新段。返回是否切换过。
+
+        判据是"封存段编号 + 1 是否超过本进程认的活动段序号"，不是"文件大小变了"：
+        后者区分不了轮转与截断。段序号只增不减，所以这个判断对多次轮转、以及对
+        "进程在轮转之后很久才启动"都成立。
+        """
+        seals = list_segments(self.wal_path)
+        if not seals:
+            return False
+        n, path = seals[-1]
+        if n + 1 <= self._segment:
+            return False
+        last = _last_event(path)
+        if last is None:
+            # 封存段读不出末条（被改坏）：不做任何假设，交给全链校验去报
+            return False
+        self._events = []
+        self._offset = 0
+        self._active_events = 0
+        self.corrupted = []
+        self._base_hash = last.hash
+        seq = _seq_of(last.event_id)
+        if seq:
+            self._last_seq = seq
+        self._segment = n + 1
+        self._truncated = False
+        return True
+
+    def _ensure_active(self) -> None:
+        """活动段缺失但已有封存段：补出首条接链事件。
+
+        轮转是"改名 -> 建新段"两步。若在两步之间进程被杀或掉电，活动段就不存在。
+        此时直接 append 会让 prev 退回 GENESIS：每段自己看都连续，链在文件边界
+        上却断了 —— 这是最难发现的一类损坏，所以写前必须先补。
+
+        正常路径（活动段存在）只做一次 `os.path.exists` 就返回，不会碰仲裁库。
+        """
+        if os.path.exists(self.wal_path):
+            return
+        if not list_segments(self.wal_path):
+            return
+        with self._gate.critical():
+            if os.path.exists(self.wal_path):     # 别的进程可能刚补过
+                return
+            seals = list_segments(self.wal_path)
+            if not seals:
+                return
+            n, path = seals[-1]
+            last = _last_event(path)
+            if last is None:
+                return
+            self._events = []
+            self._offset = 0
+            self._active_events = 0
+            self.corrupted = []
+            self._base_hash = last.hash
+            seq = _seq_of(last.event_id)
+            self._last_seq = seq or self._last_seq
+            self._segment = n + 1
+            self._truncated = False
+            self._write_segment_start(n + 1, os.path.basename(path),
+                                      last.hash, self._last_seq, 0)
+            self._read_new_lines()
+
+    def _write_segment_start(self, n: int, sealed: str, prev_hash: str,
+                             prev_seq: int,
+                             sealed_events: int) -> Tuple[AuditEvent, int]:
+        """写新段首条 `audit_segment_start`，把"文件边界"钉进哈希链本身。
+
+        为什么不用外部索引文件记录段与段的衔接：索引和数据一旦不同步，链就说不清
+        是谁错。让新段第一条记录直接指向上段末条哈希，链就是字面连续的，校验只需
+        按编号顺序读文件，不需要任何旁证。
+        """
+        e = AuditEvent(
+            event_id="E%d" % (prev_seq + 1),
+            prev_hash=prev_hash,
+            event_type="audit_segment_start",
+            actor="audit",
+            target={"segment": n},
+            payload={"segment": n, "sealed": sealed, "sealed_events": sealed_events},
+            timestamp=datetime.now(timezone.utc).astimezone().isoformat(
+                timespec="seconds"),
+            origin_level=self._events[-1].origin_level if self._events else 1,
+        )
+        e.hash = event_hash(e)
+        line = _encode_event(e)
+        # 接链锚点必须落盘：它丢了，后续事件的 prev_hash 就指向不存在的记录
+        _write_all(self.wal_path, line, True)
+        return e, len(line)
+
+    def _need_rotate(self) -> bool:
+        if self.max_bytes and self._offset >= self.max_bytes:
+            return True
+        if self.max_events and self._active_events >= self.max_events:
+            return True
+        return False
+
+    def _rotate(self) -> bool:
+        """封存当前活动段并开启新段。必须在仲裁临界区内调用。"""
+        if not os.path.exists(self.wal_path) or os.path.getsize(self.wal_path) == 0:
+            return False
+        self._read_new_lines()      # 落盘前先吃掉别人的尾巴，接链哈希才准
+        if not self._events:
+            # 文件非空却一条都解析不出来：拿不到接链哈希。此时封存只能用 GENESIS
+            # 起新段，链断在文件边界上而新段自己看着还连续 —— 比不轮转糟糕得多。
+            return False
+        seals = list_segments(self.wal_path)
+        n = (seals[-1][0] if seals else 0) + 1
+        target = segment_path(self.wal_path, n)
+        while os.path.exists(target):      # 编号被历史残留占住：顺延，绝不复用
+            n += 1
+            target = segment_path(self.wal_path, n)
+        moved = False
+        for _ in range(20):
+            try:
+                os.replace(self.wal_path, target)
+                moved = True
+                break
+            except OSError:
+                # Windows：别的进程正好开着这个文件（它每次 append 都开-写-关）。
+                # 重试一小会儿；仍失败就放弃本轮 —— 下次 append 会再试，不影响正确性。
+                time.sleep(0.01)
+        if not moved:
+            return False
+        prev_hash = self._events[-1].hash if self._events else "GENESIS"
+        e, nbytes = self._write_segment_start(
+            n, os.path.basename(target), prev_hash, self._last_seq,
+            self._active_events)
+        self._segment = n + 1
+        self._events.append(e)
+        self._active_events = 1
+        self._offset = nbytes
+        seq = _seq_of(e.event_id)
+        if seq:
+            self._last_seq = seq
+        self.rotations += 1
+        return True
+
+    def rotate_now(self) -> bool:
+        """手工触发一次轮转（运维命令 / 验证用）。"""
+        with self._lock:
+            with self._gate.critical():
+                self._read_new_lines()
+                return self._rotate()
 
     def refresh(self) -> int:
         """同步其他进程追加的事件，返回新增条数。"""
@@ -355,9 +730,15 @@ class AuditLog:
         with self._lock:
             with self._gate.critical():
                 self._read_new_lines()      # 先吃掉其他进程写入的尾部
+                self._ensure_active()       # 上次轮转中断则补出接链事件
+                if self._need_rotate():
+                    self._rotate()
                 prev = self._events[-1].hash if self._events else "GENESIS"
+                # event_id 必须用全局序号：轮转后内存视图不再是全部事件，用
+                # len(_events)+1 会在重启后从 E1 重新编号，出现重号。
+                nxt = self._last_seq + 1 if self._last_seq else len(self._events) + 1
                 e = AuditEvent(
-                    event_id="E" + str(len(self._events) + 1),
+                    event_id="E" + str(nxt),
                     prev_hash=prev,
                     event_type=event_type,
                     actor=actor,
@@ -367,11 +748,13 @@ class AuditLog:
                     origin_level=origin_level,
                 )
                 e.hash = event_hash(e)
-                line = (json.dumps(as_dict(e), ensure_ascii=False,
-                                   sort_keys=True) + "\n").encode("utf-8")
+                line = _encode_event(e)
                 _write_all(self.wal_path, line, self.durable)
                 self._events.append(e)
                 self._offset += len(line)
+                self._active_events += 1
+                if self._last_seq < nxt:
+                    self._last_seq = nxt
         return e
 
     def close(self) -> None:
@@ -390,7 +773,7 @@ class AuditLog:
         v1.1 缺口修复：原先只比对 prev_hash 与上一条记录的 hash 字段，
         攻击者改 payload 不改 hash 字段即可通过。现在逐条重算哈希。
         """
-        prev = "GENESIS"
+        prev = self._base_hash
         for i, e in enumerate(self._events):
             if e.prev_hash != prev or e.hash != event_hash(e):
                 return i
@@ -398,8 +781,31 @@ class AuditLog:
         return -1
 
     def chain_valid(self) -> bool:
-        """哈希链完整（链接连续、每条内容与哈希一致、且没有损坏行）。"""
-        return not self.corrupted and self.verify() == -1
+        """本视图内的链完整（链接连续、内容与哈希一致、无损坏行、无截断）。
+
+        范围说明：只覆盖内存里的这一段（轮转后即活动段），起点取自 `_base_hash`。
+        跨段全链校验用 `verify_all()` —— 它要读全部封存段，成本 O(全部事件)，
+        不适合挂在每次请求上（Web 的 health 每个请求都会调 chain_valid）。
+        """
+        return not self.corrupted and not self._truncated and self.verify() == -1
+
+    def verify_all(self) -> Dict:
+        """跨段校验整条链（封存段 + 活动段），供显式校验与运维巡检使用。"""
+        return verify_segments(self.wal_path)
+
+    def segments(self) -> List[Dict]:
+        """分段清单（含活动段），供界面展示与排查。"""
+        return segments_info(self.wal_path)
+
+    def rotation_stats(self) -> Dict:
+        """轮转相关的运行状态（只读，供 health / 页面展示）。"""
+        segs = segments_info(self.wal_path)
+        return {"segment": self._segment, "segments": len(segs),
+                "active_events": self._active_events,
+                "total_bytes": sum(x["bytes"] for x in segs),
+                "rotations": self.rotations,
+                "max_bytes": self.max_bytes, "max_events": self.max_events,
+                "truncated": self._truncated}
 
     def events(self, event_type: Optional[str] = None) -> List[AuditEvent]:
         if event_type is None:

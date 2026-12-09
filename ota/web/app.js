@@ -1155,7 +1155,9 @@ async function actRun(id, action, extra) {
 /* ---------- 审计 ---------- */
 function renderAudit() {
   var total = (S.auditPageData && S.auditPageData.total) || (S.auditRecent && S.auditRecent.total) || 0;
-  var chain = S.auditRecent ? S.auditRecent.chain_valid : (S.audit && S.audit.chain_valid);
+  var meta = S.auditPageData || S.auditRecent || S.audit || {};
+  var chain = typeof meta.chain_valid === "boolean" ? meta.chain_valid : true;
+  var segs = meta.segments || 1;
   var types = {};
   var src = (S.auditRecent && S.auditRecent.events) || [];
   src.forEach(function (e) { types[e.event_type] = 1; });
@@ -1164,9 +1166,17 @@ function renderAudit() {
     return '<option value="' + esc(t) + '"' + (S.filters.auditType === t ? " selected" : "") + ">" +
       esc(eventLabel(t)) + " · " + esc(t) + "</option>";
   }).join("");
+  // 轮转后"链有效"只覆盖活动段：段数和范围必须写在界面上，不能让一个 True
+  // 被读成"全部历史都验过了"。全链校验要点按钮才跑（要读全部封存段）。
+  var ok = chain && !meta.truncated;
+  var scope = "共 " + total + " 条 · 每页 " + S.auditPerPage +
+    (segs > 1 ? " · " + segs + " 段" : "") +
+    (meta.audit_bytes ? " · " + Math.round(meta.audit_bytes / 1024) + " KB" : "") +
+    (meta.truncated ? " · 活动段曾被截断" : "");
   var h = '<div class="card"><div class="card-head"><h2>审计事件</h2>' +
-    (chain ? badge("SUCCESS", "哈希链有效") : badge("FAILED", "哈希链异常")) +
-    '<span class="sub">共 ' + total + " 条 · 每页 " + S.auditPerPage + '</span><div class="card-actions">' +
+    (ok ? badge("SUCCESS", "本视图链有效") : badge("FAILED", meta.truncated ? "活动段被截断" : "哈希链异常")) +
+    '<span class="sub">' + scope + '</span><div class="card-actions">' +
+    '<button class="btn btn-sm" data-action="verify-audit">' + icon("audit") + "校验全链</button>" +
     '<button class="btn btn-sm" data-action="export-audit">' + icon("download") + "导出批次</button>" +
     '<button class="btn btn-sm" data-action="import-audit"' + (writable() ? "" : " disabled") + ">" +
     icon("upload") + "导入批次</button>" +
@@ -1177,7 +1187,8 @@ function renderAudit() {
     '<input class="input sm" id="audit-q" placeholder="关键字（切换单 / 任务 / 错误码 / 负载）" value="' +
     esc(S.filters.auditQ) + '" style="width:280px">' +
     '<div class="grow"></div><span class="faint" style="font-size:11px">按时间倒序 · 点击行查看负载</span>' +
-    '</div><div id="audit-rows"></div></div></div>';
+    '</div><div id="audit-verify" class="hint" style="margin:8px 0 0"></div>' +
+    '<div id="audit-rows"></div></div></div>';
   $("v-audit").innerHTML = h;
   var typeSel = $("audit-type");
   typeSel.addEventListener("change", function () {
@@ -1211,6 +1222,32 @@ async function loadAudit() {
     renderAuditRows();
   } catch (e) {
     box.innerHTML = emptyState("审计加载失败", e.message);
+  }
+}
+
+async function verifyAudit() {
+  var box = $("audit-verify");
+  if (box) {
+    box.style.color = "var(--text-3)";
+    box.textContent = "跨段校验中…（逐条重算全部封存段的哈希）";
+  }
+  try {
+    var r = await api("audit/verify");
+    if (!box) return;
+    if (r.ok) {
+      box.style.color = "var(--ok)";
+      box.textContent = "全链校验通过：" + r.events + " 条事件 / " + (r.segments || 0) +
+        " 段，跨文件无断裂。";
+    } else {
+      box.style.color = "var(--danger)";
+      box.textContent = "全链校验失败：第 " + ((r.first_bad || 0) + 1) + " 条" +
+        (r.file ? "（" + r.file + "）" : "") + " — " + (r.reason || "未知原因");
+    }
+  } catch (e) {
+    if (box) {
+      box.style.color = "var(--danger)";
+      box.textContent = "校验请求失败：" + e.message;
+    }
   }
 }
 
@@ -2200,6 +2237,7 @@ function handleAction(action, el) {
       loadAudit();
       break;
     }
+    case "verify-audit": verifyAudit(); break;
     case "export-audit": exportAudit(); break;
     case "import-audit": importAudit(); break;
     case "reload-config": postSimple("config/reload", "配置重载"); break;

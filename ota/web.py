@@ -65,7 +65,7 @@ from .script_contract import ENTRYPOINTS
 from .storage import Store
 
 WEB_ROOT = os.path.dirname(os.path.abspath(__file__))
-WEB_UI_VERSION = "2.11.0"
+WEB_UI_VERSION = "2.12.0"
 
 
 # 配置落盘统一走 config_api._atomic_write_text（写临时文件 + 原子替换）。
@@ -369,17 +369,29 @@ class OtaHandler(BaseHTTPRequestHandler):
                             kept.append(e)
                     evs = kept
                 total = len(evs)
+                # 分段信息（v2.12）：轮转后 chain_valid 只覆盖当前视图，所以把段数
+                # 和"活动段是否被截断"一并回给前端 —— 否则界面上的"链有效"会被
+                # 误读成"全部历史都验过了"。
+                seg = fw.audit.rotation_stats()
+                base = {"chain_valid": fw.audit.chain_valid(), "total": total,
+                        "corrupted": len(fw.audit.corrupted),
+                        "segments": seg["segments"], "segment": seg["segment"],
+                        "audit_bytes": seg["total_bytes"],
+                        "truncated": seg["truncated"]}
                 if ("last" in q) and ("offset" not in q) and ("limit" not in q):
                     tail = evs[-safe_int(q.get("last"), "last", 200, 1, 5000):]
-                    return {"chain_valid": fw.audit.chain_valid(), "total": total,
-                            "corrupted": len(fw.audit.corrupted),
-                            "events": [as_dict(e) for e in tail]}
+                    return dict(base, events=[as_dict(e) for e in tail])
                 offset = safe_int(q.get("offset"), "offset", 0)
                 limit = safe_int(q.get("limit"), "limit", 50, 1, 500)
                 page = evs[offset:offset + limit]
-                return {"chain_valid": fw.audit.chain_valid(), "total": total,
-                        "offset": offset, "limit": limit,
-                        "events": [as_dict(e) for e in page]}
+                return dict(base, offset=offset, limit=limit,
+                            events=[as_dict(e) for e in page])
+            if path == "audit/verify":
+                # 跨段全链校验单独成端点：要读全部封存段，成本 O(全部事件)。不能并进
+                # health / audit —— 那两个是每次请求都跑的，链长了会把界面拖死。
+                res = fw.audit.verify_all()
+                res["files"] = fw.audit.segments()
+                return res
             if path == "health":
                 # 真实探活：能读库、审计链完好才报 ok
                 try:
@@ -390,12 +402,16 @@ class OtaHandler(BaseHTTPRequestHandler):
                     status, chain_ok = "error", False
                     return {"status": status, "error": str(exc), "level": fw.level,
                             "node": fw.node_id}
+                seg = fw.audit.rotation_stats()
                 return {"status": status, "level": fw.level, "node": fw.node_id,
                         "writable": self.state.writable,
                         "config_root": self.state.config_root,
                         "audit_chain": chain_ok,
                         "audit_events": fw.audit.count(),
-                        "audit_corrupted": len(fw.audit.corrupted)}
+                        "audit_corrupted": len(fw.audit.corrupted),
+                        "audit_segments": seg["segments"],
+                        "audit_bytes": seg["total_bytes"],
+                        "audit_truncated": seg["truncated"]}
             if path == "config/rules":
                 from .rules import load_rule_template
                 return plain(load_rule_template(os.path.join(self.state.config_root,
