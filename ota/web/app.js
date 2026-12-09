@@ -10,7 +10,7 @@ var S = {
   caps: null, catalog: [], current: null, view: "dash", auto: true, busy: false,
   filters: { inst: "", instState: "all", arch: "", run: "", runState: "all", runInstance: "",
              auditType: "", auditActor: "", auditQ: "", code: "" },
-  auditPage: 0, auditPerPage: 50, simHistory: [], simResult: null, simScenario: "", timeline: null
+  auditPage: 0, auditPerPage: 50, auditScope: "active", simHistory: [], simResult: null, simScenario: "", timeline: null
 };
 
 var PAGES = {
@@ -55,8 +55,25 @@ var EVENT_LABEL = {
   task_claimed: "任务领取", task_released: "任务释放",
   config_file_saved: "配置文件保存", config_file_deleted: "配置文件删除",
   script_file_saved: "脚本文件保存", script_set_created: "脚本集创建",
-  script_set_imported: "脚本集导入"
+  script_set_imported: "脚本集导入",
+  // v2.12 新增的事件：漏翻译会让审计列表直接显示英文原名。
+  // tests/test_web_parity.py::EventLabels 会比对后端全部事件类型，漏了直接红。
+  audit_segment_start: "审计段封存", audit_cursor_reset: "上报游标重置",
+  cursor_save_failed: "游标保存失败", script_selftest_run: "脚本接入自检",
+  notify_failed: "通知发送失败", retry_resumed: "重试恢复"
 };
+
+/* 状态枚举的中文名。界面是中文的，但排查时要能对回英文枚举 —— 所以中文放在
+   可见文字里，英文放 title，鼠标停一下就能看到。
+   UNKNOWN 在级联语义里是"还没有子节点上报"，不是"出错"，单独给准确说法。 */
+var STATUS_LABEL = {
+  SUCCESS: "成功", DEGRADED: "降级", ABORTED: "中止", FAILED: "失败",
+  RUNNING: "进行中", PENDING: "待执行", UNKNOWN: "未上报",
+  APPROVED: "已批准", REJECTED: "已拒绝", CANCELLED: "已取消",
+  WAIT_CONFIRM: "待确认", RETRYING: "重试中",
+  INFO: "提示", WARN: "警告", ERROR: "错误", CRITICAL: "严重"
+};
+function statusLabel(s) { return STATUS_LABEL[s] || s || "未上报"; }
 
 var ICONS = {
   box: '<svg viewBox="0 0 24 24"><path d="M21 8l-9-5-9 5v8l9 5 9-5V8z"/><path d="M3 8l9 5 9-5"/><path d="M12 13v8"/></svg>',
@@ -114,7 +131,11 @@ function shortHash(v) {
 }
 function badge(state, label) {
   var k = BADGE[state] || "";
-  return '<span class="badge ' + k + '">' + esc(label || state || "—") + "</span>";
+  // 缺省文字走中文映射：否则界面上会出现「UNKNOWN」和「有效」「可写」并排，
+  // 同一列里只有它是英文。英文枚举放 title，排查时鼠标停一下仍能看到。
+  var text = label || statusLabel(state);
+  return '<span class="badge ' + k + '"' + (state ? ' title="' + esc(state) + '"' : "") +
+    ">" + esc(text) + "</span>";
 }
 function eventLabel(t) { return EVENT_LABEL[t] || t; }
 function operator() { return sessionStorage.getItem("ota.operator") || "web"; }
@@ -353,8 +374,14 @@ function syncChrome() {
   pill.textContent = m.writable ? "可写" : "只读";
   pill.className = "pill " + (m.writable ? "writable" : "readonly");
   $("brand-sub").textContent = "管理编排层 · v" + (m.version || "2.7");
-  var counts = { instances: S.instances.length, runs: S.runs.filter(function (r) { return !r.closed; }).length,
-                 audit: (S.auditRecent && S.auditRecent.total) || 0 };
+  // 每个有计数的页签都要在这里出现。漏一个的后果不是"少个数字"，而是同一页上
+  // 仪表盘写"版本档 2"、侧边栏什么都不写 —— 两处对同一事实给了不同答案。
+  var counts = {
+    instances: S.instances.length,
+    archives: S.archives.length,
+    runs: S.runs.filter(function (r) { return !r.closed; }).length,
+    audit: (S.auditRecent && S.auditRecent.total) || 0
+  };
   Array.prototype.forEach.call(document.querySelectorAll(".nav-item"), function (b) {
     var k = b.getAttribute("data-tab");
     var span = b.querySelector(".count");
@@ -1153,6 +1180,31 @@ async function actRun(id, action, extra) {
 }
 
 /* ---------- 审计 ---------- */
+/* 范围文字：轮转后"共 N 条"必须给分母，否则读起来就是"全部只有 N 条"。
+   实测踩过：8 条事件（7 封存 + 1 活动）界面写"共 1 条"。 */
+function auditScopeText(meta) {
+  meta = meta || {};
+  var total = meta.total || 0;
+  var all = meta.total_all == null ? total : meta.total_all;
+  var segs = meta.segments || 1;
+  return (meta.scope === "all" ? "全部 " + total + " 条（含封存段）"
+      : meta.scope === "recent" ? "最近 " + total + " 条 / 全部 " + all + " 条"
+      : "本段 " + total + " / 全部 " + all + " 条") +
+    " · 每页 " + (meta.limit || 50) +
+    (segs > 1 ? " · " + segs + " 段" : "") +
+    (meta.audit_bytes ? " · " + Math.round(meta.audit_bytes / 1024) + " KB" : "") +
+    (meta.truncated ? " · 活动段曾被截断" : "");
+}
+
+/* 只同步 card-head 的范围文字。
+   为什么需要：切换"含封存段"时先整卡重渲染（刷新范围文字），随后 loadAudit
+   换上新数据，但它只刷表格 —— 头部仍停在旧数据算出的"本段 1"。整卡再渲染一次
+   会把筛选输入框重建，正在输入时丢焦点，所以单独同步这一行文字。 */
+function syncAuditHead() {
+  var el = $("audit-scope-text");
+  if (el) el.textContent = auditScopeText(S.auditPageData);
+}
+
 function renderAudit() {
   var total = (S.auditPageData && S.auditPageData.total) || (S.auditRecent && S.auditRecent.total) || 0;
   var meta = S.auditPageData || S.auditRecent || S.audit || {};
@@ -1172,15 +1224,14 @@ function renderAudit() {
   // 被读成"全部历史都验过了"。全链校验要点按钮才跑（要读全部封存段）。
   var ok = chain === true && !meta.truncated;
   var bad = chain === false || !!meta.truncated;
-  var scope = "共 " + total + " 条 · 每页 " + S.auditPerPage +
-    (segs > 1 ? " · " + segs + " 段" : "") +
-    (meta.audit_bytes ? " · " + Math.round(meta.audit_bytes / 1024) + " KB" : "") +
-    (meta.truncated ? " · 活动段曾被截断" : "");
+  // 范围必须写清：轮转后列表默认只含活动段，而"共 N 条"若不给分母，读起来
+  // 就是"全部只有 N 条"—— 实测 8 条事件（7 封存 + 1 活动）界面上写的就是"共 1 条"。
+  var scope = auditScopeText(meta);
   var chainBadge = ok ? badge("SUCCESS", "本视图链有效")
     : bad ? badge("FAILED", meta.truncated ? "活动段被截断" : "哈希链异常")
     : badge("UNKNOWN", "链状态未知");
   var h = '<div class="card"><div class="card-head"><h2>审计事件</h2>' + chainBadge +
-    '<span class="sub">' + scope + '</span><div class="card-actions">' +
+    '<span class="sub" id="audit-scope-text">' + scope + '</span><div class="card-actions">' +
     '<button class="btn btn-sm" data-action="verify-audit">' + icon("audit") + "校验全链</button>" +
     // 封存当前段 = 归档流程第一步。没有它，Web 上想把这一段归档就得回命令行。
     '<button class="btn btn-sm" data-action="rotate-audit"' + (writable() ? "" : " disabled") +
@@ -1194,6 +1245,9 @@ function renderAudit() {
     '<input class="input sm" id="audit-actor" placeholder="操作者" value="' + esc(S.filters.auditActor) + '" style="width:130px">' +
     '<input class="input sm" id="audit-q" placeholder="关键字（切换单 / 任务 / 错误码 / 负载）" value="' +
     esc(S.filters.auditQ) + '" style="width:280px">' +
+    '<label class="chip' + (S.auditScope === "all" ? " on" : "") + '" style="cursor:pointer">' +
+    '<input type="checkbox" id="audit-scope"' + (S.auditScope === "all" ? " checked" : "") +
+    ' style="margin-right:5px">含封存段</label>' +
     '<div class="grow"></div><span class="faint" style="font-size:11px">按时间倒序 · 点击行查看负载</span>' +
     '</div><div id="audit-verify" class="hint" style="margin:8px 0 0"></div>' +
     '<div id="audit-rows"></div></div></div>';
@@ -1214,6 +1268,16 @@ function renderAudit() {
   };
   actor.addEventListener("input", onFilter);
   q.addEventListener("input", onFilter);
+  var scopeBox = $("audit-scope");
+  if (scopeBox) {
+    scopeBox.addEventListener("change", function () {
+      S.auditScope = scopeBox.checked ? "all" : "active";
+      S.auditPage = 0;
+      // 必须整卡重渲染：范围文字（本段 N / 全部 M）在 card-head 里，只刷表格
+      // 会让"勾了含封存段、行数变了、范围还写本段 1"—— 又一次自相矛盾。
+      renderAudit();
+    });
+  }
   loadAudit();
 }
 
@@ -1221,13 +1285,15 @@ async function loadAudit() {
   var box = $("audit-rows");
   if (!box) return;
   box.innerHTML = '<div class="table-empty">加载审计事件…</div>';
-  var qs = "audit?offset=" + (S.auditPage * S.auditPerPage) + "&limit=" + S.auditPerPage;
+  var qs = "audit?offset=" + (S.auditPage * S.auditPerPage) + "&limit=" + S.auditPerPage +
+    (S.auditScope === "all" ? "&scope=all" : "");
   if (S.filters.auditType) qs += "&type=" + encodeURIComponent(S.filters.auditType);
   if (S.filters.auditActor) qs += "&actor=" + encodeURIComponent(S.filters.auditActor);
   if (S.filters.auditQ) qs += "&q=" + encodeURIComponent(S.filters.auditQ);
   try {
     S.auditPageData = await api(qs);
     renderAuditRows();
+    syncAuditHead();
   } catch (e) {
     box.innerHTML = emptyState("审计加载失败", e.message);
   }
@@ -1289,21 +1355,29 @@ function selftestScriptSet(sid, ver) {
         .then(function (r) {
           var box = $("stt-body");
           if (!box) return;
+          // 自检判的是**回传帧契约**，不是脚本跑成功没有。MOCK 在 9.9.9 版本下
+          // 回传 status=FAILED 是预期行为（版本不符），契约仍然合规。
+          // 早先把 status 直接塞进徽标：errors 为空 -> 绿徽标 + "FAILED" 文字，
+          // 标题写"自检通过"、表格全是 FAILED，读起来像自相矛盾。
           var h = r.ok
-            ? '<div style="color:var(--ok);margin-bottom:10px">自检通过：七个入口的回传帧都符合契约</div>'
-            : '<div style="color:var(--danger);margin-bottom:10px">自检未通过 ' +
+            ? '<div style="color:var(--ok);margin-bottom:4px">契约合规：七个入口的回传帧都符合协议</div>'
+            : '<div style="color:var(--danger);margin-bottom:4px">契约不合规 ' +
               (r.errors || []).length + " 项</div>";
+          h += '<p class="faint" style="font-size:11.5px;margin-bottom:10px">' +
+            "「回传状态」是脚本自报的业务状态，与契约是否合规无关；" +
+            "MOCK 在自检版本号下回传 FAILED 属预期。</p>";
           var entries = r.entries || {};
           var keys = Object.keys(entries);
           if (keys.length) {
-            h += '<div class="table-wrap"><table><thead><tr><th>入口</th><th>状态</th>' +
-              "<th>问题</th></tr></thead><tbody>";
+            h += '<div class="table-wrap"><table><thead><tr><th>入口</th>' +
+              "<th class=\"num\">契约</th><th>回传状态</th><th>问题</th></tr></thead><tbody>";
             keys.forEach(function (k) {
               var it = entries[k] || {};
               var errs = (it.errors || []);
-              h += "<tr><td class=\"mono\">" + esc(k) + "</td><td>" +
-                (errs.length ? badge("FAILED", it.status || "异常")
-                  : badge("SUCCESS", it.status || "ok")) + "</td><td>" +
+              h += "<tr><td class=\"mono\">" + esc(k) + "</td><td class=\"num\">" +
+                (errs.length ? badge("FAILED", "不合规") : badge("SUCCESS", "合规")) +
+                "</td><td>" + (it.status ? '<span class="mono">' + esc(it.status) + "</span>"
+                  : '<span class="faint">—</span>') + "</td><td>" +
                 (errs.length ? esc(errs.slice(0, 3).join("; ")) : "—") + "</td></tr>";
             });
             h += "</tbody></table></div>";
@@ -1980,7 +2054,11 @@ function renderOps() {
     kpi("实例锁", Object.keys(locks).filter(function (k) { return locks[k]; }).length, "在途切换单占用", "shield", "") +
     kpi("活动租约", leases.length, "执行器领取中", "clock", leases.length ? "warn" : "") +
     kpi("可调度任务", Object.keys(disp).reduce(function (n, k) { return n + disp[k].length; }, 0), "当前波次内", "zap", "accent") +
-    kpi("级联视图", o.view_status || "UNKNOWN", Object.keys(kids).length + " 个子节点", "server", "") +
+    // 这三格都是数字，前三个 KPI 也是数字；级联视图是状态词，必须用 text 变体，
+    // 否则英文 UNKNOWN 会以 27px 数字字号铺满卡片，是整行里唯一一个非数字、
+    // 也是唯一一个英文形状的格子，视觉上特别突兀。
+    kpi("级联视图", statusLabel(o.view_status), Object.keys(kids).length + " 个子节点",
+        "server", "text") +
     "</div>";
   h += '<div class="grid-2"><div class="card"><div class="card-head"><h2>实例锁</h2>' +
     '<div class="card-actions"><button class="btn btn-sm" data-action="tick"' + (writable() ? "" : " disabled") +
@@ -2085,7 +2163,11 @@ function renderSystem() {
 }
 function chainsDesc() {
   var a = S.auditRecent || S.audit || {};
-  return (a.total || 0) + " 条事件";
+  // 这里给的是"最近 N 条"的条数，不是总数；总数用 overview.audit_events。
+  // 早先它其实等于活动段条数，轮转后看着像审计丢了数据。
+  var total = (S.overview && S.overview.audit_events) || a.total_all || a.total || 0;
+  var shown = a.events ? a.events.length : 0;
+  return "共 " + total + " 条 · 本次显示最近 " + shown + " 条";
 }
 function codeChip(key, label) {
   return '<button class="chip ' + ((S.filters.codeSev || "all") === key ? "on" : "") +

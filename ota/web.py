@@ -65,7 +65,7 @@ from .script_contract import ENTRYPOINTS
 from .storage import Store
 
 WEB_ROOT = os.path.dirname(os.path.abspath(__file__))
-WEB_UI_VERSION = "2.12.2"
+WEB_UI_VERSION = "2.12.3"
 
 
 # 配置落盘统一走 config_api._atomic_write_text（写临时文件 + 原子替换）。
@@ -356,7 +356,17 @@ class OtaHandler(BaseHTTPRequestHandler):
                         events.append(as_dict(e))
                 return {"run_id": run.run_id, "count": len(events), "events": events}
             if path == "audit":
-                evs = fw.audit.events(q.get("type") or None)
+                # scope=all 才跨封存段扫描（成本 O(全部事件)）；默认只看活动段，
+                # 但必须把"全部有多少条"一起回给前端 —— 早先只回活动段条数，
+                # 轮转后界面显示"共 1 条"，而文件里有 8 条，看着像归档丢了。
+                scope = (q.get("scope") or "active").strip().lower()
+                if scope == "all":
+                    evs = fw.audit.scan_all_events()
+                else:
+                    evs = fw.audit.events()
+                if q.get("type"):
+                    want = q.get("type")
+                    evs = [e for e in evs if e.event_type == want]
                 actor = (q.get("actor") or "").strip()
                 keyword = (q.get("q") or "").strip().lower()
                 if actor:
@@ -374,13 +384,34 @@ class OtaHandler(BaseHTTPRequestHandler):
                 # 误读成"全部历史都验过了"。
                 seg = fw.audit.rotation_stats()
                 base = {"chain_valid": fw.audit.chain_valid(), "total": total,
+                        "scope": scope,
+                        "total_all": fw.audit.total_events(),
+                        "active_events": fw.audit.count(),
+                        "sealed_segments": fw.audit.sealed_segments(),
                         "corrupted": len(fw.audit.corrupted),
                         "segments": seg["segments"], "segment": seg["segment"],
                         "audit_bytes": seg["total_bytes"],
                         "truncated": seg["truncated"]}
                 if ("last" in q) and ("offset" not in q) and ("limit" not in q):
-                    tail = evs[-safe_int(q.get("last"), "last", 200, 1, 5000):]
-                    return dict(base, events=[as_dict(e) for e in tail])
+                    want = safe_int(q.get("last"), "last", 200, 1, 5000)
+                    if scope == "all":
+                        # 已扫描全量，直接取尾部；不再按视图截，否则封存段又丢一次。
+                        tail = evs[-want:]
+                        scope_out = "all"
+                    elif not (q.get("type") or q.get("actor") or q.get("q")):
+                        # 只取"最近 N 条"且无过滤时，从文件尾部倒着读，不整段读：
+                        # 轮转刚发生时活动段只有接链事件一条，只看视图会让仪表盘的
+                        # "最近审计"只剩 1 行，像是审计没在写。
+                        tail = fw.audit.tail_events(want)
+                        scope_out = "recent"
+                    else:
+                        tail = evs[-want:]
+                        scope_out = "active"
+                    # total 必须与本次实际返回的集合口径一致：返回了 8 条却说
+                    # total=1，前端"共 1 条"而表里 8 行，又是一处自相矛盾。
+                    return dict(base, scope=scope_out, total=len(tail),
+                                active_events=fw.audit.count(),
+                                events=[as_dict(e) for e in tail])
                 offset = safe_int(q.get("offset"), "offset", 0)
                 limit = safe_int(q.get("limit"), "limit", 50, 1, 500)
                 page = evs[offset:offset + limit]
@@ -407,7 +438,9 @@ class OtaHandler(BaseHTTPRequestHandler):
                         "writable": self.state.writable,
                         "config_root": self.state.config_root,
                         "audit_chain": chain_ok,
-                        "audit_events": fw.audit.count(),
+                        # total_events 而不是 count()：轮转后 count() 只是活动段，
+                        # 界面上写"审计事件 N"会把封存段的历史说成不存在。
+                        "audit_events": fw.audit.total_events(),
                         "audit_corrupted": len(fw.audit.corrupted),
                         "audit_segments": seg["segments"],
                         "audit_bytes": seg["total_bytes"],
@@ -957,7 +990,10 @@ class OtaHandler(BaseHTTPRequestHandler):
             "instances": len(fw.store.list_instances()),
             "runs": len(runs), "active_runs": len(active),
             "archives": len(fw.store.list_archives()),
-            "audit_events": fw.audit.count(), "chain_valid": fw.audit.chain_valid(),
+            "audit_events": fw.audit.total_events(),
+            "chain_valid": fw.audit.chain_valid(),
+            "audit_active_events": fw.audit.count(),
+            "audit_sealed_segments": fw.audit.sealed_segments(),
             "recent_runs": [OtaHandler._run_brief(r) for r in runs[-5:]],
             "child_views": fw.store.load_child_views(),
             "view_status": fw.view_status,

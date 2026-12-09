@@ -247,3 +247,283 @@ class CliWebParity(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class EventLabels(unittest.TestCase):
+    """事件类型与前端翻译表的一致性。
+
+    起因：审计界面把 `audit_segment_start` 原样显示成英文。查下来是每次新增
+    事件类型都只改了后端，忘了改 `EVENT_LABEL` —— 和"加了 CLI 命令忘了配
+    Web 入口"是同一个病根：同一事实在两张表里各写一次，靠人同步必然漏。
+
+    这里用 AST 扫后端全部事件类型（`append_audit("x")` / `_audit("x")` /
+    `event_type="x"`），逐个要求前端有中文标签。漏一个直接红。
+    """
+
+    def backend_event_types(self):
+        import ast
+        root = os.path.join(ROOT, "ota")
+        out = set()
+        for fn in sorted(os.listdir(root)):
+            if not fn.endswith(".py"):
+                continue
+            with io.open(os.path.join(root, fn), encoding="utf-8") as f:
+                tree = ast.parse(f.read())
+            for node in ast.walk(tree):
+                if not isinstance(node, ast.Call):
+                    continue
+                fnobj = node.func
+                name = (fnobj.attr if isinstance(fnobj, ast.Attribute)
+                        else fnobj.id if isinstance(fnobj, ast.Name) else "")
+                for kw in node.keywords:
+                    if (kw.arg == "event_type" and isinstance(kw.value, ast.Constant)
+                            and isinstance(kw.value.value, str)):
+                        out.add(kw.value.value)
+                if name in ("append_audit", "_audit", "append") and node.args:
+                    a0 = node.args[0]
+                    if isinstance(a0, ast.Constant) and isinstance(a0.value, str):
+                        v = a0.value
+                        # 只认 snake_case 形态，过滤 errors.append("人话错误")
+                        if re.match(r"^[a-z][a-z0-9]*(_[a-z0-9]+)+$", v):
+                            out.add(v)
+        return out
+
+    def frontend_labels(self):
+        js = _read(ROOT, "ota", "web", "app.js")
+        blk = re.search(r"var EVENT_LABEL = \{([\s\S]*?)\n\};", js)
+        self.assertIsNotNone(blk, "EVENT_LABEL 解析失败")
+        return set(re.findall(r"(\w+):\s*\"", blk.group(1)))
+
+    def test_every_event_type_has_chinese_label(self):
+        types = self.backend_event_types()
+        self.assertGreater(len(types), 40, "事件类型扫描失败: %d" % len(types))
+        missing = sorted(types - self.frontend_labels())
+        self.assertEqual(missing, [],
+                         "这些事件类型在界面上会显示英文原名，请补 EVENT_LABEL: %s" % missing)
+
+    def test_recently_added_event_types_are_labelled(self):
+        """v2.12 三个轮转/自检相关事件：确认已翻译，别被重构删掉。"""
+        labels = self.frontend_labels()
+        for t in ("audit_segment_start", "audit_cursor_reset", "script_selftest_run"):
+            self.assertIn(t, labels, "缺事件标签: " + t)
+
+
+class NavCounts(unittest.TestCase):
+    """侧边栏计数必须覆盖仪表盘 KPI 里的每个实体。
+
+    起因：仪表盘写「版本档 2」，侧边栏「版本档」后面什么都没有 —— 同一页上
+    两处对同一事实给了不同答案。counts 对象漏了 archives 键，而 `span.textContent
+    = counts[k] == null ? "" : counts[k]` 把"没这个键"渲染成了空白，不报错。
+    """
+
+    def test_counts_cover_entities_shown_in_kpi(self):
+        js = _read(ROOT, "ota", "web", "app.js")
+        blk = re.search(r"var counts = \{([\s\S]*?)\n  \};", js)
+        self.assertIsNotNone(blk, "counts 字面量解析失败，结构可能改了")
+        keys = set(re.findall(r"(\w+):", blk.group(1)))
+        # 仪表盘 KPI 与实际有数据的页签
+        need = {"instances", "archives", "runs", "audit"}
+        self.assertTrue(need <= keys, "侧边栏缺计数: %s" % sorted(need - keys))
+
+    def test_every_nav_item_with_count_has_a_source(self):
+        """nav-item 的 data-tab 必须能在 counts 里对上，否则显示空白。"""
+        import html as _html
+        idx = _read(ROOT, "ota", "web", "index.html")
+        tabs = set(re.findall(r'data-tab="(\w+)"', idx))
+        js = _read(ROOT, "ota", "web", "app.js")
+        blk = re.search(r"var counts = \{([\s\S]*?)\n  \};", js)
+        keys = set(re.findall(r"(\w+):", blk.group(1)))
+        # 这些页签本身没有"计数"概念，空白是正常的
+        no_count = {"dash", "config", "ops", "system", "bundle", "simulation"}
+        missing = sorted((tabs & {"instances", "archives", "runs", "audit"}) - keys)
+        self.assertEqual(missing, [], "页签有数据但无反栏计数: %s" % missing)
+        self.assertTrue(no_count <= tabs, "页签名变了，请同步此断言")
+
+
+class SelftestBadge(unittest.TestCase):
+    """自检徽标不能把"业务状态"当成"契约结论"。
+
+    起因（真实 Chrome 里点出来的）：七个入口契约全合规，后端 ok=true，
+    但每个脚本回传 status=FAILED（MOCK 在 9.9.9 下预期如此）。前端写的是
+    `errs.length ? badge("FAILED", it.status) : badge("SUCCESS", it.status)`
+    —— errors 为空时渲染出**绿徽标 + "FAILED" 文字**，标题还写"自检通过"。
+    读起来自相矛盾，而且把"契约合规"这件真实结论盖掉了。
+    """
+
+    def test_badge_text_is_contract_verdict(self):
+        js = _read(ROOT, "ota", "web", "app.js")
+        # 契约结论与业务状态必须是两个字段
+        self.assertIn('badge("SUCCESS", "合规")', js,
+                      "契约合规要用「合规」作徽标文字，不能用脚本自报的 status")
+        self.assertIn('badge("FAILED", "不合规")', js,
+                      "契约不合规要用「不合规」作徽标文字")
+        # 收缩到 selftest 函数体里检查，避免误伤别处
+        body = js[js.index("function selftestScriptSet"):]
+        body = body[:body.index("\nasync function verifyAudit")]
+        self.assertNotIn('badge("SUCCESS", it.status', body,
+                         "徽标文字不能取 it.status —— 那是业务状态")
+        self.assertNotIn('badge("FAILED", it.status', body,
+                         "徽标文字不能取 it.status —— 那是业务状态")
+        self.assertIn("回传状态", body, "业务状态要单独成列并标明含义")
+
+
+class BadgeLabels(unittest.TestCase):
+    """状态徽标必须显示中文，且覆盖 BADGE 里的每个枚举。
+
+    起因（截图看出）：运行监控的四个 KPI 里三格是数字，第四格「级联视图」用
+    27px 数字字号铺了一个英文 `UNKNOWN`；仪表盘「运行健康」一列里也只有它是
+    英文，上下都是「有效」「可写」。
+
+    改法：badge 缺省文字走 STATUS_LABEL 中文映射，英文枚举进 title 供排查比对。
+    这条断言保证 BADGE 新增状态时不会漏翻译（否则又会出现一个英文徽标）。
+    """
+
+    def test_every_badge_state_has_chinese_label(self):
+        js = _read(ROOT, "ota", "web", "app.js")
+        badge = re.search(r"var BADGE = \{([\s\S]*?)\n\};", js)
+        status = re.search(r"var STATUS_LABEL = \{([\s\S]*?)\n\};", js)
+        self.assertIsNotNone(badge, "BADGE 解析失败")
+        self.assertIsNotNone(status, "STATUS_LABEL 解析失败")
+        states = set(re.findall(r"(\w+):", badge.group(1)))
+        labels = set(re.findall(r"(\w+):", status.group(1)))
+        self.assertGreater(len(states), 10, "状态枚举解析失败: %d" % len(states))
+        missing = sorted(states - labels)
+        self.assertEqual(missing, [], "这些状态会以英文显示，请补 STATUS_LABEL: %s" % missing)
+
+    def test_badge_uses_status_label_by_default(self):
+        js = _read(ROOT, "ota", "web", "app.js")
+        body = js[js.index("function badge("):]
+        body = body[:body.index("\nfunction eventLabel")]
+        self.assertIn("statusLabel(state)", body,
+                      "badge 缺省文字必须走中文映射，不能直接用 state 原文")
+        self.assertIn("title=", body, "英文枚举要放进 title，排查时才能对上")
+
+    def test_view_status_kpi_uses_text_variant(self):
+        """状态词不能用数字字号渲染 —— 27px 的英文会占满整张卡片。"""
+        js = _read(ROOT, "ota", "web", "app.js")
+        body = js[js.index("kpi(\"级联视图\""):]
+        body = body[:body.index("+\n")]     # 该 kpi(...) 调用跨两行，取到语句结束
+        self.assertIn("statusLabel(", body, "级联视图 KPI 必须用中文状态名")
+        self.assertIn('"text"', body, "状态词必须用 kpi 的 text 变体（小字号）")
+
+
+class CrossSegmentCounts(unittest.TestCase):
+    """轮转后"总事件数"必须跨段统计。
+
+    起因（真实 Chrome 截图看出）：文件里 8 条事件（7 条封存 + 1 条活动），
+    仪表盘 KPI「审计事件」、侧边栏「审计」、审计页「共 N 条」**三处都显示 1**。
+    根因是它们都读 `AuditLog.count()`，而那个方法只返回内存视图（轮转后即
+    活动段）。对运维来说这等于"归档之后审计就没了"，比报错更吓人。
+
+    与 v2.12.1 修的游标问题同源：**count 的语义没有随存储形态一起变**。
+    """
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.wal = os.path.join(self.tmp.name, "audit.wal")
+
+    def tearDown(self):
+        close_gates()
+        self.tmp.cleanup()
+
+    def _rotated(self, n=20, per=5):
+        lg = AuditLog(self.wal, max_events=per)
+        for i in range(n):
+            lg.append("daemon_step", "daemon", payload={"i": i})
+        return lg
+
+    def test_total_events_counts_sealed_and_active(self):
+        """注意 count() 的语义要**分开看**：
+        同进程内轮转不清理内存视图，count() 仍等于总数；只有新进程（重启）
+        的视图才只含活动段 —— 而恰恰是重启后的显示出过错（28 条显示 4 条）。
+        所以这里对重启实例断言，而不是对轮转方断言。
+        """
+        lg = self._rotated(20, 5)
+        self.assertGreater(lg.sealed_segments(), 0, "夹具没产生封存段，测试无意义")
+        total = lg.total_events()
+        self.assertEqual(lg.total_events(), total, "同进程内重复调用应稳定")
+        lg.close()
+        # 重启后视图缩小，总数必须不变
+        lg2 = AuditLog(self.wal)
+        self.assertLess(lg2.count(), total, "重启后视图应只含活动段")
+        self.assertEqual(lg2.total_events(), total, "重启后总数不得变")
+        lg2.close()
+
+    def test_tail_events_crosses_into_sealed_segments(self):
+        """轮转后最近 N 条必须能跨到封存段，否则仪表盘"最近审计"只剩 1 行。"""
+        lg = self._rotated(20, 5)
+        lg.close()
+        lg = AuditLog(self.wal)
+        self.assertLess(lg.count(), 10, "新进程的视图应只有活动段")
+        tail = lg.tail_events(6)
+        self.assertEqual(len(tail), 6, "必须凑够 6 条")
+        self.assertEqual(len({e.event_id for e in tail}), 6, "不得重复")
+        # 20 次 append + 4 条封存段接链事件 = 24 条，尾部即最后 6 条
+        total = lg.total_events()
+        self.assertEqual([e.event_id for e in tail],
+                         ["E%d" % i for i in range(total - 5, total + 1)])
+        lg.close()
+
+    def test_tail_events_dedupes_within_process(self):
+        """同进程内轮转不清理内存视图，"封存段 + 视图"会重叠。
+
+        实测踩过：28 条事件 tail_events(100) 返回 53 条（5 段 × 5 + 28 重复）。
+        """
+        lg = self._rotated(23, 5)
+        got = lg.tail_events(1000)
+        self.assertEqual(len(got), lg.total_events(), "不得超出总数")
+        self.assertEqual(len({e.event_id for e in got}), len(got), "不得重复")
+        lg.close()
+
+    def test_scan_all_events_is_ordered_and_complete(self):
+        lg = self._rotated(20, 5)
+        al = lg.scan_all_events()
+        ids = [e.event_id for e in al]
+        self.assertEqual(len(ids), lg.total_events())
+        self.assertEqual(len(set(ids)), len(ids), "不得重复")
+        self.assertEqual(ids, sorted(ids, key=lambda x: int(x[1:])), "必须按 event_id 升序")
+        lg.close()
+
+    def test_web_reports_total_not_active(self):
+        """Web 的 health / overview 必须用 total_events，否则界面数字会掉。"""
+        with io.open(os.path.join(ROOT, "ota", "web.py"), encoding="utf-8") as f:
+            src = f.read()
+        self.assertNotIn('"audit_events": fw.audit.count()', src,
+                         "health/overview 不能用 count()（只含活动段）")
+        self.assertGreaterEqual(src.count("total_events()"), 2,
+                                "health 与 overview 都应用 total_events()")
+
+    def test_audit_page_shows_denominator(self):
+        """审计页的"共 N 条"必须带全部条数作分母，否则读起来就是"全部只有 N 条"。"""
+        js = _read(ROOT, "ota", "web", "app.js")
+        self.assertIn("total_all", js, "前端未使用 total_all 做分母")
+        self.assertIn("含封存段", js, "轮转后无法在界面上看到封存段的历史事件")
+
+
+class AuditHeadSync(unittest.TestCase):
+    """切换数据范围后，卡片头部的范围文字必须跟着更新。
+
+    起因（真实点击发现）：勾了"含封存段"，表格从 1 行变 8 行，但头部仍写
+    "本段 1 / 全部 8 条"。因为 loadAudit 只重渲染表格（避免整卡重建丢输入焦点），
+    头部那行是上一次数据算出来的。
+
+    这类"局部刷新漏了某块 UI"的问题，DOM 桩测不出来 —— 它需要知道哪块跟着哪块。
+    所以断言写成结构性的：头部文字必须有独立的同步入口，且 loadAudit 要调它。
+    """
+
+    def test_scope_text_extracted_and_synced(self):
+        js = _read(ROOT, "ota", "web", "app.js")
+        self.assertIn("function auditScopeText(", js, "范围文字必须抽成函数，避免两处各算一遍")
+        self.assertIn("function syncAuditHead(", js, "头部文字需要独立同步入口")
+        self.assertIn('id="audit-scope-text"', js, "头部范围文字需要可定位的节点")
+        body = js[js.index("async function loadAudit"):]
+        body = body[:body.index("\nfunction openEvent")]
+        self.assertIn("syncAuditHead()", body,
+                      "loadAudit 换了数据必须同步头部，否则范围文字停在旧值")
+
+    def test_scope_text_has_denominator(self):
+        js = _read(ROOT, "ota", "web", "app.js")
+        body = js[js.index("function auditScopeText("):]
+        body = body[:body.index("\nfunction syncAuditHead")]
+        self.assertIn("total_all", body, "必须给出「全部 M 条」作为分母")
+        self.assertIn("含封存段", body, "跨段范围要说清是含封存段的")

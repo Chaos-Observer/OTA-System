@@ -41,7 +41,7 @@ python -m ota.cli bundle verify --bundle bundle.tar.gz
 ## 验证
 
 ```bash
-python -m unittest discover -s tests -v   # 78 项单元测试
+python -m unittest discover -s tests -v   # 94 项单元测试
 
 # —— 设计与语义 ——
 python verify/ota_min.py            # 19 项：核心闭环
@@ -72,8 +72,20 @@ python verify/cli_smoke_e2e.py      # 41 项：26 个子命令冒烟（清单自
 python verify/multiprocess_e2e.py   # 17 项：三进程共享状态目录并发
 ```
 
-合计 **696 项断言 + 78 项单元测试**，全部以实测状态/审计事件为证据。
+合计 **696 项断言 + 94 项单元测试**，全部以实测状态/审计事件为证据。
 上方每行注释即为该项数，逐行相加可得 696，便于复核。
+
+除以上无头脚本外，还有一个**需要真浏览器**的可选检查（不计入 696 项）：
+
+```bash
+python -m ota.cli web --host 127.0.0.1 --port 18777 --state-root <已有状态目录>
+python verify/web_browser_check.py --base http://127.0.0.1:18777 [--with-selftest]
+```
+
+它用 headless Chrome + CDP 真实渲染页面并断言「侧边栏与 KPI 同源、审计范围给出分母、
+事件类型全是中文、徽标没有裸英文枚举、十个视图无 undefined/NaN、控制台无异常」，
+截图落在 `.webdbg/shots/`。断言测接口返回什么，测不到「两处对同一事实给了不同答案」，
+后者只能截图看 —— v2.12.3 的五处缺陷全是这样找到的。
 
 ## 文档
 

@@ -20,6 +20,9 @@ verify/*.exe
 verify/run1.txt
 verify/run2.txt
 
+# 真实浏览器检查的临时目录（Chrome profile 上百 MB，截图可随时重跑生成）
+.webdbg/
+
 # 编辑器与系统文件
 .vscode/
 .idea/

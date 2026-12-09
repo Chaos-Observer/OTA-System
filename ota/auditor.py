@@ -528,6 +528,11 @@ class AuditLog:
         # 上一次轮转被拒的具体原因。Web 要把它透给运维 —— "未轮转"三个字配上三种
         # 完全不同的成因（空段/仅接链事件/文件被占用），排查方向差得很远。
         self.last_rotate_reason = ""
+        # 封存段的条数缓存：{段序号: (文件大小, 条数)}。封存段一旦写完就不再变，
+        # 所以按大小做键即可安全复用；段被替换/删除时 list_segments 里就没有它了。
+        # 为什么要缓存：total_events() 挂在每次 health/overview 上，256MB 的段
+        # 每请求读一遍会把界面拖死，而封存段本来是不变的。
+        self._seg_counts: Dict[int, Tuple[int, int]] = {}
         self._load()
 
     # ---- 读取 ----
@@ -926,4 +931,141 @@ class AuditLog:
 
 
     def count(self) -> int:
+        """**活动段**内的事件数（本进程视图）。
+
+        注意：轮转后这不是"总事件数"。界面上任何写"共 N 条事件"的地方都必须用
+        `total_events()` —— 用这个会把封存段里的历史说成不存在。实测踩过：
+        8 条事件（7 封存 + 1 活动），界面三处都显示 1 条。
+        """
         return len(self._events)
+
+    def _segment_records(self, path: str) -> int:
+        """段文件里的记录条数（非空行数，不做 JSON 解析）。
+
+        数行而不是解析事件：成本主要在 IO，解析 80 万行 JSON 是纯浪费；而
+        "有多少条记录"本来就等于行数，解析失败的坏行另有 corrupted 计数单独报。
+        """
+        size = 0
+        try:
+            size = os.stat(path).st_size
+        except OSError:
+            return 0
+        try:
+            with open(path, "rb") as f:
+                return sum(1 for raw in f.read().split(b"\n") if raw.strip())
+        except OSError:
+            return 0
+
+    def total_events(self) -> int:
+        """跨全部封存段 + 活动段的事件总数。
+
+        成本：首次调用要读一遍每个封存段（封存段不可变，结果按段大小缓存，
+        之后是 O(段数) 的 stat）。段很大的机器上第一次会有一次性延迟，这是
+        "要给出真实总数"必须付的代价 —— 不缓存就得每请求重读，更不可接受。
+        """
+        total = self._active_events
+        for n, path in list_segments(self.wal_path):
+            try:
+                size = os.stat(path).st_size
+            except OSError:
+                continue
+            cached = self._seg_counts.get(n)
+            if cached and cached[0] == size:
+                total += cached[1]
+                continue
+            cnt = self._segment_records(path)
+            self._seg_counts[n] = (size, cnt)
+            total += cnt
+        return total
+
+    def sealed_segments(self) -> int:
+        """已封存的段数（不含活动段）。"""
+        return len(list_segments(self.wal_path))
+
+    def _tail_lines(self, path: str, need: int) -> List[bytes]:
+        """从文件尾部倒着读，凑够 need 条非空行。读不出来就返回已读到的部分。
+
+        为什么不整文件读：段上限 256MB，"最近 20 条审计"为这个读 256MB 不值。
+        从尾部按块回退，正常情况只碰最后 128KB。
+        """
+        chunk = 128 * 1024
+        try:
+            size = os.stat(path).st_size
+        except OSError:
+            return []
+        data = b""
+        pos = size
+        while pos > 0:
+            step = min(chunk, pos)
+            pos -= step
+            try:
+                with open(path, "rb") as f:
+                    f.seek(pos)
+                    data = f.read(step) + data
+            except OSError:
+                return []
+            lines = [x for x in data.split(b"\n") if x.strip()]
+            # 第一块可能把首行截断（行边界不在块起点），所以要么读到文件头，
+            # 要么多凑一条再丢掉最前面那条不完整的。
+            if pos == 0:
+                return lines[-need:] if need else lines
+            if len(lines) > need:
+                return lines[-(need + 1):][1:]
+        return [x for x in data.split(b"\n") if x.strip()][-need:]
+
+    def tail_events(self, n: int) -> List[AuditEvent]:
+        """最近 n 条事件，必要时跨到封存段（从最新段往回凑）。
+
+        仪表盘"最近审计"要的是**时间上最近**的几条，而轮转刚发生时活动段里
+        只有接链事件一条 —— 只看视图会让"最近审计"只剩 1 行，像是审计没在写。
+        成本按 n 计，不随历史总量增长。
+        """
+        if n <= 0:
+            return []
+        out: List[AuditEvent] = list(self._events)
+        if len(out) >= n:
+            return out[-n:]
+        need = n - len(out)
+        for _n, path in reversed(list_segments(self.wal_path)):
+            got: List[AuditEvent] = []
+            for raw in self._tail_lines(path, need):
+                try:
+                    got.append(_event_from(json.loads(raw.decode("utf-8"))))
+                except (ValueError, KeyError, TypeError, UnicodeDecodeError):
+                    continue
+            out = got + out
+            if len(out) >= n:
+                break
+            need = n - len(out)
+        # 去重：同进程内轮转不清理 _events，于是"封存段 + 视图"重叠。
+        # 实测 28 条会被算成 53 条（5 段 × 5 + 28）。按 event_id 保序去重。
+        seen = set()
+        uniq: List[AuditEvent] = []
+        for e in out:
+            if e.event_id in seen:
+                continue
+            seen.add(e.event_id)
+            uniq.append(e)
+        return uniq[-n:]
+
+    def scan_all_events(self) -> List[AuditEvent]:
+        """按时间顺序返回**全部**事件（封存段 + 活动段，按 event_id 去重）。
+
+        成本 O(全部事件) —— 只在"含封存段"的显式查询里用，不要挂到每次刷新上。
+        去重的理由与 export_after 相同：同进程内轮转不清理内存视图，于是
+        "封存段 + 视图"在轮转过的进程里是重叠的。
+        """
+        out: List[AuditEvent] = []
+        for _n, path in list_segments(self.wal_path):
+            events, _bad = _scan_records(path)
+            out.extend(events)
+        out.extend(self._events)
+        seen = set()
+        uniq: List[AuditEvent] = []
+        for e in out:
+            if e.event_id in seen:
+                continue
+            seen.add(e.event_id)
+            uniq.append(e)
+        uniq.sort(key=lambda e: _seq_of(e.event_id))
+        return uniq
