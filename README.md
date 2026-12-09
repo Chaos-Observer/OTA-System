@@ -41,7 +41,7 @@ python -m ota.cli bundle verify --bundle bundle.tar.gz
 ## 验证
 
 ```bash
-python -m unittest discover -s tests -v   # 67 项单元测试
+python -m unittest discover -s tests -v   # 78 项单元测试
 
 # —— 设计与语义 ——
 python verify/ota_min.py            # 19 项：核心闭环
@@ -65,15 +65,15 @@ python verify/executor_parity.py    # 22 项：执行链路一致性
 python verify/script_contract_e2e.py # 9 项：脚本接入契约
 
 # —— 端到端 ——
-python verify/web_e2e.py            # 165 项：Web 端到端（含配置/脚本/版本档/审计轮转）
+python verify/web_e2e.py            # 183 项：Web 端到端（含配置/脚本/版本档/审计轮转/功能对齐）
 python verify/bundle_e2e.py         # 21 项：实例迁移包
 python verify/script_subprocess_e2e.py # 43 项：真实子进程调七个入口
-python verify/cli_smoke_e2e.py      # 40 项：25 个子命令冒烟
+python verify/cli_smoke_e2e.py      # 41 项：26 个子命令冒烟（清单自动枚举）
 python verify/multiprocess_e2e.py   # 17 项：三进程共享状态目录并发
 ```
 
-合计 **677 项断言 + 67 项单元测试**，全部以实测状态/审计事件为证据。
-上方每行注释即为该项数，逐行相加可得 677，便于复核。
+合计 **696 项断言 + 78 项单元测试**，全部以实测状态/审计事件为证据。
+上方每行注释即为该项数，逐行相加可得 696，便于复核。
 
 ## 文档
 
@@ -125,9 +125,9 @@ python verify/multiprocess_e2e.py   # 17 项：三进程共享状态目录并发
   逐项报告格式合规（字段/状态枚举/幂等键/时间戳可解析/时间戳不倒退）与语义提示
   （SUCCESS 但自验收未通过或版本不符会如何被框架判定）。**不需要真实硬件**。
   ⚠ 会真实调用入口，请对 MOCK 脚本集或测试环境使用。
-- `verify/cli_smoke_e2e.py`（40 项）：25 个子命令的正常路径、错误路径、退出码与
-  「无裸 Traceback」；`verify/multiprocess_e2e.py`（17 项）：三进程共享状态目录。
-- 验证覆盖真实子进程链路（`verify/script_subprocess_e2e.py`，30 项）与多进程
+- `verify/cli_smoke_e2e.py`（41 项）：26 个子命令的正常路径、错误路径、退出码与
+  「无裸 Traceback」（命令清单从 `build_parser()` 自动枚举，新增命令自动纳入）；`verify/multiprocess_e2e.py`（17 项）：三进程共享状态目录。
+- 验证覆盖真实子进程链路（`verify/script_subprocess_e2e.py`，43 项）与多进程
   部署形态（`verify/multiprocess_e2e.py`，17 项：Web + 守护 + 两个执行器进程
   共享同一状态目录）。
 
@@ -144,8 +144,10 @@ python verify/multiprocess_e2e.py   # 17 项：三进程共享状态目录并发
 - **实例**：搜索与锁定筛选、完整定义/策略抽屉、新建/编辑/删除、按实例建单
 - **版本档**：按版本集分组，展示兼容型号、依赖与工件清单；版本解析、发布、GC
 - **切换单**：状态/实例筛选、波次可视化、逐台阶段与进度、租约、事件时间线，以及审批、执行、中止、回退
-- **审计**：哈希链状态、类型/操作者/关键字过滤、服务端分页、事件负载抽屉、批次导出/导入
-- **配置中心**：契约/类型/实例/版本档一致性校验、文件监视、规则与类型模板、热重载
+- **审计**：哈希链状态（三态：有效/异常/未知）、类型/操作者/关键字过滤、服务端分页、
+  事件负载抽屉、跨段全链校验、手工封存当前段、批次导出/导入
+- **配置中心**：契约/类型/实例/版本档一致性校验、文件监视、规则与类型模板、热重载，
+  脚本集契约校验与接入自检（等同 `ota script-check` / `ota script-selftest`）
 - **运行监控**：实例锁、任务租约、可调度任务、子节点心跳与过期标记
 - **系统能力**：错误码目录（按严重级别检索）、执行器/守护/插件/传输/通知状态
 - **迁移包**：创建、查看、逐文件校验、导入；**模拟控制台**：16 个确定性场景与运行历史
@@ -154,11 +156,12 @@ python verify/multiprocess_e2e.py   # 17 项：三进程共享状态目录并发
 `runs/<id>/timeline`、`config/manifests`。响应启用 CSP（`script-src 'self'`）、
 `X-Frame-Options: DENY`、`Referrer-Policy: no-referrer`。
 
-`python verify/web_e2e.py` 覆盖 162 项：静态资源、认证与只读、写链路、安全头、审计分页、
+`python verify/web_e2e.py` 覆盖 183 项：静态资源、认证与只读、写链路、安全头、审计分页、
 时间线、实例运行库同步、模拟沙箱隔离，配置中心（S14）：配置文件读写与校验、
 路径穿越拒绝、规则模板编辑、脚本集列表/入口编辑/zip 导入、版本档上传并发布，
-以及审计分段轮转（S15）：跨段接链、段数口径、封存段篡改定位、删段报缺口、
-只读实例发起全链校验、CLI 手工轮转。
+审计分段轮转（S15）：跨段接链、段数口径、封存段篡改定位、删段报缺口、
+只读实例发起全链校验、CLI 手工轮转，以及功能对齐（S16）：Web 侧脚本契约校验
+（带元规则模板，与 CLI 同结论）、接入自检、审计手工封存与拒绝理由、只读写保护。
 
 详见 [部署与运维手册](docs/部署与运维手册.md) 第 13 节。
 

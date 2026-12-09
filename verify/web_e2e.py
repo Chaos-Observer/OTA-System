@@ -752,12 +752,123 @@ def s15():
         stop(p)
 
 
+def s16():
+    banner("S16", "Web 功能对齐：脚本校验 / 接入自检 / 审计手工封存")
+    import socket
+
+    s = socket.socket()
+    s.bind(("127.0.0.1", 0))
+    port = s.getsockname()[1]
+    s.close()
+
+    # 配置目录用副本：要在里面造一个"半成品脚本集"，不能写进仓库自带的 config/
+    cfg = os.path.join(WORK, "parity_cfg")
+    shutil.rmtree(cfg, ignore_errors=True)
+    shutil.copytree(os.path.join(ROOT, "config"), cfg)
+    bad = os.path.join(cfg, "scripts", "half-done", "0.9.0")
+    os.makedirs(bad)
+    with open(os.path.join(bad, "script.yaml"), "w", encoding="utf-8") as f:
+        f.write("script_set_id: half-done\nversion: 0.9.0\n")
+
+    p = start(port, writable=True, name="paritystate", config_root=cfg)
+    try:
+        # ---- 1. 脚本契约校验 ----
+        code, body, _ = req("/api/scripts/check?set=example-mcu&version=1.0.0", port=port)
+        r = body.get("data") or {}
+        check(code == 200 and r.get("ok") is True, "合规脚本集校验通过", r.get("errors"))
+        check(r.get("rules_applied") is True,
+              "Web 校验带上了元规则模板（与 CLI 同强度）", r.get("rules_applied"))
+
+        code, body, _ = req("/api/scripts/check?set=half-done&version=0.9.0", port=port)
+        r = body.get("data") or {}
+        errs = r.get("errors") or []
+        check(code == 200 and r.get("ok") is False
+              and any("缺少脚本入口" in e for e in errs),
+              "半成品脚本集报缺入口", (errs or [""])[0][:44])
+
+        code, body, _ = req("/api/scripts/check?set=nope&version=1.0.0", port=port)
+        check(code == 404, "不存在的脚本集 -> 404", body.get("error", "")[:40])
+        code, body, _ = req("/api/scripts/check?set=../..&version=1.0.0", port=port)
+        check(code == 400, "路径穿越被拒", body.get("error", "")[:40])
+
+        # Web 与 CLI 结论必须一致：两边各有一套入口，结论不同就是有人在看假报告
+        out = subprocess.run([sys.executable, "-m", "ota.cli", "script-check",
+                              "--script-dir", bad, "--config-root", cfg],
+                             cwd=ROOT, capture_output=True, text=True, timeout=120)
+        check(out.returncode == 1 and "缺少脚本入口" in out.stdout,
+              "CLI 对同一目录给出相同结论", out.stdout.strip().splitlines()[:1])
+
+        # ---- 2. 接入自检（会真执行脚本，因此要求 writable）----
+        code, body, _ = req("/api/scripts/selftest", "POST",
+                            {"set_id": "example-mcu", "version": "1.0.0",
+                             "timeout": 20, "operator": "e2e"}, port=port)
+        r = body.get("data") or {}
+        check(code == 200 and r.get("ok") is True, "七个入口全部自检通过",
+              sorted((r.get("entries") or {}).keys())[:3])
+        check(len(r.get("entries") or {}) == 7, "自检覆盖 7 个入口",
+              len(r.get("entries") or {}))
+
+        code, body, _ = req("/api/audit?last=50", port=port)
+        types = [e["event_type"] for e in body["data"]["events"]]
+        check("script_selftest_run" in types, "自检动作留审计", types[-3:])
+
+        code, body, _ = req("/api/scripts/selftest", "POST",
+                            {"set_id": "half-done", "version": "0.9.0"}, port=port)
+        r = body.get("data") or {}
+        check(code == 200 and r.get("ok") is False and r.get("entries") == {},
+              "结构不合规时不起子进程", len(r.get("errors") or []))
+
+        # ---- 3. 审计手工封存 ----
+        code, body, _ = req("/api/audit?last=5", port=port)
+        before = body["data"]
+        code, body, _ = req("/api/audit/rotate", "POST", {}, port=port)
+        r = body.get("data") or {}
+        check(code == 200 and r.get("rotated") is True, "手工封存成功", code)
+        check(r.get("segments") == before["segments"] + 1
+              and r.get("segment") == before["segment"] + 1,
+              "封存后段数与活动段序号同步 +1",
+              "%s→%s" % (before["segments"], r.get("segments")))
+        check(len(r.get("files") or []) == r.get("segments"),
+              "封存后返回完整分段清单", len(r.get("files") or []))
+
+        # 连点两次不该产生只含接链事件的垃圾段
+        code, body, _ = req("/api/audit/rotate", "POST", {}, port=port)
+        err = body.get("error", "")
+        check(code == 409 and "只有接链事件" in err,
+              "立即再封存被拒且理由具体", err[:52])
+
+        code, body, _ = req("/api/audit/verify", port=port)
+        v = body["data"]
+        check(v["ok"] is True and v["segments"] == r.get("segments"),
+              "手工封存后全链仍连续", "events=%s segs=%s" % (v.get("events"),
+                                                          v.get("segments")))
+
+        # 只读实例：读接口可用，写接口必须挡住
+        p2 = start(port + 1, name="paritystate", writable=False, config_root=cfg)
+        try:
+            code, body, _ = req("/api/scripts/check?set=example-mcu&version=1.0.0",
+                                port=port + 1)
+            check(code == 200 and (body.get("data") or {}).get("ok") is True,
+                  "只读模式仍可做脚本校验", code)
+            code, body, _ = req("/api/audit/rotate", "POST", {}, port=port + 1)
+            check(code == 403, "只读模式不能封存", body.get("error", "")[:40])
+            code, body, _ = req("/api/scripts/selftest", "POST",
+                                {"set_id": "example-mcu", "version": "1.0.0"},
+                                port=port + 1)
+            check(code == 403, "只读模式不能执行自检", body.get("error", "")[:40])
+        finally:
+            stop(p2)
+
+    finally:
+        stop(p)
+
+
 def main():
     shutil.rmtree(WORK, ignore_errors=True)
     p = start(PORT, writable=True)
     try:
         for f in (s1, s2, s3, s4, s5, s6, s7, s8, s9, s10, s11, s12,
-                  s13, s14, s15):
+                  s13, s14, s15, s16):
             f()
     finally:
         stop(p)

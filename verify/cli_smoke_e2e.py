@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-"""CLI 冒烟验证：25 个子命令的正常路径、错误路径、退出码与输出可读性。
+"""CLI 冒烟验证：26 个子命令的正常路径、错误路径、退出码与输出可读性。
 
 此前 12 个命令（abort/approve/audit/cascade-report/dispatch/gc-versions/
 reject/reload/report/resolve/run/tick）没有任何验证直接引用 —— 功能虽通过
@@ -234,17 +234,24 @@ def main():
 
     # ---------- S9 全命令 --help 可用 ----------
     banner("S9", "全部子命令 --help 可用")
-    cmds = ["abort", "approve", "audit", "audit-export", "audit-import",
-            "bundle", "cascade-report", "dispatch", "execute", "gc-versions",
-            "init", "plan", "precheck", "reject", "reload", "report",
-            "resolve", "rollback", "run", "script-check", "script-selftest",
-            "serve", "status", "tick", "web"]
+    # 不再硬编码清单：从 build_parser() 枚举。v2.12.0 新增 audit-rotate 时这里
+    # 没跟上，26 个命令只测了 25 个 —— 人工维护清单就一定会漏，改成自动枚举。
+    sys.path.insert(0, ROOT)
+    import argparse as _ap
+
+    from ota.cli import build_parser
+    parser = build_parser()
+    subs = [a for a in parser._actions if isinstance(a, _ap._SubParsersAction)]
+    cmds = sorted(subs[0].choices) if subs else []
+    check(len(cmds) >= 26 and "audit-rotate" in cmds,
+          "自动枚举到全部子命令", "%d 个" % len(cmds))
     bad = []
     for c in cmds:
         rc, out, err = cli([c, "--help"])
         if rc != 0 or TRACE in err:
             bad.append("%s(rc=%d)" % (c, rc))
-    check(not bad, "%d 个子命令 --help 均正常" % len(cmds), bad or "全部通过")
+    check(not bad, "%d 个子命令 --help 均正常（自动枚举）" % len(cmds),
+          bad or "全部通过")
 
     return finish()
 

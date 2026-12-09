@@ -509,6 +509,45 @@ def read_script_file(config_root: str, set_id: str, version: str,
             "hash": "sha256:" + hashlib.sha256(content.encode("utf-8")).hexdigest()[:16]}
 
 
+def check_script_set(config_root: str, set_id: str, version: str,
+                     rules=None) -> Dict:
+    """按接入契约校验脚本集（静态，不执行任何脚本）。
+
+    与 `list_script_sets` 内的校验共用 `validate_script_dir`，区别是这里**可以带
+    元规则模板** —— 模板里的 `required_script_entrypoints` 会追加到必需入口清单，
+    `ota script-check` 走的就是这条路。Web 的列表接口不带 rules（它要快、要能列出
+    坏掉的目录），所以单开这个入口给"我要认真校验一下"的场景。
+    """
+    d = _script_dir(config_root, set_id, version)
+    if not os.path.isdir(d):
+        raise ConfigApiError("脚本集不存在: %s/%s" % (set_id, version), 404)
+    errors = validate_script_dir(d, rules)
+    return {"set_id": set_id, "version": version, "ok": not errors,
+            "errors": errors, "rules_applied": rules is not None,
+            "path": os.path.basename(os.path.dirname(d.rstrip(os.sep))) + "/" +
+                    os.path.basename(d.rstrip(os.sep))}
+
+
+def selftest_script_set(config_root: str, set_id: str, version: str,
+                        rules=None, timeout_sec: int = 30) -> Dict:
+    """真实起子进程跑七个入口，校验回传契约（`ota script-selftest` 的 Web 版）。
+
+    安全边界说明：这会**执行**脚本集里的代码。Web 本来就能上传 zip 脚本集（等于把
+    代码放进状态目录），再执行它不增加新的攻击面；因此本入口与其它写接口一样要求
+    `--writable`，不额外加固。超时按入口计，调用方需把总耗时算成
+    `7 x timeout_sec`。
+    """
+    from .script_selftest import selftest_script_dir
+    d = _script_dir(config_root, set_id, version)
+    if not os.path.isdir(d):
+        raise ConfigApiError("脚本集不存在: %s/%s" % (set_id, version), 404)
+    r = selftest_script_dir(d, rules, timeout_sec=int(timeout_sec))
+    r["set_id"] = set_id
+    r["version"] = version
+    r["rules_applied"] = rules is not None
+    return r
+
+
 def _check_entry_syntax(filename: str, content: str) -> List[str]:
     """能判定为 Python 的文件做语法检查。
 

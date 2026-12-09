@@ -1182,6 +1182,9 @@ function renderAudit() {
   var h = '<div class="card"><div class="card-head"><h2>审计事件</h2>' + chainBadge +
     '<span class="sub">' + scope + '</span><div class="card-actions">' +
     '<button class="btn btn-sm" data-action="verify-audit">' + icon("audit") + "校验全链</button>" +
+    // 封存当前段 = 归档流程第一步。没有它，Web 上想把这一段归档就得回命令行。
+    '<button class="btn btn-sm" data-action="rotate-audit"' + (writable() ? "" : " disabled") +
+    ">" + icon("box") + "封存当前段</button>" +
     '<button class="btn btn-sm" data-action="export-audit">' + icon("download") + "导出批次</button>" +
     '<button class="btn btn-sm" data-action="import-audit"' + (writable() ? "" : " disabled") + ">" +
     icon("upload") + "导入批次</button>" +
@@ -1228,6 +1231,98 @@ async function loadAudit() {
   } catch (e) {
     box.innerHTML = emptyState("审计加载失败", e.message);
   }
+}
+
+function rotateAudit() {
+  confirmAction({
+    title: "封存当前审计段",
+    text: "把 audit.wal 封存为下一个 audit-0000NN.wal，并开一个新段继续写。"
+      + "封存后即可把要归档的段整段拷走。链在文件边界上保持连续，不影响校验。",
+    ok: "封存"
+  }).then(async function (yes) {
+    if (!yes) return;
+    try {
+      var r = await api("audit/rotate", { operator: operator() });
+      toast("ok", "已封存", "共 " + r.segments + " 段 · 新段内 " + r.active_events + " 条");
+      refresh();
+    } catch (e) { toast("err", "封存失败", e.message); }
+  });
+}
+
+function checkScriptSet(sid, ver) {
+  openModal({
+    title: "脚本契约校验 · " + sid + "/" + ver, wide: true,
+    body: '<div id="chk-body" class="hint">校验中…</div>',
+    foot: '<button class="btn" data-close="1">关闭</button>',
+    onOpen: function () {
+      $("modal-foot").querySelector("[data-close]").addEventListener("click", closeModal);
+      api("scripts/check?set=" + encodeURIComponent(sid) + "&version=" + encodeURIComponent(ver))
+        .then(function (r) {
+          var box = $("chk-body");
+          if (!box) return;
+          if (r.ok) {
+            box.innerHTML = '<span style="color:var(--ok)">契约校验通过</span>' +
+              (r.rules_applied ? "（已按元规则模板校验必需入口）" : "（未找到规则模板，仅校验七入口与 script.yaml）");
+            return;
+          }
+          box.innerHTML = '<div style="color:var(--danger);margin-bottom:8px">校验未通过 ' +
+            r.errors.length + " 项：</div>" + r.errors.map(function (e) {
+              return '<div class="code-block" style="margin-bottom:6px">' + esc(e) + "</div>";
+            }).join("");
+        })
+        .catch(function (e) {
+          var box = $("chk-body");
+          if (box) { box.style.color = "var(--danger)"; box.textContent = "校验失败：" + e.message; }
+        });
+    }
+  });
+}
+
+function selftestScriptSet(sid, ver) {
+  openModal({
+    title: "接入自检 · " + sid + "/" + ver, wide: true,
+    body: '<div id="stt-body" class="hint">正在真实起子进程跑七个入口，可能需要几十秒…</div>',
+    foot: '<button class="btn" data-close="1">关闭</button>',
+    onOpen: function () {
+      $("modal-foot").querySelector("[data-close]").addEventListener("click", closeModal);
+      api("scripts/selftest", { set_id: sid, version: ver, operator: operator() })
+        .then(function (r) {
+          var box = $("stt-body");
+          if (!box) return;
+          var h = r.ok
+            ? '<div style="color:var(--ok);margin-bottom:10px">自检通过：七个入口的回传帧都符合契约</div>'
+            : '<div style="color:var(--danger);margin-bottom:10px">自检未通过 ' +
+              (r.errors || []).length + " 项</div>";
+          var entries = r.entries || {};
+          var keys = Object.keys(entries);
+          if (keys.length) {
+            h += '<div class="table-wrap"><table><thead><tr><th>入口</th><th>状态</th>' +
+              "<th>问题</th></tr></thead><tbody>";
+            keys.forEach(function (k) {
+              var it = entries[k] || {};
+              var errs = (it.errors || []);
+              h += "<tr><td class=\"mono\">" + esc(k) + "</td><td>" +
+                (errs.length ? badge("FAILED", it.status || "异常")
+                  : badge("SUCCESS", it.status || "ok")) + "</td><td>" +
+                (errs.length ? esc(errs.slice(0, 3).join("; ")) : "—") + "</td></tr>";
+            });
+            h += "</tbody></table></div>";
+          }
+          var struct = r.structure || [];
+          if (struct.length) {
+            h += '<div style="margin-top:10px;color:var(--danger)">结构问题：</div>';
+            struct.forEach(function (e) {
+              h += '<div class="code-block" style="margin-bottom:6px">' + esc(e) + "</div>";
+            });
+          }
+          box.innerHTML = h;
+        })
+        .catch(function (e) {
+          var box = $("stt-body");
+          if (box) { box.style.color = "var(--danger)"; box.textContent = "自检失败：" + e.message; }
+        });
+    }
+  });
 }
 
 async function verifyAudit() {
@@ -1491,7 +1586,13 @@ function scriptsCard() {
         "</td>" +
         '<td><span class="hash" title="' + esc(s.script_hash || "") + '">' +
         esc(s.script_hash ? shortHash(s.script_hash) : "—") + "</span></td>" +
-        '<td class="num"><button class="btn btn-sm" data-action="open-script-set" data-set="' +
+        '<td class="num nowrap">' +
+        '<button class="btn btn-sm" data-action="check-script-set" data-set="' +
+        esc(s.set_id) + '" data-version="' + esc(s.version) + '">校验</button> ' +
+        '<button class="btn btn-sm" data-action="selftest-script-set" data-set="' +
+        esc(s.set_id) + '" data-version="' + esc(s.version) + '"' +
+        (writable() ? "" : " disabled") + ">自检</button> " +
+        '<button class="btn btn-sm" data-action="open-script-set" data-set="' +
         esc(s.set_id) + '" data-version="' + esc(s.version) + '">管理文件</button></td></tr>';
     });
     h += "</tbody></table></div>";
@@ -2243,6 +2344,11 @@ function handleAction(action, el) {
       break;
     }
     case "verify-audit": verifyAudit(); break;
+    case "rotate-audit": rotateAudit(); break;
+    case "check-script-set":
+      checkScriptSet(el.getAttribute("data-set"), el.getAttribute("data-version")); break;
+    case "selftest-script-set":
+      selftestScriptSet(el.getAttribute("data-set"), el.getAttribute("data-version")); break;
     case "export-audit": exportAudit(); break;
     case "import-audit": importAudit(); break;
     case "reload-config": postSimple("config/reload", "配置重载"); break;

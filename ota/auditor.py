@@ -525,6 +525,9 @@ class AuditLog:
         self._last_seq = 0           # 全局事件序号，跨段单调（event_id 靠它不重号）
         self._truncated = False      # 活动段曾被外部截断（证据缺失，chain_valid 报假）
         self.rotations = 0
+        # 上一次轮转被拒的具体原因。Web 要把它透给运维 —— "未轮转"三个字配上三种
+        # 完全不同的成因（空段/仅接链事件/文件被占用），排查方向差得很远。
+        self.last_rotate_reason = ""
         self._load()
 
     # ---- 读取 ----
@@ -695,11 +698,19 @@ class AuditLog:
     def _rotate(self) -> bool:
         """封存当前活动段并开启新段。必须在仲裁临界区内调用。"""
         if not os.path.exists(self.wal_path) or os.path.getsize(self.wal_path) == 0:
+            self.last_rotate_reason = "活动段不存在或为空，没有可封存的内容"
             return False
         self._read_new_lines()      # 落盘前先吃掉别人的尾巴，接链哈希才准
         if not self._events:
             # 文件非空却一条都解析不出来：拿不到接链哈希。此时封存只能用 GENESIS
             # 起新段，链断在文件边界上而新段自己看着还连续 —— 比不轮转糟糕得多。
+            self.last_rotate_reason = "活动段内容无法解析，拿不到接链哈希，拒绝封存"
+            return False
+        if (self._active_events <= 1
+                and self._events[-1].event_type == "audit_segment_start"):
+            # 段里除了接链事件什么都没有：再封存只会产生一个"空段"，让段数虚高、
+            # 归档包里多出无内容的文件。手工连点按钮就会踩到，直接拒绝。
+            self.last_rotate_reason = "当前段只有接链事件，无需再封存"
             return False
         seals = list_segments(self.wal_path)
         n = (seals[-1][0] if seals else 0) + 1
@@ -718,6 +729,8 @@ class AuditLog:
                 # 重试一小会儿；仍失败就放弃本轮 —— 下次 append 会再试，不影响正确性。
                 time.sleep(0.01)
         if not moved:
+            self.last_rotate_reason = ("活动段正被其他进程占用（Windows 文件锁），"
+                                       "稍后重试即可")
             return False
         prev_hash = self._events[-1].hash if self._events else "GENESIS"
         e, nbytes = self._write_segment_start(
@@ -731,6 +744,7 @@ class AuditLog:
         if seq:
             self._last_seq = seq
         self.rotations += 1
+        self.last_rotate_reason = ""
         return True
 
     def rotate_now(self) -> bool:

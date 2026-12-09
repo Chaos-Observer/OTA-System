@@ -65,7 +65,7 @@ from .script_contract import ENTRYPOINTS
 from .storage import Store
 
 WEB_ROOT = os.path.dirname(os.path.abspath(__file__))
-WEB_UI_VERSION = "2.12.1"
+WEB_UI_VERSION = "2.12.2"
 
 
 # 配置落盘统一走 config_api._atomic_write_text（写临时文件 + 原子替换）。
@@ -507,6 +507,14 @@ class OtaHandler(BaseHTTPRequestHandler):
                 return read_script_file(self.state.config_root,
                                         q.get("set") or "", q.get("version") or "",
                                         q.get("filename") or "")
+            if path == "scripts/check":
+                from .config_api import check_script_set
+                from .rules import load_rule_template
+                rp = os.path.join(self.state.config_root, "rules.schema.yaml")
+                rules = load_rule_template(rp) if os.path.isfile(rp) else None
+                return check_script_set(self.state.config_root,
+                                        q.get("set") or "", q.get("version") or "",
+                                        rules)
             if path == "operations":
                 return {
                     "dispatchable": {r.run_id: fw.dispatchable(r.run_id)
@@ -672,6 +680,36 @@ class OtaHandler(BaseHTTPRequestHandler):
                     fw.append_audit("instance_config_saved", b.get("operator") or "web",
                                     {"instance_id": iid, "path": path})
                     return plain(inst)
+            if path == "audit/rotate":
+                # 手工封存审计段。归档流程的第一步：先封存，再拷走 audit-*.wal，
+                # 否则要归档的那部分还在活动段里、还在被写。
+                if not fw.audit.rotate_now():
+                    raise ApiError(409, "未轮转：" +
+                                   (fw.audit.last_rotate_reason or "原因未知"))
+                st = fw.audit.rotation_stats()
+                return {"rotated": True, "segments": st["segments"],
+                        "segment": st["segment"],
+                        "active_events": st["active_events"],
+                        "total_bytes": st["total_bytes"],
+                        "files": fw.audit.segments()}
+            if path == "scripts/selftest":
+                from .config_api import selftest_script_set
+                from .rules import load_rule_template
+                rp = os.path.join(self.state.config_root, "rules.schema.yaml")
+                rules = load_rule_template(rp) if os.path.isfile(rp) else None
+                # 七个入口各跑一次，超时按入口算；上限压到 60s/入口，
+                # 避免一个卡死的脚本把 Web 线程挂到浏览器先超时。
+                tmo = safe_int(b.get("timeout"), "timeout", 30, 1, 60)
+                res = selftest_script_set(self.state.config_root,
+                                          b.get("set_id") or "",
+                                          b.get("version") or "",
+                                          rules, timeout_sec=tmo)
+                fw.append_audit("script_selftest_run", b.get("operator") or "web",
+                                {"set_id": b.get("set_id") or "",
+                                 "version": b.get("version") or "",
+                                 "ok": bool(res.get("ok")),
+                                 "errors": (res.get("errors") or [])[:8]})
+                return res
             if path == "config/reload":
                 res = self._reload_config(fw)
                 fw.append_audit("config_reloaded", b.get("operator") or "web", res)
