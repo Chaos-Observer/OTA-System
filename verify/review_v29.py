@@ -13,6 +13,7 @@
 import json
 import os
 import shutil
+import socket
 import subprocess
 import sys
 import tempfile
@@ -52,6 +53,16 @@ def check(cond, desc, evidence):
     else:
         FAIL += 1
     print("  %s %s | %s" % ("[PASS]" if cond else "[FAIL]", desc, evidence))
+
+
+def free_port():
+    """取一个当前空闲的本地端口（避免 CI 上固定端口冲突）。"""
+    s = socket.socket()
+    try:
+        s.bind(("127.0.0.1", 0))
+        return s.getsockname()[1]
+    finally:
+        s.close()
 
 
 def banner(sid, title):
@@ -535,7 +546,9 @@ def s12():
     os.makedirs(d, exist_ok=True)
     shutil.copytree(os.path.join(ROOT, "config"), os.path.join(d, "config"))
     from ota.web import main as web_main
-    port = 18099
+    # 动态取端口：固定端口在 Linux CI 上可能撞上 TIME_WAIT 或被占用，
+    # 表现为 flaky（bind 失败 → 轮询 60 次超时 → 断言全崩）。
+    port = free_port()
     t = threading.Thread(target=web_main, args=([
         "--state-root", os.path.join(d, "state"),
         "--config-root", os.path.join(d, "config"),

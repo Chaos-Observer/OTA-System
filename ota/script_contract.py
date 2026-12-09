@@ -34,6 +34,34 @@ CONTEXT_FIELDS = [
 RESULT_FIELDS = ["task_id", "status", "timestamp", "nonce"]
 
 
+def _launch_declared(path: str) -> bool:
+    """入口是否声明了启动方式。**只看仓库内容，不看文件系统权限位。**
+
+    为什么不能用 os.access(X_OK) 判断（v2.10.4 实测）：
+      Windows 上 git 的 `core.filemode` 默认 false，提交时统一记成 100644，
+      检出到 Linux 就没有可执行位。原实现在非 Windows 上要求 X_OK，于是同一份
+      仓库在 Windows 全绿、在 Linux 全红 —— CI 的「业务脚本接入契约」步骤
+      七个入口全部报「脚本入口不可执行」，而本地永远复现不出来（`os.name`
+      把这条检查短路掉了）。可执行位是文件系统属性，不是仓库内容，不能作为
+      接入契约的一部分。
+
+    为什么 shebang 就够了：
+      `ota.scripts._resolve_argv` 对 python 系列 shebang 一律用 `sys.executable`
+      起进程，本就不需要可执行位；对带可执行位的文件则直接执行。所以"有
+      shebang"与"有可执行位"在运行期是等价的启动声明。
+
+    两端行为因此一致：Windows 与 Linux 都靠 shebang 判定，Linux 额外接受
+    带可执行位的二进制/脚本。
+    """
+    if os.name != "nt" and os.access(path, os.X_OK):
+        return True
+    try:
+        with open(path, "r", encoding="utf-8", errors="replace") as f:
+            return f.readline().lstrip().startswith("#!")
+    except OSError:
+        return False
+
+
 def validate_script_dir(path: str, rules: Optional[RuleTemplate] = None) -> List[str]:
     """校验脚本目录是否满足接入契约。返回错误列表。"""
     errors: List[str] = []
@@ -46,8 +74,9 @@ def validate_script_dir(path: str, rules: Optional[RuleTemplate] = None) -> List
         p = os.path.join(path, entry)
         if not os.path.isfile(p):
             errors.append("缺少脚本入口: " + entry)
-        elif not os.access(p, os.X_OK) and os.name != "nt":
-            errors.append("脚本入口不可执行: " + entry)
+        elif not _launch_declared(p):
+            errors.append("脚本入口既无可执行位也无 shebang，无法确定启动方式: "
+                          + entry)
     meta = os.path.join(path, "script.yaml")
     if not os.path.isfile(meta):
         errors.append("缺少 script.yaml")

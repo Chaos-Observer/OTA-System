@@ -37,7 +37,10 @@ def make_dir(d, with_sim=True):
     for e in ("precheck", "fetch_artifacts", "build_manifest", "apply_update",
               "self_accept", "handle_failure", "handle_rollback"):
         with open(os.path.join(d, e), "w", encoding="utf-8") as f:
-            f.write("@echo off\necho {}\n")
+            # 用带 shebang 的 Python 入口，而不是 @echo off 批处理：
+            # 批处理只是 Windows 专属启动方式，在 Linux 上无法执行，
+            # 拿它当"完整合法目录"的样本会让契约测试本身变成平台绑定的。
+            f.write('#!/usr/bin/env python3\nprint("{}")\n')
     with open(os.path.join(d, "script.yaml"), "w", encoding="utf-8") as f:
         json.dump({"script_set_id": "s", "script_version": "1", "script_hash": "h",
                    "files": {}}, f)

@@ -1663,3 +1663,66 @@ Linux 上更直接失败（无 shebang、无可执行位）。**示例脚本集�
 等于上一文件末条 `hash`），当前未实现，按上表配置长期增量可控；需要归档时按
 A.2 的「停进程 → 整目录打包 → 空目录重启」流程处理，链完整性用
 `AuditLog.verify()` 校验（实测正常链返回 -1，篡改首行返回 0）。
+
+## 33. v2.10.4 远端 CI 一直失败的根因（可执行位与跨平台契约）
+
+### 33.1 现象
+
+GitHub Actions 每次 push 都是红。查 run 的 jobs：**17 个步骤全绿，只有第 18 步
+「业务脚本接入契约」（`verify/script_contract_e2e.py`）失败**；3.9 与 3.11 两个
+job 因 `fail-fast` 被取消，所以只看得到 3.13 的红点。
+
+### 33.2 根因（不是 CI 配置问题，是真实缺陷）
+
+链条三环，缺一环都不会失败：
+
+1. **git 在 Windows 上不记录可执行位。** `core.filemode=false`，七个脚本入口
+   提交时统一记 `100644`（已用 `git ls-files -s` 确认）。
+2. **`validate_script_dir` 在非 Windows 上要求 `os.access(X_OK)`。**
+   Linux 检出后文件就是 644，于是七个入口全部报「脚本入口不可执行」。
+3. **本地永远复现不出来。** 判定写成 `os.access(...) and os.name != "nt"`，
+   Windows 上整条检查被短路 —— 本地全绿、CI 全红，而这个组合没有人会去怀疑。
+
+用 `mock.patch(os.name, "posix")` + 强制 `X_OK=False` 精确复现：七个入口，
+与 CI 报错条数一致。
+
+**这条检查本身也站不住**：`_resolve_argv` 对 python 系列 shebang 一律用
+`sys.executable` 起进程，根本不需要可执行位。校验器拒绝的东西，执行器其实能跑 ——
+契约与实际执行能力不一致。可执行位是**文件系统属性**，不是**仓库内容**，
+不该进入接入契约。
+
+### 33.3 修复
+
+1. **`_launch_declared()`**：入口"声明了启动方式"即可 —— 非 Windows 上有可执行位，
+   或首行是 shebang。两端判定依据统一到 shebang，Linux 额外接受可执行位。
+   错误文案改为「既无可执行位也无 shebang，无法确定启动方式」，给出可操作方向。
+2. **校验没有被削弱**：既无 shebang 又无可执行位的入口，两端都拒绝
+   （新增单测 `test_no_shebang_no_exec_bit_rejected` 锁定）。
+3. **测试样本改跨平台**：`script_contract_e2e` 原用 `@echo off` 批处理当"合法
+   完整目录"的样本 —— 批处理在 Linux 上无法启动，样本本身是平台绑定的。
+   改为带 shebang 的 Python 入口。
+4. **CI 改为发现式**（`.github/workflows/ci.yml`）：
+   - 逐个硬编码 step 曾漏掉 4 个脚本（`review_v29` / `script_subprocess_e2e` /
+     `cli_smoke_e2e` / `multiprocess_e2e`）。改为 `for f in verify/[!_]*.py`
+     自动发现，新增脚本自动纳入；下划线开头视为内部模块跳过。
+   - `fail-fast: false`：一个版本失败不再取消其他版本，一次看到全貌。
+   - 每个脚本包在 `::group::` 里，失败定位到具体脚本。
+5. **固定端口改动态**：`review_v29` 的 S12 用死端口 18099，Linux CI 上可能撞
+   `TIME_WAIT`（表现为轮询 60 次超时、断言全崩的 flaky）。改为 `free_port()`。
+6. **`requires-python` 从 `>=3.8` 收敛到 `>=3.9`**：CI 实测矩阵是 3.9/3.11/3.13，
+   声明 3.8 却从不测试是不诚实的（3.8 也已 EOL，`setup-python` 在新 runner 上
+   装不上）。全仓扫描确认没有 3.9+ 专属特性，改成 >=3.9 只是对齐声明与验证。
+
+### 33.4 验证
+
+- 模拟 Linux（`os.name="posix"` + `X_OK=False`）：示例脚本集 **0 错误**，
+  Windows 上同样 0 错误 —— 两端一致。
+- 新增 `tests/test_script_contract.py` 5 项：shebang 无权限位通过（双方言）、
+  无 shebang 无权限位拒绝、可执行位通过、示例脚本集双平台零错误。
+- 全量：**618 项断言 + 21 项单元测试**通过；20 个验证脚本逐个跑 `rc=0`。
+
+### 33.5 教训
+
+平台相关的判定不要用「本平台跳过」来"兼容"——那是让缺陷在本机隐身。
+正确做法是让判定依据变成与平台无关的仓库内容，再用 mock 把两个平台的行为
+都锁进单元测试（本项目无法在本地起 Linux，mock 是唯一可行的回归手段）。

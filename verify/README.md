@@ -23,7 +23,7 @@
 - `cli_smoke_e2e.py` — 25 个子命令冒烟，40 项断言
 - `multiprocess_e2e.py` — 三进程（web + serve + execute）共享状态目录并发，17 项断言
 
-合计 **618 项断言**全部通过。另有 `tests/` 标准单元测试 16 项（`python -m unittest discover -s tests`）。前两份结果见 `docs/最小闭环验证报告.md`，v1.1 见设计说明第 9 节。
+合计 **618 项断言**全部通过。另有 `tests/` 标准单元测试 21 项（`python -m unittest discover -s tests`）。前两份结果见 `docs/最小闭环验证报告.md`，v1.1 见设计说明第 9 节。
 
 ## 工作目录
 

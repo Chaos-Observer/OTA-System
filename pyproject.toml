@@ -4,10 +4,10 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "ota-manage-framework"
-version = "2.10.3"
+version = "2.10.4"
 description = "机器人场景 OTA 管理编排框架（管理编排层，非设备运行时）"
 readme = "README.md"
-requires-python = ">=3.8"
+requires-python = ">=3.9"
 license = { text = "MIT" }
 dependencies = ["PyYAML>=6.0"]
 
