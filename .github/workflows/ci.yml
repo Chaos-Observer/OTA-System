@@ -7,14 +7,24 @@ on:
 
 jobs:
   verify:
-    runs-on: ubuntu-latest
+    # 3.9 固定跑在 ubuntu-22.04：ubuntu-latest 已是 24.04，setup-python 在
+    # 24.04 上装不出 3.9（实测 setup 这一步直接失败，与项目代码无关）。
+    # 22.04 有 3.9 的预编译包，稳定；3.11/3.13 在 latest 上正常。
+    runs-on: ${{ matrix.os }}
+    name: verify (${{ matrix.python-version }})
     timeout-minutes: 30
     strategy:
-      # 一个版本失败不取消其他版本：否则 3.9/3.11 被 fail-fast 取消，
-      # 只看到 3.13 的红点，分不清是"某个版本不兼容"还是"全都挂"。
+      # 一个版本失败不取消其他版本：否则某个版本一挂，其余被 fail-fast 取消，
+      # 分不清是"某个版本不兼容"还是"全都挂"。
       fail-fast: false
       matrix:
-        python-version: ["3.9", "3.11", "3.13"]
+        include:
+          - python-version: "3.9"
+            os: ubuntu-22.04
+          - python-version: "3.11"
+            os: ubuntu-latest
+          - python-version: "3.13"
+            os: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
