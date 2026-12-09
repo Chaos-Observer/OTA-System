@@ -10,6 +10,7 @@ Get 接口全只读，所有写操作都审计（经 Framework 的 _audit）。
 """
 
 import argparse
+import base64
 import hmac
 import json
 import mimetypes
@@ -21,7 +22,20 @@ import urllib.parse
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any, Dict, Optional
 
-MAX_BODY = 1 << 20          # 请求体上限 1MB
+# 请求体上限按端点分级：默认 1MB 对普通 JSON 足够；配置文件与脚本是上限 2MB 的
+# 文本，经 JSON 转义后可能接近翻倍；脚本集 zip 走 base64 还要再放大 4/3。
+MAX_BODY = 1 << 20                  # 普通接口 1 MB
+MAX_CONFIG_BODY = 4 << 20           # 配置 / 脚本单文件 4 MB
+MAX_UPLOAD_BODY = 16 << 20          # 脚本集 zip 上传 16 MB
+
+
+def body_limit(path: str) -> int:
+    """按端点返回请求体上限。path 已去掉 /api/ 前缀。"""
+    if path == "scripts/upload":
+        return MAX_UPLOAD_BODY
+    if path in ("config/file", "scripts/file", "versions/upload"):
+        return MAX_CONFIG_BODY
+    return MAX_BODY
 _ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
 
 
@@ -44,49 +58,21 @@ def safe_int(value: Any, what: str, default: int = 0,
     return max(lo, min(hi, n))
 
 from .auditor import as_dict
+from .config_api import ConfigApiError, _atomic_write_text
 from .engine import Framework
 from .models import Rollout
+from .script_contract import ENTRYPOINTS
 from .storage import Store
 
 WEB_ROOT = os.path.dirname(os.path.abspath(__file__))
-WEB_UI_VERSION = "2.10.2"
+WEB_UI_VERSION = "2.11.0"
 
 
-def _atomic_write_text(path: str, text: str) -> None:
-    """配置落盘走「写临时文件 + 原子替换」。
-
-    直接 `open(path, "w")` 会在写到一半时被强杀/断电留下半截 YAML，下次加载直接
-    解析失败；并发请求编辑同一实例时也会互相截断。临时文件名带 pid 隔离，
-    `os.replace` 在 Windows 上遇到目标被占用时短暂重试。
-    """
-    tmp = "%s.%d.tmp" % (path, os.getpid())
-    try:
-        with open(tmp, "w", encoding="utf-8", newline="\n") as f:
-            f.write(text)
-            f.flush()
-            os.fsync(f.fileno())
-    except OSError:
-        try:
-            os.remove(tmp)
-        except OSError:
-            pass
-        raise
-    last: Exception = OSError("replace 未执行")
-    for _ in range(20):
-        try:
-            os.replace(tmp, path)
-            return
-        except PermissionError as exc:
-            last = exc
-            time.sleep(0.01)
-        except OSError as exc:
-            last = exc
-            break
-    try:
-        os.remove(tmp)
-    except OSError:
-        pass
-    raise last
+# 配置落盘统一走 config_api._atomic_write_text（写临时文件 + 原子替换）。
+# 原先这里有一份同实现副本，但它重试分支用了 time.sleep 却没 import time ——
+# 只在「Windows 上目标文件被占用（PermissionError）」这条路径上才会踩到，
+# 属于平时测不出来、恰好在最需要重试的时候抛 NameError 的一类缺陷。
+# 既然 config_api 已有同一份实现，就只留一处。
 
 
 def plain(obj: Any) -> Any:
@@ -214,13 +200,13 @@ class OtaHandler(BaseHTTPRequestHandler):
                 hmac.compare_digest(header[7:], token)):
             raise ApiError(401, "需要 Bearer token")
 
-    def _body(self) -> Dict:
+    def _body(self, limit: int = MAX_BODY) -> Dict:
         try:
             n = int(self.headers.get("Content-Length", "0") or 0)
         except ValueError:
             raise ApiError(400, "Content-Length 非法")
-        if n > MAX_BODY:
-            raise ApiError(413, "请求体过大（上限 %d 字节）" % MAX_BODY)
+        if n > limit:
+            raise ApiError(413, "请求体过大（上限 %d 字节）" % limit)
         if n <= 0:
             return {}
         try:
@@ -260,7 +246,8 @@ class OtaHandler(BaseHTTPRequestHandler):
             p = urllib.parse.urlsplit(self.path)
             path = urllib.parse.unquote(p.path)
             query = {k: v[-1] for k, v in urllib.parse.parse_qs(p.query).items()}
-            body = self._body() if method == "POST" else {}
+            rel = path[5:] if path.startswith("/api/") else path
+            body = self._body(body_limit(rel)) if method == "POST" else {}
             if method == "POST":
                 self._check_write_request()
             if path.startswith("/api/"):
@@ -277,6 +264,9 @@ class OtaHandler(BaseHTTPRequestHandler):
             else:
                 raise ApiError(404, "未找到: " + path)
         except ApiError as e:
+            self._send(e.code, {"ok": False, "error": e.msg})
+        except ConfigApiError as e:
+            # config_api 自带 HTTP 语义状态码（404 / 409 / 413 / 400），直接透出
             self._send(e.code, {"ok": False, "error": e.msg})
         except (KeyError, TypeError) as e:
             # 请求体缺字段或类型不对属于客户端错误，不该是 500
@@ -480,6 +470,27 @@ class OtaHandler(BaseHTTPRequestHandler):
                         out.append({"kind": "archive", "name": arc.version_set_id + "/" + arc.version,
                                     "errors": validate_archive(arc, tt) if tt else ["类型模板不存在"]})
                 return {"ok": all(not x["errors"] for x in out), "items": out}
+            if path == "config/list":
+                from .config_api import list_config_files
+                return list_config_files(self.state.config_root)
+            if path == "config/file":
+                from .config_api import read_config
+                return read_config(self.state.config_root,
+                                   q.get("kind") or "", q.get("name") or "")
+            if path == "scripts":
+                from .config_api import list_script_sets, scripts_root
+                sroot = scripts_root(self.state.config_root)
+                return {
+                    "root": os.path.relpath(sroot, self.state.config_root).replace("\\", "/"),
+                    "exists": os.path.isdir(sroot),
+                    "entrypoints": list(ENTRYPOINTS),
+                    "sets": list_script_sets(self.state.config_root),
+                }
+            if path == "scripts/file":
+                from .config_api import read_script_file
+                return read_script_file(self.state.config_root,
+                                        q.get("set") or "", q.get("version") or "",
+                                        q.get("filename") or "")
             if path == "operations":
                 return {
                     "dispatchable": {r.run_id: fw.dispatchable(r.run_id)
@@ -638,37 +649,9 @@ class OtaHandler(BaseHTTPRequestHandler):
                                     {"instance_id": iid, "path": path})
                     return plain(inst)
             if path == "config/reload":
-                from .config_watch import ConfigWatcher
-                from .rules import (config_paths, load_instance, load_rule_template,
-                                    load_type_template, validate_instance)
-                root = self.state.config_root
-                watcher = ConfigWatcher(config_paths(root))
-                changed = watcher.changed()
-                rules = load_rule_template(os.path.join(root, "rules.schema.yaml"))
-                tdir = os.path.join(root, "types")
-                idir = os.path.join(root, "instances")
-                loaded, skipped = [], []
-                for f in sorted(os.listdir(idir)):
-                    if not f.endswith(".yaml"):
-                        continue
-                    inst = load_instance(os.path.join(idir, f))
-                    old = fw.store.load_instance(inst.instance_id)
-                    if old and old.locked_by:
-                        skipped.append({"instance": inst.instance_id, "reason": "locked"})
-                        continue
-                    tt_path = os.path.join(tdir, inst.type_id + ".yaml")
-                    if not os.path.exists(tt_path):
-                        skipped.append({"instance": inst.instance_id, "reason": "no type template"})
-                        continue
-                    errs = validate_instance(inst, load_type_template(tt_path), rules)
-                    if errs:
-                        skipped.append({"instance": inst.instance_id, "reason": "; ".join(errs)})
-                        continue
-                    fw.register_instance(inst)
-                    loaded.append(inst.instance_id)
-                fw.append_audit("config_reloaded", b.get("operator") or "web",
-                                {"changed": changed, "loaded": loaded, "skipped": skipped})
-                return {"changed": changed, "loaded": loaded, "skipped": skipped}
+                res = self._reload_config(fw)
+                fw.append_audit("config_reloaded", b.get("operator") or "web", res)
+                return res
             if len(parts) == 4 and parts[0] == "config" and parts[1] == "instances" \
                     and parts[3] == "delete":
                 iid = safe_id(b.get("instance_id"), "instance_id")
@@ -741,8 +724,157 @@ class OtaHandler(BaseHTTPRequestHandler):
                                          force=bool(b.get("force")))
                 except (ValueError, OSError) as e:
                     raise ApiError(400, "导入迁移包失败: " + str(e))
+            if path in ("config/file", "versions/upload"):
+                from .config_api import resolve as resolve_path
+                from .config_api import write_config
+                from .rules import load_archive, load_type_template, validate_archive
+                content = b.get("content")
+                if not isinstance(content, str):
+                    raise ApiError(400, "content 必须是字符串")
+                op = b.get("operator") or "web"
+                if path == "versions/upload":
+                    # 上传版本档 = 写一个新 manifest 文件，可选立即发布
+                    fname = b.get("filename") or ""
+                    if not isinstance(fname, str) or not fname.endswith(".json"):
+                        raise ApiError(400, "filename 必须是 .json 文件名")
+                    name = fname[: -len(".json")]
+                    res = write_config(self.state.config_root, "manifest", name, content,
+                                       state_root=self.state.state_root, allow_create=True)
+                    fw.append_audit("config_file_saved", op,
+                                    {"kind": "manifest", "name": name,
+                                     "path": res["path"], "hash": res["hash"],
+                                     "created": res["created"], "source": "upload"})
+                    if b.get("publish"):
+                        arc = load_archive(resolve_path(self.state.config_root,
+                                                        "manifest", name))
+                        tt = os.path.join(self.state.config_root, "types",
+                                          arc.type_id + ".yaml")
+                        if os.path.isfile(tt):
+                            errs = validate_archive(arc, load_type_template(tt))
+                            if errs:
+                                raise ApiError(400, "版本档已保存但校验未通过，未发布: "
+                                               + "; ".join(errs))
+                        fw.publish_archive(arc)
+                        res["published"] = "%s/%s" % (arc.version_set_id, arc.version)
+                    return res
+                kind = b.get("kind") or ""
+                name = b.get("name") or ""
+                res = write_config(self.state.config_root, kind, name, content,
+                                   state_root=self.state.state_root,
+                                   allow_create=bool(b.get("create")))
+                fw.append_audit("config_file_saved", op,
+                                {"kind": kind, "name": name, "path": res["path"],
+                                 "hash": res["hash"], "backup": res["backup"],
+                                 "created": res["created"]})
+                if kind != "manifest":
+                    # 配置改完立刻生效；manifest 只是文件，要显式发布才进版本库
+                    try:
+                        res["reload"] = self._reload_config(fw)
+                    except Exception as e:
+                        res["reload"] = {"error": str(e)}
+                return res
+            if path == "config/file/delete":
+                from .config_api import delete_config
+                kind = b.get("kind") or ""
+                name = b.get("name") or ""
+                res = delete_config(self.state.config_root, kind, name,
+                                    state_root=self.state.state_root)
+                fw.append_audit("config_file_deleted", b.get("operator") or "web",
+                                {"kind": kind, "name": name, "deleted": res["deleted"],
+                                 "backup": res["backup"]})
+                return res
+            if path == "scripts/file":
+                from .config_api import write_script_file
+                content = b.get("content")
+                if not isinstance(content, str):
+                    raise ApiError(400, "content 必须是字符串")
+                sid = b.get("set_id") or ""
+                ver = b.get("version") or ""
+                fname = b.get("filename") or ""
+                res = write_script_file(self.state.config_root, sid, ver, fname, content,
+                                        state_root=self.state.state_root,
+                                        allow_create=bool(b.get("create")))
+                fw.append_audit("script_file_saved", b.get("operator") or "web",
+                                {"set_id": sid, "version": ver, "filename": fname,
+                                 "hash": res["hash"], "backup": res["backup"],
+                                 "created": res["created"]})
+                return res
+            if path == "scripts/create":
+                from .config_api import create_script_set
+                sid = b.get("set_id") or ""
+                ver = b.get("version") or ""
+                res = create_script_set(self.state.config_root, sid, ver,
+                                        meta=b.get("meta") or "",
+                                        sim=b.get("sim") or "",
+                                        state_root=self.state.state_root)
+                fw.append_audit("script_set_created", b.get("operator") or "web",
+                                {"set_id": sid, "version": ver,
+                                 "written": res["written"]})
+                return res
+            if path == "scripts/upload":
+                from .config_api import import_script_zip
+                raw = b.get("zip")
+                if not isinstance(raw, str) or not raw.strip():
+                    raise ApiError(400, "缺少 zip（base64 编码的脚本集压缩包内容）")
+                if raw.startswith("data:"):
+                    raw = raw.split(",", 1)[-1]       # 兼容 FileReader 的 data URL
+                raw = "".join(raw.split())            # 容忍换行与空格
+                try:
+                    data = base64.b64decode(raw, validate=True)
+                except (ValueError, TypeError) as e:
+                    raise ApiError(400, "base64 解码失败: %s" % e)
+                sid = b.get("set_id") or ""
+                ver = b.get("version") or ""
+                res = import_script_zip(self.state.config_root, sid, ver, data,
+                                        state_root=self.state.state_root,
+                                        overwrite=bool(b.get("overwrite")))
+                fw.append_audit("script_set_imported", b.get("operator") or "web",
+                                {"set_id": sid, "version": ver,
+                                 "written": res["written"], "rejected": res["rejected"]})
+                return res
             raise ApiError(404, "未知 POST 接口: " + path)
         raise ApiError(405, "不支持的方法: " + method)
+
+    def _reload_config(self, fw: Framework) -> Dict:
+        """重新加载实例配置，返回 {changed, loaded, skipped}。
+
+        `config/reload` 接口和「写完配置文件立刻生效」共用这一段：两处各写一遍
+        迟早出现「接口能重载、保存后不生效」这种说不清的不一致。
+        """
+        from .config_watch import ConfigWatcher
+        from .rules import (config_paths, load_instance, load_rule_template,
+                            load_type_template, validate_instance)
+        root = self.state.config_root
+        changed = ConfigWatcher(config_paths(root)).changed()
+        rules = load_rule_template(os.path.join(root, "rules.schema.yaml"))
+        tdir = os.path.join(root, "types")
+        idir = os.path.join(root, "instances")
+        loaded, skipped = [], []
+        for f in (sorted(os.listdir(idir)) if os.path.isdir(idir) else []):
+            if not f.endswith(".yaml"):
+                continue
+            try:
+                inst = load_instance(os.path.join(idir, f))
+            except Exception as e:
+                # 外部手改坏的 YAML 不应该让整个重载失败
+                skipped.append({"instance": f, "reason": "加载失败: %s" % e})
+                continue
+            old = fw.store.load_instance(inst.instance_id)
+            if old and old.locked_by:
+                skipped.append({"instance": inst.instance_id, "reason": "locked"})
+                continue
+            tt_path = os.path.join(tdir, inst.type_id + ".yaml")
+            if not os.path.exists(tt_path):
+                skipped.append({"instance": inst.instance_id,
+                                "reason": "no type template"})
+                continue
+            errs = validate_instance(inst, load_type_template(tt_path), rules)
+            if errs:
+                skipped.append({"instance": inst.instance_id, "reason": "; ".join(errs)})
+                continue
+            fw.register_instance(inst)
+            loaded.append(inst.instance_id)
+        return {"changed": changed, "loaded": loaded, "skipped": skipped}
 
     @staticmethod
     def _run_brief(r) -> Dict:

@@ -5,7 +5,8 @@
 var S = {
   meta: null, overview: null, instances: [], archives: [], runs: [], audit: null,
   auditRecent: null, auditPageData: null, bundleResult: null,
-  plan: null, files: [], rules: null, types: [], manifests: [], ops: null,
+  plan: null, files: [], cfgFiles: [], scripts: null, rules: null, types: [],
+  manifests: [], ops: null,
   caps: null, catalog: [], current: null, view: "dash", auto: true, busy: false,
   filters: { inst: "", instState: "all", arch: "", run: "", runState: "all", runInstance: "",
              auditType: "", auditActor: "", auditQ: "", code: "" },
@@ -18,7 +19,7 @@ var PAGES = {
   archives: ["版本档", "已发布版本、兼容性与版本集解析"],
   runs: ["切换单", "一次目标版本切换下的全部设备任务"],
   audit: ["审计", "哈希链事件、分页检索、导出与集中对账"],
-  config: ["配置中心", "规则、类型模板、实例配置校验与重载"],
+  config: ["配置中心", "规则、类型模板、实例、版本档与脚本集的查看与编辑"],
   ops: ["运行监控", "实例锁、任务租约、可调度任务与子节点心跳"],
   system: ["系统能力", "错误码目录、插件 / 传输 / 通知与执行器状态"],
   bundle: ["迁移包", "实例定义打包、逐文件校验与导入"],
@@ -51,7 +52,10 @@ var EVENT_LABEL = {
   abort_requested: "请求中止", audit_batch_uploaded: "审计批次导入",
   config_changed: "配置变更", daemon_step: "守护循环", daemon_step_error: "守护异常",
   instance_locked: "实例锁定", run_aborted: "切换单中止", run_degraded: "切换单降级",
-  task_claimed: "任务领取", task_released: "任务释放"
+  task_claimed: "任务领取", task_released: "任务释放",
+  config_file_saved: "配置文件保存", config_file_deleted: "配置文件删除",
+  script_file_saved: "脚本文件保存", script_set_created: "脚本集创建",
+  script_set_imported: "脚本集导入"
 };
 
 var ICONS = {
@@ -315,14 +319,17 @@ async function refresh(opts) {
       api("audit?last=200"), api("operations"), api("capabilities"),
       api("simulation/catalog")
     ];
-    var cfgJobs = (S.view === "config" || !S.plan) ? [api("config/plan"), api("config/files"),
-      api("config/rules"), api("config/types"), api("config/manifests")] : [];
+    // 配置类数据与 loadConfig 必须取同一组接口：15 秒自动刷新时若少取
+    // config/list 与 scripts，配置页会在下一次刷新后突然变成"没有文件"。
+    var cfgJobs = (S.view === "config" || !S.plan) ? [api("config/plan"), api("config/list"),
+      api("config/rules"), api("config/types"), api("config/manifests"), api("scripts")] : [];
     var res = await Promise.all(jobs.concat(cfgJobs));
     S.meta = res[0]; S.overview = res[1]; S.instances = res[2]; S.archives = res[3];
     S.runs = res[4]; S.audit = res[5]; S.auditRecent = res[5];
     S.ops = res[6]; S.caps = res[7]; S.catalog = res[8];
     if (cfgJobs.length) {
-      S.plan = res[9]; S.files = res[10]; S.rules = res[11]; S.types = res[12]; S.manifests = res[13];
+      S.plan = res[9]; S.cfgFiles = res[10]; S.rules = res[11];
+      S.types = res[12]; S.manifests = res[13]; S.scripts = res[14];
     }
     syncChrome();
     if (!(opts.silent && isEditing())) renderView(S.view);
@@ -855,7 +862,8 @@ function renderArchives() {
     '<div class="grow"></div>' +
     '<button class="btn" data-action="resolve-version">解析版本</button>' +
     '<button class="btn" data-action="gc-version"' + (writable() ? "" : " disabled") + ">回收旧版本</button>" +
-    '<button class="btn btn-primary" data-action="publish-version"' + (writable() ? "" : " disabled") + ">" + icon("upload") + "发布版本档</button>" +
+    '<button class="btn" data-action="upload-version"' + (writable() ? "" : " disabled") + ">" + icon("upload") + "上传版本档</button>" +
+    '<button class="btn btn-primary" data-action="publish-version"' + (writable() ? "" : " disabled") + ">发布已落盘 manifest</button>" +
     "</div><div id=\"arch-rows\"></div>";
   $("v-archives").innerHTML = h;
   var box = $("arch-search");
@@ -1315,9 +1323,10 @@ function downloadJson(name, obj) {
 async function loadConfig(force) {
   if (S.plan && !force) { renderConfig(); return; }
   try {
-    var res = await Promise.all([api("config/plan"), api("config/files"), api("config/rules"),
-      api("config/types"), api("config/manifests")]);
-    S.plan = res[0]; S.files = res[1]; S.rules = res[2]; S.types = res[3]; S.manifests = res[4];
+    var res = await Promise.all([api("config/plan"), api("config/list"), api("config/rules"),
+      api("config/types"), api("config/manifests"), api("scripts")]);
+    S.plan = res[0]; S.cfgFiles = res[1]; S.rules = res[2];
+    S.types = res[3]; S.manifests = res[4]; S.scripts = res[5];
     renderConfig();
   } catch (e) { toast("err", "配置加载失败", e.message); }
 }
@@ -1328,11 +1337,12 @@ function renderConfig() {
     loadConfig(false);
     return;
   }
+  $("v-config").innerHTML = planCard() + cfgFilesCard() + rulesCard() + typesCard() + scriptsCard();
+}
+
+function planCard() {
   var p = S.plan;
   var bad = p.items.filter(function (x) { return x.errors.length; });
-  var rules = S.rules || {};
-  var sm = (rules.task_state_machine || {}).states || [];
-  var se = (rules.script_result_schema || {}).status_enum || [];
   var h = '<div class="card"><div class="card-head"><h2>配置校验</h2>' +
     (p.ok ? badge("SUCCESS", "全部通过") : badge("FAILED", bad.length + " 项问题")) +
     '<span class="sub">' + p.items.length + " 项 · 契约 / 类型 / 实例 / 版本档</span>" +
@@ -1346,39 +1356,474 @@ function renderConfig() {
       (x.errors.length ? '<span class="badge err">' + esc(x.errors.join("; ")) + "</span>" : badge("SUCCESS", "通过")) +
       "</td></tr>";
   });
-  h += "</tbody></table></div></div></div>";
+  return h + "</tbody></table></div></div></div>";
+}
 
-  h += '<div class="grid-2"><div class="card"><div class="card-head"><h2>配置文件</h2><span class="sub">' +
-    S.files.length + ' 个 · 监视变更</span></div><div class="card-body tight"><div class="table-wrap"><table>' +
-    '<thead><tr><th>路径</th><th class="num">大小</th><th>状态</th></tr></thead><tbody>';
-  S.files.forEach(function (f) {
-    h += "<tr><td><span class=\"mono\">" + esc(f.path) + "</span></td>" +
-      '<td class="num">' + (f.size ? (f.size + " B") : "—") + "</td><td>" +
-      (f.exists ? badge("SUCCESS", "存在") : badge("FAILED", "缺失")) + "</td></tr>";
+function cfgFilesCard() {
+  var files = S.cfgFiles || [];
+  var h = '<div class="card"><div class="card-head"><h2>配置文件</h2><span class="sub">' +
+    files.length + " 个 · 就地编辑，保存前校验" + "</span><div class=\"card-actions\">" +
+    '<button class="btn btn-sm" data-action="new-config-file"' + (writable() ? "" : " disabled") +
+    ">" + icon("plus") + "新建</button></div></div><div class=\"card-body tight\">" +
+    '<div class="table-wrap"><table><thead><tr><th>路径</th><th>类别</th>' +
+    '<th class="num">大小</th><th>修改时间</th><th class="num">操作</th></tr></thead><tbody>';
+  if (!files.length) {
+    h += '<tr><td colspan="5" class="faint">配置目录下没有可管理文件</td></tr>';
+  }
+  KIND_ORDER.forEach(function (kind) {
+    files.filter(function (f) { return f.kind === kind; }).forEach(function (f) {
+      h += '<tr><td><span class="mono">' + esc(f.path) + "</span></td>" +
+        "<td>" + esc(KIND_LABEL[kind] || kind) + "</td>" +
+        '<td class="num">' + (f.size ? f.size + " B" : "—") + "</td>" +
+        '<td class="sub">' + (f.mtime ? relTime(new Date(f.mtime * 1000).toISOString()) : "—") + "</td>" +
+        '<td class="num"><button class="btn btn-sm" data-action="edit-config" data-kind="' +
+        esc(f.kind) + '" data-name="' + esc(f.name) + '">编辑</button>' +
+        (kind === "rules" ? "" :
+          ' <button class="btn btn-sm btn-danger" data-action="delete-config" data-kind="' +
+          esc(f.kind) + '" data-name="' + esc(f.name) + '">删除</button>') +
+        "</td></tr>";
+    });
   });
-  h += "</tbody></table></div></div></div>";
+  return h + "</tbody></table></div></div></div>";
+}
 
-  h += '<div class="card"><div class="card-head"><h2>元规则模板</h2><span class="sub">规则版本 ' +
-    esc(rules.rule_version || "—") + '</span></div><div class="card-body"><dl class="kv-grid">' +
+function rulesCard() {
+  var rules = S.rules || {};
+  var sm = (rules.task_state_machine || {}).states || [];
+  var se = (rules.script_result_schema || {}).status_enum || [];
+  return '<div class="card"><div class="card-head"><h2>元规则模板</h2><span class="sub">规则版本 ' +
+    esc(rules.rule_version || "—") + '</span><div class="card-actions">' +
+    '<button class="btn btn-sm" data-action="edit-config" data-kind="rules" data-name="rules"' +
+    (writable() ? "" : " disabled") + ">编辑规则</button></div></div>" +
+    '<div class="card-body"><dl class="kv-grid">' +
     "<dt>规则版本</dt><dd>" + esc(rules.rule_version || "—") + "</dd>" +
     "<dt>强制脚本入口</dt><dd>" + esc((rules.required_script_entrypoints || []).join(", ") || "—") + "</dd>" +
     "<dt>任务状态机</dt><dd>" + esc(sm.join(" → ") || "—") + "</dd>" +
     "<dt>回传状态枚举</dt><dd>" + esc(se.join(", ") || "—") + "</dd>" +
     "<dt>失败重试限制</dt><dd>" + esc(rules.max_retry == null ? "策略字段" : rules.max_retry) + "</dd>" +
-    "</dl></div></div></div>";
+    "</dl></div></div>";
+}
 
-  h += '<div class="card"><div class="card-head"><h2>类型模板</h2><span class="sub">' + S.types.length +
-    ' 类设备</span></div><div class="card-body tight"><div class="table-wrap"><table><thead><tr>' +
-    "<th>类型</th><th>工件格式</th><th>哈希算法</th><th>验签</th><th>脚本入口</th><th>允许型号</th>" +
-    "</tr></thead><tbody>";
+function typesCard() {
+  var h = '<div class="card"><div class="card-head"><h2>类型模板</h2><span class="sub">' +
+    S.types.length + ' 类设备</span></div><div class="card-body tight"><div class="table-wrap"><table>' +
+    '<thead><tr><th>类型</th><th>工件格式</th><th>哈希算法</th><th>验签</th><th>脚本入口</th>' +
+    '<th>允许型号</th><th class="num">操作</th></tr></thead><tbody>';
   S.types.forEach(function (t) {
     var pre = (t.preconditions || {}).hardware_models || [];
     h += "<tr><td><strong>" + esc(t.type_id) + "</strong></td><td>" + esc(t.artifact_format || "—") + "</td>" +
       "<td>" + esc(t.hash_algorithm || "—") + "</td><td>" + esc((t.verification || {}).method || "hash") + "</td>" +
-      "<td>" + (t.script_entrypoints || []).length + " 个</td><td>" + esc(pre.join(", ") || "—") + "</td></tr>";
+      "<td>" + (t.script_entrypoints || []).length + " 个</td><td>" + esc(pre.join(", ") || "—") + "</td>" +
+      '<td class="num"><button class="btn btn-sm" data-action="edit-config" data-kind="type" data-name="' +
+      esc(t.type_id) + '">编辑</button></td></tr>';
   });
-  h += "</tbody></table></div></div></div>";
-  $("v-config").innerHTML = h;
+  return h + "</tbody></table></div></div></div>";
+}
+
+function scriptsCard() {
+  var sc = S.scripts || {};
+  var sets = sc.sets || [];
+  var h = '<div class="card"><div class="card-head"><h2>脚本集</h2><span class="sub">' +
+    esc(sc.root || "scripts") + " · " + sets.length + " 个版本 · 七入口契约</span>" +
+    '<div class="card-actions">' +
+    '<button class="btn btn-sm" data-action="upload-script-set"' + (writable() ? "" : " disabled") +
+    ">" + icon("upload") + "上传 zip</button>" +
+    '<button class="btn btn-sm btn-primary" data-action="new-script-set"' + (writable() ? "" : " disabled") +
+    ">新建脚本集</button></div></div><div class=\"card-body tight\">";
+  if (!sets.length) {
+    h += '<p class="faint" style="padding:12px">还没有脚本集。可上传 zip（含七入口与辅助模块），' +
+      "或新建后逐个填入口。</p>";
+  } else {
+    h += '<div class="table-wrap"><table><thead><tr><th>脚本集</th><th>版本</th>' +
+      '<th class="num">入口</th><th>契约校验</th><th>脚本哈希</th><th class="num">操作</th>' +
+      "</tr></thead><tbody>";
+    sets.forEach(function (s) {
+      var have = (s.entrypoints || []).filter(function (e) { return e.exists; }).length;
+      h += "<tr><td><strong>" + esc(s.set_id) + "</strong>" +
+        (s.has_sim ? ' <span class="badge plain">模拟</span>' : "") +
+        ((s.extra || []).length ? ' <span class="badge plain">+' + s.extra.length + " 模块</span>" : "") +
+        "</td><td>" + esc(s.version) + "</td>" +
+        '<td class="num">' + have + "/" + (s.entrypoints || []).length + "</td><td>" +
+        (s.ok ? badge("SUCCESS", "通过")
+          : '<span class="badge err">' + esc((s.errors || []).slice(0, 2).join("; ")) + "</span>") +
+        "</td>" +
+        '<td><span class="hash" title="' + esc(s.script_hash || "") + '">' +
+        esc(s.script_hash ? shortHash(s.script_hash) : "—") + "</span></td>" +
+        '<td class="num"><button class="btn btn-sm" data-action="open-script-set" data-set="' +
+        esc(s.set_id) + '" data-version="' + esc(s.version) + '">管理文件</button></td></tr>';
+    });
+    h += "</tbody></table></div>";
+  }
+  return h + "</div></div>";
+}
+
+/* ---------- 文件编辑器 ---------- */
+var KIND_LABEL = { rules: "元规则", type: "类型模板", instance: "实例", manifest: "版本档" };
+var KIND_ORDER = ["rules", "type", "instance", "manifest"];
+
+function b64Of(buf) {
+  var bytes = new Uint8Array(buf), chunk = 0x8000, out = "";
+  for (var i = 0; i < bytes.length; i += chunk) {
+    out += String.fromCharCode.apply(null, bytes.subarray(i, i + chunk));
+  }
+  return btoa(out);
+}
+
+function fileEditor(opts) {
+  var body = '<div class="field"><label>' + esc(opts.sub || "") + "</label>" +
+    '<textarea class="textarea" id="fx-text" spellcheck="false" style="min-height:50vh"></textarea></div>' +
+    '<p class="faint" style="font-size:11.5px;margin-top:6px">' + esc(opts.hint || "") + "</p>" +
+    '<div id="fx-msg" class="code-block" style="margin-top:8px;display:none;white-space:pre-wrap"></div>';
+  openModal({
+    title: opts.title, body: body, wide: true,
+    foot: '<button class="btn" data-close="1">取消</button>' +
+      '<button class="btn btn-primary" id="fx-save">' + esc(opts.saveLabel || "保存并校验") + "</button>",
+    onOpen: function () {
+      $("fx-text").value = opts.content || "";
+      $("modal-foot").querySelector("[data-close]").addEventListener("click", closeModal);
+      $("fx-save").addEventListener("click", function () {
+        var btn = $("fx-save");
+        btn.disabled = true;
+        btn.textContent = "校验中…";
+        var restore = function () {
+          if (!$("modal").hidden) { btn.disabled = false; btn.textContent = opts.saveLabel || "保存并校验"; }
+        };
+        opts.onSave($("fx-text").value).then(function (r) {
+          closeModal();
+          if (opts.after) opts.after(r);
+        }).catch(function (e) {
+          var box = $("fx-msg");
+          if (box) { box.style.display = "block"; box.textContent = "拒绝写入：" + e.message; }
+        }).then(restore, restore);
+      });
+    }
+  });
+}
+
+async function editConfig(kind, name) {
+  try {
+    var f = await api("config/file?kind=" + encodeURIComponent(kind) +
+      "&name=" + encodeURIComponent(name));
+    fileEditor({
+      title: "编辑 " + f.path,
+      sub: (KIND_LABEL[kind] || kind) + " · " + f.size + " B · " + f.hash,
+      content: f.content,
+      hint: "保存前按规则/类型模板完整校验，不通过不会落盘；旧内容备份在状态目录 _config_backups/。",
+      onSave: function (text) {
+        return api("config/file", { kind: kind, name: name, content: text, operator: operator() });
+      },
+      after: async function (r) {
+        var w = r.warnings || [];
+        var rl = r.reload || {};
+        toast("ok", "已保存", r.path + (rl.loaded ? " · 已重载 " + rl.loaded.length + " 个实例" : ""));
+        if (w.length) toast("warn", "提示（不影响运行）", w.join("; "), 9000);
+        await loadConfig(true);
+        refresh({ silent: true });
+      }
+    });
+  } catch (e) { toast("err", "读取配置失败", e.message); }
+}
+
+async function deleteConfig(kind, name) {
+  var ok = await confirmAction({
+    title: "删除配置文件", danger: true, ok: "删除",
+    text: "确认删除 " + (KIND_LABEL[kind] || kind) + " " + name + "？旧内容会先备份到 _config_backups/。",
+    detail: kind === "instance" ? "删除后该实例不再参与调度；引用了它的切换单不会自动清理。" : ""
+  });
+  if (!ok) return;
+  try {
+    var r = await api("config/file/delete", { kind: kind, name: name, operator: operator() });
+    toast("ok", "已删除", r.deleted + (r.backup ? " · 备份 " + r.backup : ""));
+    loadConfig(true);
+    refresh({ silent: true });
+  } catch (e) { toast("err", "删除失败", e.message); }
+}
+
+// 新建配置：以现有文件为模板复制，而不是凭空生成 —— 各类模板的必填字段
+// 由加载器定义，凭空猜一份"看起来对"的骨架比让用户改一份真的更容易错。
+function newConfigFileModal() {
+  var kinds = ["type", "instance", "manifest"].map(function (k) {
+    return '<option value="' + k + '">' + KIND_LABEL[k] + "</option>";
+  }).join("");
+  var body = '<div class="form-grid"><div class="field"><label>类别</label>' +
+    '<select class="select" id="nc-kind">' + kinds + "</select></div>" +
+    '<div class="field"><label>新名称（不含扩展名）</label>' +
+    '<input class="input" id="nc-name" placeholder="mcu_firmware-v3"></div>' +
+    '<div class="field full"><label>以现有文件为模板</label>' +
+    '<select class="select" id="nc-src"></select>' +
+    '<div class="hint">选择后会把该文件内容填入编辑器，改完名称再保存。</div></div></div>';
+  openModal({
+    title: "新建配置文件", body: body,
+    foot: '<button class="btn" data-close="1">取消</button>' +
+      '<button class="btn btn-primary" id="nc-go">下一步</button>',
+    onOpen: function () {
+      var fill = function () {
+        var kind = $("nc-kind").value;
+        var opts = (S.cfgFiles || []).filter(function (f) { return f.kind === kind; })
+          .map(function (f) { return '<option value="' + esc(f.name) + '">' + esc(f.path) + "</option>"; })
+          .join("");
+        $("nc-src").innerHTML = opts || '<option value="">（无模板，使用空骨架）</option>';
+      };
+      $("nc-kind").addEventListener("change", fill);
+      fill();
+      $("modal-foot").querySelector("[data-close]").addEventListener("click", closeModal);
+    }
+  });
+  $("nc-go").addEventListener("click", async function () {
+    var kind = $("nc-kind").value;
+    var name = $("nc-name").value.trim();
+    var src = $("nc-src").value;
+    if (!name) { toast("err", "缺少名称", "请填写新名称"); return; }
+    var content = "";
+    if (src) {
+      try {
+        var f = await api("config/file?kind=" + encodeURIComponent(kind) +
+          "&name=" + encodeURIComponent(src));
+        content = f.content;
+      } catch (e) { toast("err", "读取模板失败", e.message); return; }
+    } else {
+      content = "# 新建 " + (KIND_LABEL[kind] || kind) + "\n# 必填字段见同目录现有文件\n";
+    }
+    closeModal();
+    fileEditor({
+      title: "新建 " + (KIND_LABEL[kind] || kind) + ": " + name,
+      sub: "保存时会校验；名称与内容里的 id 需一致",
+      content: content,
+      onSave: function (text) {
+        return api("config/file", { kind: kind, name: name, content: text,
+          create: true, operator: operator() });
+      },
+      after: function (r) {
+        toast("ok", "已创建", r.path);
+        (r.warnings || []).forEach(function (w) { toast("warn", "提示", w, 9000); });
+        loadConfig(true);
+        refresh({ silent: true });
+      }
+    });
+  });
+}
+
+/* ---------- 脚本集 ---------- */
+function openScriptSet(setId, version) {
+  var s = ((S.scripts || {}).sets || []).filter(function (x) {
+    return x.set_id === setId && x.version === version;
+  })[0];
+  if (!s) return;
+  var rows = [{ name: "script.yaml", exists: s.has_meta, size: 0 }]
+    .concat(s.entrypoints || [])
+    .concat([{ name: "simulation.yaml", exists: s.has_sim, size: 0 }])
+    .concat((s.extra || []).map(function (e) { return { name: e.name, exists: true, size: e.size }; }));
+  var body = '<div class="drawer-section"><h3>目录</h3><p class="mono faint">' + esc(s.dir) + "</p></div>";
+  body += '<div class="drawer-section"><h3>文件（' + rows.length + "）</h3>" +
+    '<div class="table-wrap"><table><thead><tr><th>文件</th><th class="num">大小</th>' +
+    '<th class="num">操作</th></tr></thead><tbody>';
+  rows.forEach(function (f) {
+    body += '<tr><td><span class="mono">' + esc(f.name) + "</span>" +
+      (f.exists ? "" : ' <span class="badge plain">缺失</span>') + "</td>" +
+      '<td class="num">' + (f.size ? f.size + " B" : "—") + "</td>" +
+      '<td class="num"><button class="btn btn-sm" data-action="edit-script" data-set="' +
+      esc(setId) + '" data-version="' + esc(version) + '" data-file="' + esc(f.name) + '"' +
+      (writable() ? "" : " disabled") + ">编辑</button></td></tr>";
+  });
+  body += "</tbody></table></div></div>";
+  if (!s.ok) {
+    body += '<div class="drawer-section"><h3>契约校验</h3><div class="code-block">' +
+      esc((s.errors || []).join("\n")) + "</div></div>";
+  }
+  openDrawer("脚本集 " + setId, version + " · " + s.dir, body,
+    '<button class="btn btn-ghost" data-action="close-drawer">关闭</button>');
+}
+
+function entryStub(filename) {
+  if (filename === "script.yaml") {
+    return "script_set_id: \nscript_version: \nscript_hash: \"sha256:\"\nfiles: []\n";
+  }
+  if (filename === "simulation.yaml") {
+    return "# 模拟参数，键值自由；模拟控制台会把它交给脚本入口\nfail_at: \"\"\n";
+  }
+  return '#!/usr/bin/env python3\n' +
+    '# -*- coding: utf-8 -*-\n' +
+    '"""入口 ' + filename + '：stdin 读 JSON 上下文，stdout 写 JSON 结果。\n\n' +
+    '上下文键见 ota/script_contract.py 的 CONTEXT_FIELDS；结果必须含\n' +
+    'task_id / status / timestamp / nonce。\n"""\n' +
+    'import json\nimport sys\n\n\n' +
+    'def main():\n' +
+    '    ctx = json.load(sys.stdin)\n' +
+    '    return {"task_id": ctx.get("task_id", ""), "status": "SUCCESS",\n' +
+    '            "timestamp": "", "nonce": ""}\n\n\n' +
+    'if __name__ == "__main__":\n' +
+    '    print(json.dumps(main(), ensure_ascii=False))\n';
+}
+
+async function editScript(setId, version, filename) {
+  var q = "scripts/file?set=" + encodeURIComponent(setId) +
+    "&version=" + encodeURIComponent(version) + "&filename=" + encodeURIComponent(filename);
+  var content = "", exists = true;
+  try {
+    var f = await api(q);
+    content = f.content;
+  } catch (e) {
+    if (!/不存在/.test(e.message)) { toast("err", "读取脚本失败", e.message); return; }
+    exists = false;
+    content = entryStub(filename);
+  }
+  fileEditor({
+    title: (exists ? "编辑 " : "新建 ") + filename,
+    sub: "脚本集 " + setId + " / " + version,
+    content: content,
+    hint: "框架不判断业务逻辑，但 Python 语法错误会当场拒绝；保存后按整目录重新做一次契约校验。",
+    onSave: function (text) {
+      return api("scripts/file", { set_id: setId, version: version, filename: filename,
+        content: text, create: true, operator: operator() });
+    },
+    after: async function (r) {
+      var de = r.dir_errors || [];
+      toast(de.length ? "warn" : "ok", "已保存 " + filename,
+        de.length ? "整目录校验仍有 " + de.length + " 项问题" : "契约校验通过");
+      await loadConfig(true);
+      openScriptSet(setId, version);
+    }
+  });
+}
+
+function newScriptSetModal() {
+  var body = '<div class="form-grid">' +
+    '<div class="field"><label>脚本集 ID</label><input class="input" id="ns-set" placeholder="mcu-v3"></div>' +
+    '<div class="field"><label>版本</label><input class="input" id="ns-ver" value="1.0.0"></div>' +
+    '<div class="field full"><label>script.yaml（可选，先留空则稍后填）</label>' +
+    '<textarea class="textarea" id="ns-meta" rows="5" placeholder="script_set_id: mcu-v3&#10;script_version: 1.0.0&#10;script_hash: &quot;sha256:&quot;&#10;files: []"></textarea>' +
+    "</div></div>" +
+    '<p class="faint" style="font-size:11.5px;margin-top:6px">' +
+    "不会预建七个空入口：空文件会让「校验通过」失去意义。建完后逐个填入口，缺哪个会如实列出。</p>";
+  openModal({
+    title: "新建脚本集", body: body,
+    foot: '<button class="btn" data-close="1">取消</button>' +
+      '<button class="btn btn-primary" id="ns-go">创建</button>',
+    onOpen: function () { $("modal-foot").querySelector("[data-close]").addEventListener("click", closeModal); }
+  });
+  $("ns-go").addEventListener("click", async function () {
+    try {
+      var r = await api("scripts/create", {
+        set_id: $("ns-set").value.trim(), version: $("ns-ver").value.trim(),
+        meta: $("ns-meta").value, operator: operator()
+      });
+      closeModal();
+      toast("ok", "已创建", r.dir + " · 缺 " + r.missing.length + " 个入口");
+      await loadConfig(true);
+      openScriptSet(r.set_id, r.version);
+    } catch (e) { toast("err", "创建失败", e.message); }
+  });
+}
+
+function uploadScriptSetModal() {
+  var body = '<div class="form-grid">' +
+    '<div class="field full"><label>zip 文件</label>' +
+    '<input class="input" type="file" id="us-file" accept=".zip"></div>' +
+    '<div class="field"><label>脚本集 ID</label><input class="input" id="us-set" placeholder="mcu-v3"></div>' +
+    '<div class="field"><label>版本</label><input class="input" id="us-ver" value="1.0.0"></div>' +
+    '<div class="field full"><label class="hint" style="display:flex;gap:6px;align-items:center">' +
+    '<input type="checkbox" id="us-ow"> 覆盖已存在的同名文件</label></div></div>' +
+    '<p class="faint" style="font-size:11.5px;margin-top:6px">' +
+    "只取 zip 内文件的<b>文件名</b>，不按内部目录落盘（因此不存在路径穿越）；" +
+    "只接受七个入口、script.yaml、simulation.yaml 与 .py/.sh 辅助模块，" +
+    "其余文件跳过并如实列出。</p>";
+  openModal({
+    title: "上传脚本集", body: body, wide: true,
+    foot: '<button class="btn" data-close="1">取消</button>' +
+      '<button class="btn btn-primary" id="us-go">上传导入</button>',
+    onOpen: function () {
+      $("modal-foot").querySelector("[data-close]").addEventListener("click", closeModal);
+      $("us-file").addEventListener("change", function () {
+        var f = $("us-file").files[0];
+        if (f && !$("us-set").value) {
+          $("us-set").value = (f.name.replace(/\.zip$/i, "").replace(/[^A-Za-z0-9._-]/g, "-"));
+        }
+      });
+    }
+  });
+  $("us-go").addEventListener("click", async function () {
+    var file = $("us-file").files[0];
+    if (!file) { toast("err", "缺少文件", "请选择 zip 文件"); return; }
+    var btn = $("us-go");
+    btn.disabled = true;
+    try {
+      var r = await api("scripts/upload", {
+        set_id: $("us-set").value.trim(), version: $("us-ver").value.trim(),
+        zip: b64Of(await file.arrayBuffer()), overwrite: $("us-ow").checked,
+        operator: operator()
+      });
+      closeModal();
+      toast("ok", "已导入 " + r.written.length + " 个文件",
+        (r.skipped.length ? "跳过 " + r.skipped.join(", ") + " · " : "") +
+        (r.missing.length ? "仍缺 " + r.missing.length + " 个入口" : "七入口齐全"));
+      if (r.rejected.length) toast("warn", "部分文件被拒", r.rejected.join("; "), 9000);
+      await loadConfig(true);
+      openScriptSet(r.set_id, r.version);
+    } catch (e) {
+      toast("err", "导入失败", e.message);
+      btn.disabled = false;
+    }
+  });
+}
+
+/* ---------- 版本档上传 ---------- */
+function uploadVersionModal() {
+  var body = '<div class="form-grid">' +
+    '<div class="field full"><label>manifest JSON 文件</label>' +
+    '<input class="input" type="file" id="uv-file" accept=".json,application/json"></div>' +
+    '<div class="field"><label>保存文件名</label>' +
+    '<input class="input" id="uv-name" placeholder="mcu_firmware-2.1.0.json"></div>' +
+    '<div class="field"><label class="hint" style="display:flex;gap:6px;align-items:center">' +
+    '<input type="checkbox" id="uv-pub" checked> 保存后立即发布到版本库</label></div></div>' +
+    '<div id="uv-msg" class="code-block" style="margin-top:10px;display:none;white-space:pre-wrap"></div>' +
+    '<p class="faint" style="font-size:11.5px;margin-top:6px">' +
+    "写入前按类型模板校验（工件格式、哈希、兼容性、依赖）；" +
+    "不勾选发布则只落盘，之后可在版本档页发布。</p>";
+  openModal({
+    title: "上传版本档", body: body, wide: true,
+    foot: '<button class="btn" data-close="1">取消</button>' +
+      '<button class="btn btn-primary" id="uv-go">上传</button>',
+    onOpen: function () {
+      $("modal-foot").querySelector("[data-close]").addEventListener("click", closeModal);
+      $("uv-file").addEventListener("change", function () {
+        var f = $("uv-file").files[0];
+        if (f) $("uv-name").value = f.name;
+      });
+    }
+  });
+  $("uv-go").addEventListener("click", async function () {
+    var file = $("uv-file").files[0];
+    var msg = $("uv-msg");
+    var fail = function (t) { msg.style.display = "block"; msg.textContent = t; };
+    if (!file) { fail("请选择 manifest JSON 文件"); return; }
+    var name = $("uv-name").value.trim();
+    if (!/\.json$/.test(name)) { fail("保存文件名必须以 .json 结尾"); return; }
+    var btn = $("uv-go");
+    btn.disabled = true;
+    try {
+      var text = await file.text();
+      JSON.parse(text);
+    } catch (e) {
+      btn.disabled = false;
+      fail("不是合法 JSON：" + e.message);
+      return;
+    }
+    try {
+      var r = await api("versions/upload", {
+        filename: name, content: await file.text(),
+        publish: $("uv-pub").checked, operator: operator()
+      });
+      closeModal();
+      toast("ok", r.published ? "已上传并发布" : "已保存（未发布）",
+        r.path + (r.published ? " · " + r.published : ""));
+      (r.warnings || []).forEach(function (w) { toast("warn", "提示", w, 9000); });
+      await refresh({ silent: true });
+      loadConfig(true);
+    } catch (e) {
+      btn.disabled = false;
+      fail("拒绝写入：" + e.message);
+    }
+  });
 }
 
 /* ---------- 运行监控 ---------- */
@@ -1758,6 +2203,16 @@ function handleAction(action, el) {
     case "export-audit": exportAudit(); break;
     case "import-audit": importAudit(); break;
     case "reload-config": postSimple("config/reload", "配置重载"); break;
+    case "edit-config": editConfig(el.getAttribute("data-kind"), el.getAttribute("data-name")); break;
+    case "delete-config": deleteConfig(el.getAttribute("data-kind"), el.getAttribute("data-name")); break;
+    case "new-config-file": newConfigFileModal(); break;
+    case "open-script-set": openScriptSet(el.getAttribute("data-set"), el.getAttribute("data-version")); break;
+    case "edit-script":
+      editScript(el.getAttribute("data-set"), el.getAttribute("data-version"), el.getAttribute("data-file"));
+      break;
+    case "new-script-set": newScriptSetModal(); break;
+    case "upload-script-set": uploadScriptSetModal(); break;
+    case "upload-version": uploadVersionModal(); break;
     case "plan-recheck": loadConfig(true); break;
     case "tick": postSimple("tick", "超时扫描"); break;
     case "cascade": postSimple("cascade-report", "级联上报"); break;

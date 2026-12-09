@@ -59,7 +59,7 @@ def req(path, method="GET", body=None, token="", port=None):
         return e.code, json.loads(e.read()), e.headers.get("Content-Type", "")
 
 
-def start(port, writable=False, token="", name="main"):
+def start(port, writable=False, token="", name="main", config_root=""):
     d = os.path.join(WORK, name)
     os.makedirs(d, exist_ok=True)
     # 用生产 API 自建初始数据：不依赖开发者本地状态库，CI 可独立运行
@@ -79,6 +79,10 @@ def start(port, writable=False, token="", name="main"):
         args.append("--writable")
     if token:
         args += ["--token", token]
+    if config_root:
+        # S14 要在配置文件上真写，必须指向 WORK 里的副本 —— 否则会改到仓库
+        # 自带的 config/。早先 S11/S13 是"建了再删"，崩溃就会留残留。
+        args += ["--config-root", config_root]
     p = subprocess.Popen(args, cwd=ROOT, stdout=subprocess.DEVNULL,
                          stderr=subprocess.DEVNULL)
     for _ in range(30):
@@ -136,6 +140,16 @@ def s2():
         check(code == 200 and body["data"]["status"] == "ok", "正确 token 通过", body["data"])
         code, body, _ = req("/api/runs", "POST", {}, token="secret", port=PORT + 1)
         check(code == 403 and "只读" in body["error"], "只读模式拒绝建单", body["error"])
+        code, body, _ = req("/api/config/file", "POST",
+                            {"kind": "type", "name": "mcu_firmware", "content": "x: 1"},
+                            token="secret", port=PORT + 1)
+        check(code == 403 and "只读" in body["error"],
+              "只读模式拒绝写配置文件", body.get("error", "")[:40])
+        code, body, _ = req("/api/scripts/file", "POST",
+                            {"set_id": "example-mcu", "version": "1.0.0",
+                             "filename": "precheck", "content": "x"},
+                            token="secret", port=PORT + 1)
+        check(code == 403, "只读模式拒绝写脚本", body.get("error", "")[:40])
     finally:
         stop(p)
 
@@ -419,11 +433,192 @@ def s13():
         check(fn in js, "前端函数 " + fn, "存在")
 
 
+def s14():
+    banner("S14", "配置中心：配置文件 / 规则 / 脚本集 / 版本档上传")
+    import base64
+    import io as _io
+    import zipfile as _zip
+    import socket
+
+    s = socket.socket()
+    s.bind(("127.0.0.1", 0))
+    port = s.getsockname()[1]
+    s.close()
+    cfg = os.path.join(WORK, "cfg")
+    shutil.rmtree(cfg, ignore_errors=True)
+    shutil.copytree(os.path.join(ROOT, "config"), cfg)
+    p = start(port, writable=True, name="cfgstate", config_root=cfg)
+    try:
+        # ---- 读 ----
+        code, body, _ = req("/api/config/list", port=port)
+        items = body.get("data") or []
+        kinds = {i["kind"] for i in items}
+        check(code == 200 and kinds == {"rules", "type", "instance", "manifest"},
+              "config/list 覆盖四类配置", sorted(kinds))
+        check(all("content" not in i for i in items), "列表不携带文件内容", len(items))
+
+        code, body, _ = req("/api/config/file?kind=rules&name=rules", port=port)
+        check(code == 200 and "rule_version" in body["data"]["content"],
+              "读取元规则全文", body["data"]["hash"] if code == 200 else body)
+
+        code, body, _ = req("/api/config/file?kind=instance&name=robot-mcu-v2", port=port)
+        orig = body["data"]["content"] if code == 200 else ""
+        check(code == 200 and "instance_id" in orig, "读取实例配置全文", len(orig))
+
+        code, body, _ = req("/api/config/file?kind=instance&name=../../etc/passwd", port=port)
+        check(code == 400, "路径穿越被拒（读）", body.get("error", "")[:40])
+        code, body, _ = req("/api/config/file?kind=bogus&name=x", port=port)
+        check(code == 400, "未知配置类型被拒", body.get("error", "")[:40])
+
+        code, body, _ = req("/api/scripts", port=port)
+        sc = body.get("data") or {}
+        sets = sc.get("sets") or []
+        first = sets[0] if sets else {}
+        check(code == 200 and len(sets) == 1 and first.get("ok"),
+              "脚本集列表与契约校验", "%d 个 · ok=%s" % (len(sets), first.get("ok")))
+        check(len(first.get("entrypoints") or []) == 7, "七个入口全部登记",
+              [e["name"] for e in first.get("entrypoints") or []])
+        check([e["name"] for e in first.get("extra") or []] == ["_mock.py"],
+              "辅助模块出现在列表里", first.get("extra"))
+
+        code, body, _ = req("/api/scripts/file?set=example-mcu&version=1.0.0"
+                            "&filename=_mock.py", port=port)
+        check(code == 200 and body["data"]["size"] > 0,
+              "辅助模块可读取（v2.11 修复）", body.get("data", {}).get("size"))
+        code, body, _ = req("/api/scripts/file?set=example-mcu&version=1.0.0"
+                            "&filename=../../x", port=port)
+        check(code in (400, 403), "脚本文件名越界被拒", code)
+
+        # ---- 写配置 ----
+        code, body, _ = req("/api/config/file", "POST",
+                            {"kind": "instance", "name": "robot-mcu-v2",
+                             "content": orig, "operator": "e2e"}, port=port)
+        res = body.get("data") or {}
+        check(code == 200 and res.get("hash"), "保存实例配置", body.get("error", "")[:60])
+        check(bool(res.get("backup")), "覆盖前产生备份", res.get("backup", "")[:36])
+        check("loaded" in (res.get("reload") or {}), "保存后自动重载实例",
+              str(res.get("reload"))[:60])
+        check(len(res.get("warnings") or []) == 1,
+              "文件名与 instance_id 不一致只提示（v2.11 修复）",
+              (res.get("warnings") or [""])[0][:52])
+
+        code, body, _ = req("/api/config/file", "POST",
+                            {"kind": "instance", "name": "robot-mcu-v2",
+                             "content": "::: 缩进写错了 :::"}, port=port)
+        err = body.get("error", "")
+        check(code == 400 and "行" in err,
+              "YAML 语法错误返回可读行号（v2.11 修复）", err[:60])
+
+        code, body, _ = req("/api/config/file", "POST",
+                            {"kind": "instance", "name": "nope", "content": orig}, port=port)
+        check(code == 404, "未存在且未允许创建 -> 404", body.get("error", "")[:40])
+
+        code, body, _ = req("/api/config/file/delete", "POST",
+                            {"kind": "rules", "name": "rules"}, port=port)
+        check(code == 400, "元规则模板禁止删除", body.get("error", "")[:40])
+
+        leftovers = [f for f in os.listdir(os.path.join(cfg, "instances"))
+                     if f.startswith(".")]
+        check(not leftovers, "校验不在配置目录留临时文件（v2.11 修复）", leftovers)
+
+        # ---- 写脚本 ----
+        code, body, _ = req("/api/scripts/create", "POST",
+                            {"set_id": "newset", "version": "1.0.0"}, port=port)
+        check(code == 200 and len(body["data"]["missing"]) == 7,
+              "新建脚本集不预建空入口", body.get("error", "")[:40])
+
+        code, body, _ = req("/api/scripts/file", "POST",
+                            {"set_id": "newset", "version": "1.0.0",
+                             "filename": "apply_update",
+                             "content": "#!/usr/bin/env python3\ndef f(:\n",
+                             "create": True}, port=port)
+        check(code == 400 and "语法" in body.get("error", ""),
+              "Python 语法错误当场拒绝", body.get("error", "")[:52])
+
+        code, body, _ = req("/api/scripts/file", "POST",
+                            {"set_id": "newset", "version": "1.0.0",
+                             "filename": "precheck",
+                             "content": "#!/usr/bin/env python3\nprint(1)\n",
+                             "create": True}, port=port)
+        check(code == 200 and body["data"]["created"], "写脚本入口", body.get("error", "")[:40])
+
+        buf = _io.BytesIO()
+        with _zip.ZipFile(buf, "w") as z:
+            for e in ("precheck", "fetch_artifacts", "build_manifest", "apply_update",
+                      "self_accept", "handle_failure", "handle_rollback"):
+                z.writestr("pkg/" + e, "#!/usr/bin/env python3\nprint('%s')\n" % e)
+            z.writestr("pkg/script.yaml",
+                       "script_set_id: zset\nscript_version: 2.0.0\n"
+                       "script_hash: h\nfiles: []\n")
+            z.writestr("pkg/_helper.py", "X = 1\n")
+            z.writestr("pkg/README.txt", "无关文件")
+            z.writestr("../../../evil.py", "X = 1\n")
+        code, body, _ = req("/api/scripts/upload", "POST",
+                            {"set_id": "zset", "version": "2.0.0",
+                             "zip": base64.b64encode(buf.getvalue()).decode()}, port=port)
+        res = body.get("data") or {}
+        check(code == 200 and len(res.get("written") or []) == 9 and not res.get("errors"),
+              "zip 导入脚本集", body.get("error") or (res.get("written") or []))
+        check("README.txt" in (res.get("skipped") or []), "无关文件跳过并上报",
+              res.get("skipped"))
+        check(any("evil.py" in x for x in res.get("skipped") or []),
+              "含 .. 的条目整条拒绝", res.get("skipped"))
+        check(not os.path.exists(os.path.join(cfg, "evil.py"))
+              and not os.path.exists(os.path.join(WORK, "evil.py")),
+              "zip-slip 未落盘到脚本集之外", "")
+        code, body, _ = req("/api/scripts/upload", "POST",
+                            {"set_id": "zset", "version": "2.0.0",
+                             "zip": base64.b64encode(buf.getvalue()).decode()}, port=port)
+        check(code == 409, "重复导入需显式覆盖", body.get("error", "")[:40])
+
+        # ---- 版本档上传 ----
+        import io as _io2
+        with _io2.open(os.path.join(ROOT, "config", "manifests", "mcu-2.0.0.json"),
+                       encoding="utf-8") as f:
+            mf = f.read()
+        code, body, _ = req("/api/versions/upload", "POST",
+                            {"filename": "mcu_firmware-2.1.0.json",
+                             "content": mf.replace('"2.0.0"', '"2.1.0"'),
+                             "publish": True, "operator": "e2e"}, port=port)
+        res = body.get("data") or {}
+        check(code == 200 and res.get("published") == "vs-robot-mcu/2.1.0",
+              "上传并发布版本档", body.get("error") or res.get("published"))
+        check(os.path.isfile(os.path.join(cfg, "manifests", "mcu_firmware-2.1.0.json")),
+              "manifest 落盘到配置目录", "")
+
+        code, body, _ = req("/api/archives", port=port)
+        vers = {a["version"] for a in body["data"]}
+        check("2.1.0" in vers, "发布后进入版本库", sorted(vers))
+
+        code, body, _ = req("/api/versions/upload", "POST",
+                            {"filename": "bad.json", "content": "{\"oops\": 1}"}, port=port)
+        check(code == 400, "非法 manifest 拦截", body.get("error", "")[:52])
+        code, body, _ = req("/api/versions/upload", "POST",
+                            {"filename": "../x.json", "content": mf}, port=port)
+        check(code == 400, "版本档文件名越界被拒", body.get("error", "")[:40])
+
+        # ---- 审计 ----
+        code, body, _ = req("/api/audit?last=200", port=port)
+        data = body["data"]
+        types = {e["event_type"] for e in data["events"]}
+        need = {"config_file_saved", "script_set_created", "script_file_saved",
+                "script_set_imported"}
+        check(need <= types, "配置类写入全部留审计", sorted(need - types) or "齐全")
+        check(data["chain_valid"], "审计哈希链完好", data["total"])
+        bk = os.path.join(WORK, "cfgstate", "_config_backups")
+        nb = len(os.listdir(bk)) if os.path.isdir(bk) else 0
+        check(nb >= 1, "备份落在状态目录而非配置目录", "%d 个备份" % nb)
+        check(not os.path.isdir(os.path.join(cfg, "_config_backups")),
+              "配置目录内无备份垃圾", "")
+    finally:
+        stop(p)
+
+
 def main():
     shutil.rmtree(WORK, ignore_errors=True)
     p = start(PORT, writable=True)
     try:
-        for f in (s1, s2, s3, s4, s5, s6, s7, s8, s9, s10, s11, s12, s13):
+        for f in (s1, s2, s3, s4, s5, s6, s7, s8, s9, s10, s11, s12, s13, s14):
             f()
     finally:
         stop(p)
