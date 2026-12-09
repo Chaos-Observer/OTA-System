@@ -1156,7 +1156,9 @@ async function actRun(id, action, extra) {
 function renderAudit() {
   var total = (S.auditPageData && S.auditPageData.total) || (S.auditRecent && S.auditRecent.total) || 0;
   var meta = S.auditPageData || S.auditRecent || S.audit || {};
-  var chain = typeof meta.chain_valid === "boolean" ? meta.chain_valid : true;
+  // 三态：true / false / null(未知)。未知时不能显示"链有效" —— 数据还没到位就
+  // 报绿，比不显示更糟；也不能直接算异常，那会在加载中闪一下红。
+  var chain = typeof meta.chain_valid === "boolean" ? meta.chain_valid : null;
   var segs = meta.segments || 1;
   var types = {};
   var src = (S.auditRecent && S.auditRecent.events) || [];
@@ -1168,13 +1170,16 @@ function renderAudit() {
   }).join("");
   // 轮转后"链有效"只覆盖活动段：段数和范围必须写在界面上，不能让一个 True
   // 被读成"全部历史都验过了"。全链校验要点按钮才跑（要读全部封存段）。
-  var ok = chain && !meta.truncated;
+  var ok = chain === true && !meta.truncated;
+  var bad = chain === false || !!meta.truncated;
   var scope = "共 " + total + " 条 · 每页 " + S.auditPerPage +
     (segs > 1 ? " · " + segs + " 段" : "") +
     (meta.audit_bytes ? " · " + Math.round(meta.audit_bytes / 1024) + " KB" : "") +
     (meta.truncated ? " · 活动段曾被截断" : "");
-  var h = '<div class="card"><div class="card-head"><h2>审计事件</h2>' +
-    (ok ? badge("SUCCESS", "本视图链有效") : badge("FAILED", meta.truncated ? "活动段被截断" : "哈希链异常")) +
+  var chainBadge = ok ? badge("SUCCESS", "本视图链有效")
+    : bad ? badge("FAILED", meta.truncated ? "活动段被截断" : "哈希链异常")
+    : badge("UNKNOWN", "链状态未知");
+  var h = '<div class="card"><div class="card-head"><h2>审计事件</h2>' + chainBadge +
     '<span class="sub">' + scope + '</span><div class="card-actions">' +
     '<button class="btn btn-sm" data-action="verify-audit">' + icon("audit") + "校验全链</button>" +
     '<button class="btn btn-sm" data-action="export-audit">' + icon("download") + "导出批次</button>" +

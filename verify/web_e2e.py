@@ -699,6 +699,16 @@ def s15():
         check("全链校验" in out.stdout, "CLI --all 输出全链校验结论",
               out.stdout.strip().splitlines()[-1:] or "")
 
+        # ---- 导出批次默认跨段，且不重复（界面"导出批次"按钮走这条）----
+        code, body, _ = req("/api/audit/batch?since=0", port=port)
+        b = body["data"]
+        eids = [e["event_id"] for e in b["events"]]
+        va2 = req("/api/audit/verify", port=port)[1]["data"]
+        check(b["count"] == va2["events"], "导出批次覆盖全部段，不是只有活动段",
+              "%d vs %d" % (b["count"], va2["events"]))
+        check(len(eids) == len(set(eids)), "导出批次无重复事件", len(eids))
+        check(eids and eids[0] == "E1", "导出从最早一条开始", eids[:1])
+
         # ---- 封存段被篡改：全链校验必须失败 ----
         victim = segs[0][1]
         with open(victim, "rb") as f:

@@ -65,7 +65,7 @@ from .script_contract import ENTRYPOINTS
 from .storage import Store
 
 WEB_ROOT = os.path.dirname(os.path.abspath(__file__))
-WEB_UI_VERSION = "2.12.0"
+WEB_UI_VERSION = "2.12.1"
 
 
 # 配置落盘统一走 config_api._atomic_write_text（写临时文件 + 原子替换）。
@@ -537,7 +537,15 @@ class OtaHandler(BaseHTTPRequestHandler):
                                          q.get("version", ""), q.get("device_type", ""))
                 return plain(arc) if arc else None
             if path == "audit/batch":
-                return fw.export_audit_batch(safe_int(q.get("since"), "since", 0))
+                # 默认（since=0）导出**跨段全量**：界面上的"导出批次"被当成拿走审计
+                # 证据用，轮转后只给最后一段是缺证据，不是省流量。
+                # 显式给 since>0 时保留旧的索引语义，但把范围写进返回体，避免误读。
+                since = safe_int(q.get("since"), "since", 0)
+                if since <= 0:
+                    return fw.export_audit_batch_after("")
+                batch = fw.export_audit_batch(since)
+                batch["scope"] = "active_segment"
+                return batch
             if path == "simulation/catalog":
                 from .sim_registry import SCENARIOS, scenario_info
                 return [scenario_info(k, v) for k, v in SCENARIOS.items()]

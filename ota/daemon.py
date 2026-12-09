@@ -65,14 +65,24 @@ class Daemon:
         self.cursor = self._load_cursor()
         self.rounds = 0
 
-    def _load_cursor(self) -> int:
+    def _load_cursor(self) -> str:
+        """读取上报游标。游标是 event_id（如 `E128`），不是索引。
+
+        读到旧格式（整数索引）时返回 ""：那是 v2.12 之前的写法，在审计分段轮转后
+        无法安全定位（实测轮转后重启，索引 15 越界，重置后封存段里未上报的事件
+        永久丢失）。返回 "" 表示从头重传 —— 上级按 batch_hash 幂等去重，重传没有
+        副作用，漏传才是事故。
+        """
         if not self.cursor_path or not os.path.exists(self.cursor_path):
-            return 0
+            return ""
         try:
             with open(self.cursor_path, "r", encoding="utf-8") as f:
-                return int(json.load(f).get("audit_cursor", 0))
+                raw = json.load(f).get("audit_cursor", "")
         except (ValueError, OSError, json.JSONDecodeError):
-            return 0
+            return ""
+        if isinstance(raw, bool) or isinstance(raw, int):
+            return ""
+        return str(raw or "")
 
     def _save_cursor(self) -> None:
         """原子写：先写临时文件再替换，避免断电写坏游标。
@@ -125,32 +135,28 @@ class Daemon:
         """审计批次上报。返回 (是否上传, 结果说明)；无上级或空批次返回 (False, 原因)。"""
         if self.upper is None and self.transport is None:
             return False, "无上级且无传输层"
-        total = self.fw.audit.count()
-        if self.cursor > total:
-            # 审计文件被截断或轮转：游标已失效，从头重传（上级按批次摘要幂等去重）
-            self.fw.append_audit("audit_cursor_reset", "daemon",
-                                 {"cursor": self.cursor, "total": total})
-            self.cursor = 0
-        count = total - self.cursor
-        if count <= 0:
+        # 游标是 event_id，导出会跨封存段：轮转与重启都不会让未上报事件掉队。
+        # 不要改回"count() + 索引"—— 那套在轮转后重启会静默丢掉封存段的事件。
+        batch = self.fw.export_audit_batch_after(self.cursor, self.audit_batch_size)
+        if batch.get("cursor_missed"):
+            # 游标失效也必须留痕：从 v2.12 之前就是这样（audit_cursor_reset），
+            # 改游标语义时漏掉了这一步，会让"重传"变得无声无息。
+            self.fw.append_audit("audit_cursor_reset", "daemon", {
+                "cursor": self.cursor,
+                "reason": "游标事件已不存在（段被归档/状态重置/旧版索引游标），从头重传",
+            })
+            batch = self.fw.export_audit_batch_after(self.cursor, self.audit_batch_size)
+        if not batch["events"]:
             return False, "无新事件"
-        batch = self.fw.export_audit_batch(self.cursor)
-        if self.audit_batch_size > 0 and len(batch["events"]) > self.audit_batch_size:
-            events = batch["events"][:self.audit_batch_size]
-            batch = {
-                "from_node": batch["from_node"], "from_level": batch["from_level"],
-                "events": events, "batch_hash": batch_digest(events),
-                "next_index": self.cursor + len(events), "count": len(events),
-            }
         if self.transport is not None:
             sent = self.transport.publish(self.audit_topic, batch, qos=1)
             if sent:
-                self.cursor = batch["next_index"]
+                self.cursor = batch["cursor"]
                 self._save_cursor()
             return sent, "transport:%s" % ("sent" if sent else "offline_queued")
         ok, msg = self.upper.import_audit_batch(batch, actor="daemon")
         if ok:
-            self.cursor = batch["next_index"]
+            self.cursor = batch["cursor"]
             self._save_cursor()
         return ok, msg
 

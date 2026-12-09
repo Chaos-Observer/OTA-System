@@ -142,14 +142,15 @@ def s5():
     fw.append_audit("x", "op", {})
     dm = Daemon(fw, transport=tr, cursor_path=cur, interval=0.01)
     r = dm.step()
-    check(dm.cursor == 1 and r["audit_uploaded"],
-          "transport 上报成功后游标推进", "cursor=%d" % dm.cursor)
+    # 游标是 event_id（轮转后索引会失效，见 auditor.export_after 说明）
+    check(dm.cursor == "E1" and r["audit_uploaded"],
+          "transport 上报成功后游标推进", "cursor=%s" % dm.cursor)
     r2 = dm.step()
     # 第二轮有新 daemon_step 事件，应发送新批次而非重发第一批
     ids1 = [e["event_id"] for e in tr.sent[0]["payload"]["events"]]
     ids2 = [e["event_id"] for e in tr.sent[1]["payload"]["events"]]
-    check(dm.cursor == 2 and not set(ids1) & set(ids2),
-          "第二轮只发新事件，不重发旧批次", "sent=%d cursor=%d" % (len(tr.sent), dm.cursor))
+    check(dm.cursor != "E1" and not set(ids1) & set(ids2),
+          "第二轮只发新事件，不重发旧批次", "sent=%d cursor=%s" % (len(tr.sent), dm.cursor))
 
 
 def s6():

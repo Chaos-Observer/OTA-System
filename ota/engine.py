@@ -945,6 +945,26 @@ class Framework:
             "batch_hash": batch_digest(events), "events": events,
         }
 
+    def export_audit_batch_after(self, cursor_id: str = "",
+                                 batch_size: int = 0) -> Dict:
+        """按 event_id 游标导出批次（跨封存段），供守护进程上报使用。
+
+        与 `export_audit_batch(索引)` 并存：后者是索引语义，轮转后索引在重启时会
+        指向另一处，只能用于"内存视图内的一次性导出"（CLI/Web 手工导出）。
+        """
+        events, next_cursor, found = self.audit.export_after(cursor_id)
+        if batch_size > 0 and len(events) > batch_size:
+            events = events[:batch_size]
+            next_cursor = events[-1]["event_id"]
+        return {
+            "from_node": self.node_id, "from_level": self.level,
+            "events": events, "batch_hash": batch_digest(events),
+            "count": len(events), "cursor": next_cursor,
+            # 游标指向的事件已不存在（轮转段被归档移走、状态目录被重置、旧版整数
+            # 游标转换而来）。调用方据此留痕 —— 静默从头重传没人会发现。
+            "cursor_missed": bool(cursor_id) and not found,
+        }
+
     def import_audit_batch(self, batch: Dict, actor: str = "framework") -> Tuple[bool, str]:
         """接收下级审计批次。
 
@@ -966,6 +986,7 @@ class Framework:
             "from_level": batch.get("from_level", 0),
             "count": len(events), "batch_hash": digest,
             "event_ids": [e.get("event_id", "") for e in events],
+            "cursor": batch.get("cursor", ""),
             "next_index": batch.get("next_index", 0),
         }, origin_level=int(batch.get("from_level", 0) or 0))
         return True, digest

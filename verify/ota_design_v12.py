@@ -183,7 +183,7 @@ def s5():
           "上级只收到一条批次事件", up.audit.count())
     d2 = Daemon(fw, up, cursor_path=cursor)
     check(d2.cursor == daemon.cursor and os.path.exists(cursor),
-          "重建守护进程后游标从文件恢复", "cursor=%d" % d2.cursor)
+          "重建守护进程后游标从文件恢复", "cursor=%s" % d2.cursor)
     stop = threading.Event()
     stop.set()
     daemon.run(stop)

@@ -640,10 +640,12 @@ def s13():
     check(len(fw.audit.events("daemon_step")) == 1, "第 5 轮写一次心跳",
           len(fw.audit.events("daemon_step")))
 
-    dm.cursor = 9999
+    # 游标是 event_id（v2.12.1 起）。旧断言用 9999 这个整数索引表示"越界"，
+    # 换成"指向一个不存在的事件"——失效的形态会变，但"自愈 + 留痕"必须不变。
+    dm.cursor = "E999999"
     ok, msg = dm._upload_audit()
-    check(dm.cursor < 9999 and fw.audit.events("audit_cursor_reset"),
-          "游标超出事件数时自愈并审计", "cursor=%d msg=%s" % (dm.cursor, msg))
+    check(ok and dm.cursor != "E999999" and fw.audit.events("audit_cursor_reset"),
+          "游标指向不存在的事件时自愈并审计", "cursor=%s msg=%s" % (dm.cursor, msg))
 
     tr = InProcessTransport(history=2)
     for i in range(3):

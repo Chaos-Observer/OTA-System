@@ -373,11 +373,17 @@ def cmd_abort(args) -> int:
 
 def cmd_audit_export(args) -> int:
     fw = make_framework(state_root=getattr(args, "state_root", STATE_ROOT))
-    batch = fw.export_audit_batch(args.since)
+    if args.since <= 0:
+        # 默认导出跨段全量：轮转后只导出活动段会让人以为审计就这么点
+        batch = fw.export_audit_batch_after("")
+    else:
+        batch = fw.export_audit_batch(args.since)
+        batch["scope"] = "active_segment"
     with open(args.file, "w", encoding="utf-8") as f:
         json.dump(batch, f, ensure_ascii=False, sort_keys=True)
-    print("已导出 %d 条事件 -> %s（batch_hash=%s next_index=%d）" %
-          (batch["count"], args.file, batch["batch_hash"], batch["next_index"]))
+    # 游标是 event_id（v2.12.1 起）；旧版打印 next_index，在跨段批次里没有该字段
+    print("已导出 %d 条事件 -> %s（batch_hash=%s cursor=%s）" %
+          (batch["count"], args.file, batch["batch_hash"], batch.get("cursor", "")))
     return 0
 
 

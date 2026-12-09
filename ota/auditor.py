@@ -312,7 +312,9 @@ def list_segments(wal_path: str) -> List[Tuple[int, str]]:
     out: List[Tuple[int, str]] = []
     try:
         names = os.listdir(d)
-    except FileNotFoundError:
+    except OSError:
+        # 目录不存在、无权限、只读挂载：都当作"没有封存段"。调用方会看到段数
+        # 为 0 并在校验时报出具体问题，而不是整个请求 500。
         return out
     for name in names:
         m = SEGMENT_RE.match(name)
@@ -343,7 +345,12 @@ def _event_from(d: Dict) -> AuditEvent:
 
 
 def _scan_records(path: str) -> Tuple[List[AuditEvent], int]:
-    """全量解析一个段文件，返回 (事件列表, 无法解析的行数)。"""
+    """全量解析一个段文件，返回 (事件列表, 无法解析的行数)。
+
+    文件不存在按空处理；其他读取错误（权限、只读挂载、被独占）向上抛，由
+    `verify_segments` 转成"不可读"结论 —— 不能混进"坏行"里，那会把权限问题
+    说成数据损坏。
+    """
     events: List[AuditEvent] = []
     bad = 0
     try:
@@ -396,7 +403,9 @@ def _last_event(path: str) -> Optional[AuditEvent]:
                 if start == 0:
                     return None
                 window *= 4
-    except FileNotFoundError:
+    except OSError:
+        # 不存在 / 无权限：都当作"读不出末条"。调用方（_adopt_segments /
+        # _ensure_active）本来就不做假设，宁可不接链也不接错。
         return None
     return None
 
@@ -448,7 +457,21 @@ def verify_segments(wal_path: str) -> Dict:
     prev = "GENESIS"
     total = 0
     for name, path in files:
-        events, bad = _scan_records(path)
+        try:
+            events, bad = _scan_records(path)
+        except OSError as exc:
+            return {"ok": False, "events": total, "segments": total_segments,
+                    "first_bad": total, "file": name,
+                    "reason": "段文件不可读: %s (%s)" % (name, exc)}
+        if total == 0 and events and events[0].event_type == "audit_segment_start" \
+                and events[0].prev_hash != "GENESIS":
+            # 首条就是接链事件说明它前面还有段，但一个都不是编号连续的封存段：
+            # 典型原因是迁移/备份只拷了 audit.wal，漏了 audit-*.wal。
+            return {"ok": False, "events": len(events),
+                    "segments": total_segments, "first_bad": 0, "file": name,
+                    "reason": "缺少前序封存段：%s 的首条是接链事件（prev_hash=%s），"
+                              "但目录里没有更早的 audit-*.wal" %
+                              (name, events[0].prev_hash[:12])}
         if bad:
             return {"ok": False, "events": total, "segments": total_segments,
                     "first_bad": total, "file": name,
@@ -824,8 +847,69 @@ class AuditLog:
         return list(self._events[index:])
 
     def export_batch(self, index: int) -> List[dict]:
-        """v1.2：导出可 JSON 序列化的审计批次（保留原事件 ID 与哈希）。"""
+        """v1.2：导出可 JSON 序列化的审计批次（保留原事件 ID 与哈希）。
+
+        范围是本视图（轮转后即活动段）。跨段导出用 `export_after()`。
+        """
         return [as_dict(e) for e in self._events[index:]]
+
+    def export_after(self, cursor_id: str = "") -> Tuple[List[dict], str, bool]:
+        """导出一批从 `cursor_id` 之后的未上报事件（跨封存段 + 活动段）。
+
+        返回 (事件列表, 新游标 event_id, 游标是否找到)。新游标取最后一条的
+        event_id；没有新事件时原样返回入参。
+
+        为什么游标是 event_id 而不是索引：
+          `count()` / `export_batch(索引)` 都基于**内存视图**。单文件时代视图就是全部
+          事件，索引成立；轮转后视图只剩活动段，重启那一刻索引就指向了另一处 ——
+          实测 20 条事件轮转后重启 count=5、旧索引 15 越界，重置后只上报活动段，
+          封存段里的未上报事件永久丢失。event_id 是跨段唯一的全局序号，才能当游标。
+
+        游标找不到时（段被归档移走、状态目录被重置、旧版整数游标）**从头导出**：
+        上级按 batch_hash 幂等去重，重传无副作用，漏传才是事故。
+
+        无法解析的行按原有方式跳过（计入 `corrupted`，`chain_valid()` 会报不健康）；
+        这里不因单行坏掉就卡住上报，否则守护循环每轮都会失败且问题照样存在。
+        """
+        if cursor_id:
+            # 快路径：游标还在活动段内 —— 不碰封存段，成本与事件数无关
+            for i, e in enumerate(self._events):
+                if e.event_id == cursor_id:
+                    tail = self._events[i + 1:]
+                    return ([as_dict(x) for x in tail],
+                            tail[-1].event_id if tail else cursor_id, True)
+        seals = list_segments(self.wal_path)
+        found = not cursor_id
+        out: List[dict] = []
+        for _n, path in seals:
+            events, _bad = _scan_records(path)
+            for e in events:
+                if found:
+                    out.append(as_dict(e))
+                elif e.event_id == cursor_id:
+                    found = True
+        cursor_found = found
+        if not found:
+            # 游标已不在现有任何段里：从头重传，绝不留空档
+            out = []
+            for _n, path in seals:
+                events, _bad = _scan_records(path)
+                out.extend(as_dict(e) for e in events)
+        out.extend(as_dict(e) for e in self._events)
+        # 去重：单进程内轮转不会清理内存视图，`_events` 仍装着已封存的历史事件，
+        # 于是"封存段 + 内存视图"是重叠的（实测 16 + 18 -> 34，重复 16 条）；
+        # 而重启后两者互补。按 event_id（全局唯一序号）保序去重，两种情况都对。
+        seen = set()
+        uniq: List[dict] = []
+        for d in out:
+            eid = d.get("event_id")
+            if eid in seen:
+                continue
+            seen.add(eid)
+            uniq.append(d)
+        new_cursor = uniq[-1]["event_id"] if uniq else (cursor_id or "")
+        return uniq, new_cursor, cursor_found
+
 
     def count(self) -> int:
         return len(self._events)
