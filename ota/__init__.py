@@ -38,7 +38,7 @@ from .models import (
     VersionSet,
 )
 
-__version__ = "2.12.4"   # 与 pyproject.toml 保持一致
+__version__ = "2.12.6"   # 与 pyproject.toml 保持一致
 
 __all__ = ["__version__",
     "AuditEvent", "DeviceSelector", "DeviceTask", "Instance", "Rollout",

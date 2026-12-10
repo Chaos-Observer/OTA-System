@@ -1,0 +1,17 @@
+# OTA 系统运行设置 —— 由 Web「系统设置」页维护，也可以直接编辑。
+# 改完保存即可生效（界面上改会立即生效）；键名与默认值见 ota/settings.py。
+
+web:
+  # 允许写操作。false 时界面只能查、不能改（等价于 serve 不带 --writable）。
+  writable: false
+  # 审计里缺省的操作者名。
+  operator_default: "web"
+
+executor:
+  # 心跳超过该秒数未更新即判失效；0 = 不判死。
+  stale_after: 0
+
+audit:
+  # audit.wal 超过多少 MB 切段、每段最多多少条事件；0 = 不限制。
+  rotate_mb: 0
+  rotate_events: 0

@@ -849,6 +849,55 @@ class Framework:
             "auto_protected": auto})
         return removed
 
+    def delete_archive(self, version_set_id: str, version: str) -> Dict:
+        """删除单个版本档。被引用则拒绝，并报出引用者。
+
+        与 `gc_versions` 的分工：GC 是"留最近 N 个"的批量清理，它有自己的保护
+        规则；这里是"我发错了一个，想把它清掉"的定点删除。两者都必须挡住
+        **被引用的版本** —— 删掉实例当前指向的版本，下一次执行找不到版本档；
+        删掉在途切换单的目标版本，执行到一半就断在半路。
+
+        为什么不像脚本集那样给 force：版本档丢失没有替代物。脚本集被删还能改指向
+        别的版本，版本档被删之后在途切换单只能作废重发。真要强删，先改指针、
+        关掉在途单，走正常流程即可 —— 不必为省一步留一个能把现场搞坏的开关。
+        """
+        with self._atomic():
+            arc = self.store.load_archive(version_set_id, version)
+            if arc is None:
+                raise ValueError("版本档不存在: %s %s" % (version_set_id, version))
+            refs = self._archive_refs(version_set_id, version)
+            if refs:
+                raise ValueError("版本档仍被引用，不能删除：%s" % "、".join(refs))
+            removed = self.store.delete_archive(version_set_id, version)
+            self._audit("archive_deleted", "operator", {
+                "version_set": version_set_id, "version": version,
+                "manifest_hash": arc.manifest_hash, "row_removed": bool(removed)})
+            return {"version_set": version_set_id, "version": version,
+                    "row_removed": bool(removed), "referenced_by": refs}
+
+    def _archive_refs(self, version_set_id: str, version: str) -> List[str]:
+        """列出引用该版本档的对象：实例当前指针 + 未关闭切换单的目标/来源版本。
+
+        来源版本也算引用：回退要把来源版本重新下发，删了就没有回退目标了。
+        """
+        out: List[str] = []
+        for inst in self.store.list_instances():
+            ptr = inst.target_version_ptr
+            if ptr.version_set == version_set_id and ptr.version == version:
+                out.append("实例 " + inst.instance_id)
+        for run in self.store.list_runs():
+            if run.closed:
+                continue
+            inst = self.store.load_instance(run.instance_id)
+            vs = inst.target_version_ptr.version_set if inst else version_set_id
+            if vs != version_set_id:
+                continue
+            for v in (run.target_version, run.from_version):
+                if v == version:
+                    out.append("切换单 " + run.run_id)
+                    break
+        return out
+
     # ---------------- 级联上报 ----------------
     def report_up(self, upper: "Framework", aggregate: Optional[str] = None) -> None:
         """向上一级上报本级汇总状态视图。

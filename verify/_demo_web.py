@@ -10,7 +10,9 @@
     python verify/_demo_web.py --port 18800
     python verify/_demo_web.py --seed-only     # 只播种不起服务
 
-数据落在 `.demo-state/`（已 gitignore），配置读仓库自带的 `config/`。
+数据落在 `.demo-state/`（已 gitignore），配置用仓库自带 `config/` 的**副本**
+（`.demo-state/config/`）。用副本而不是原件：演示里会在界面上改设置、删实例、删版本档，
+直接写仓库那份 `config/` 会把演示操作混进下一次提交。
 文件名以 `_` 开头是刻意的：`verify/[!_]*.py` 的自动发现（CI 与本地全量回归）
 会跳过它 —— 否则它会被当成验证脚本执行，然后阻塞在起服务上。
 
@@ -38,7 +40,8 @@ from ota.models import RunStatus, ScriptResult, TaskState       # noqa: E402
 from ota.rules import load_archive, load_instance               # noqa: E402
 
 STATE = os.path.join(ROOT, ".demo-state")
-CONFIG = os.path.join(ROOT, "config")
+SRC_CONFIG = os.path.join(ROOT, "config")
+CONFIG = os.path.join(STATE, "config")
 HW = "robot-mcu-v2"
 ALLOWED = ["robot-mcu-v2", "robot-mcu-v3"]
 _seq = [0]
@@ -69,6 +72,9 @@ def seed(reset=False):
         shutil.rmtree(STATE, ignore_errors=True)
         print("已清空旧的演示状态")
     os.makedirs(STATE, exist_ok=True)
+    # 配置副本：演示里会改设置/删实例，不能动仓库那份
+    if not os.path.isdir(CONFIG):
+        shutil.copytree(SRC_CONFIG, CONFIG)
     db = os.path.join(STATE, "ota.db")
     wal = os.path.join(STATE, "audit.wal")
     if os.path.exists(db):

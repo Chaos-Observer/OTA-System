@@ -105,6 +105,19 @@ def _read(root, *rel):
         return f.read()
 
 
+def _method_body(src, header):
+    """从 `header`（含缩进的 def 行）截到下一个同级 def / 文件末尾。
+
+    比 `src[i:i + N]` 稳：固定字符数的窗口在重构后必然过期。删除逻辑从路由分支
+    抽到 `_delete_instance` 方法之后，`parts[2] == "delete"` 后面 1800 字符已经
+    不含 `append_audit`，断言就红了 —— 那不是行为退化，是锚点过期。
+    """
+    i = src.index(header)
+    indent = len(header) - len(header.lstrip())
+    m = re.compile(r"\n {" + str(indent) + r"}(?:def |@)").search(src, i + len(header))
+    return (src[i:m.start()] if m else src[i:]).rstrip() + "\n"
+
+
 def cli_commands(root=ROOT):
     """`ota <cmd>` 的全部子命令名。解析 add("...") 而不是 --help，避免起子进程。"""
     return set(re.findall(r'add\("([a-z0-9-]+)"', _read(root, "ota", "cli.py")))
@@ -555,3 +568,136 @@ class AuditHeadSync(unittest.TestCase):
         body = body[:body.index("\nfunction syncAuditHead")]
         self.assertIn("total_all", body, "必须给出「全部 M 条」作为分母")
         self.assertIn("含封存段", body, "跨段范围要说清是含封存段的")
+
+
+class FrontendApiRoutes(unittest.TestCase):
+    """前端调用的每个写接口，后端都必须真有路由。
+
+    起因（v2.12.5）：界面上「删除实例」按钮在、确认框弹得出、点确定后报
+    「未知 POST 接口: config/instances/delete」—— 后端那段代码写成了
+    `len(parts) == 4`，而 config/instances/delete 切出来只有 3 段，条件永远
+    不成立，于是落到末尾 404。功能从上线起就是坏的，而所有断言都绿：
+    它们测的是别的东西。
+
+    这类缺陷的共同形态是「有按钮 ≠ 有实现」，所以直接比对两边：
+    前端 `api("...")` 的字面量路径 vs 后端可能匹配到的路由声明。
+    """
+
+    # 前端路径 -> 允许的后端形态。只做"能不能匹配上"的判断，不校验业务语义。
+    @staticmethod
+    def _frontend_paths(js):
+        out = set()
+        for m in re.finditer(r'api\(\s*"([a-zA-Z0-9_/\-]+)', js):
+            path = m.group(1)
+            if path.endswith("/") or "?" in path:
+                continue
+            out.add(path.rstrip("/"))
+        return out
+
+    @staticmethod
+    def _backend_literal_paths(src):
+        """后端 `path == "x"` 的完整字面量路由。"""
+        return set(re.findall(r'path == "([^"]+)"', src))
+
+    @staticmethod
+    def _backend_parts_routes(src):
+        """动态路由：返回 {(段数, 末段名)}。
+
+        形如
+            if len(parts) == 3 and parts[0] == "config" \
+                    and parts[1] == "instances" and parts[2] == "delete":
+        解析成 (3, "delete")。**段数取自 len(parts) == N**，不是数条件里有几个
+        parts 判断 —— 后者在分行续行时容易数错，而错这里正是本类要抓的。
+        """
+        out = set()
+        for m in re.finditer(r'if len\(parts\) == (\d+)([^:]*):', src, re.S):
+            n = int(m.group(1))
+            cond = m.group(2)
+            hit = re.findall(r'parts\[(\d+)\](?:\s+in\s+\(([^)]*)\)|\s*==\s*"([^"]+)")', cond)
+            for idx, grp, lit in hit:
+                if lit:
+                    out.add((n, lit))
+                else:
+                    for name in re.findall(r'"([^"]+)"', grp):
+                        out.add((n, name))
+        return out
+
+    def test_every_frontend_api_path_has_backend_route(self):
+        js = _read(ROOT, "ota", "web", "app.js")
+        src = _read(ROOT, "ota", "web.py")
+        literals = self._backend_literal_paths(src)
+        dyn = self._backend_parts_routes(src)
+        # 只查写接口为主，但读接口同样该对得上；少量路径由静态资源或前端拼装
+        allow = {
+            # 由前端拼接查询串，字面量只到 audit 前缀
+            "audit", "scripts", "runs", "instances", "archives",
+            # 批次导出走 GET audit/batch，前端以 "audit/batch?since=0" 形式出现
+            "audit/batch",
+        }
+        missing = []
+        for path in sorted(self._frontend_paths(js)):
+            if path in allow:
+                continue
+            if path in literals:
+                continue
+            n = len([x for x in path.split("/") if x])
+            last = path.split("/")[-1]
+            if (n, last) in dyn or (n, path) in dyn:
+                continue
+            missing.append(path)
+        self.assertEqual(missing, [], "前端调用了后端没有的接口: %s" % missing)
+
+    def test_instance_delete_route_counts_three_segments(self):
+        """config/instances/delete 是 3 段，判断必须是 len(parts) == 3。
+
+        这条是定点回归：v2.12.5 之前写成 4，条件永不成立，删除一直 404。
+        段数判断写错不会报错、不会告警，只会让一个功能静默失效 —— 所以
+        必须有个用例专门盯着这个数字。
+        """
+        src = _read(ROOT, "ota", "web.py")
+        dyn = self._backend_parts_routes(src)
+        # 该路由必须存在
+        self.assertIn(("config", "instances", "delete") and (3, "delete"), dyn,
+                      "config/instances/delete 路由不存在或段数不是 3")
+        # 4 段形态（REST 风格 config/instances/<id>/delete）也允许存在 ——
+        # 有调用方用它。但**前端实际调的是 3 段那一种**，它必须在。
+        # 这里不断言"不能有 4 段"，只保证前端那条路走得通；
+        # 两条都测试由 verify/web_e2e.py 的 S12/S17 覆盖。
+
+    def test_delete_route_also_clears_store_record(self):
+        """删配置必须同时清运行库记录，否则刷新后实例还在。
+
+        锚点说明：删除逻辑抽到了 `_delete_instance`，不能再按 `parts[2] == "delete"`
+        取窗口 —— 那两个路由分支之后只剩一次方法调用，窗口里没有 delete_instance
+        也没有 append_audit，断言会以「行为退化」的样子红掉。按方法体切。
+        """
+        src = _read(ROOT, "ota", "web.py")
+        blk = _method_body(src, "    def _delete_instance(")
+        self.assertIn("os.remove(", blk, "删除实例必须真的删掉配置文件")
+        self.assertIn("delete_instance", blk,
+                      "只删了 yaml 文件，运行库记录还在，界面刷新后实例照样显示")
+        self.assertIn("append_audit", blk, "删除必须留审计")
+
+    def test_script_set_delete_does_not_swallow_errors(self):
+        """rmtree 不能 ignore_errors=True。
+
+        实测踩到：Windows 上 rmtree 静默失败，接口返回 200「已删除」而目录
+        还在，用户以为删了、下次上传还撞名。删完必须复核并如实报错。
+        """
+        src = _read(ROOT, "ota", "config_api.py")
+        i = src.index("def delete_script_set(")
+        blk = src[i:i + 2600]
+        # 只看真实调用，不看注释 —— 注释里为了说明原因必然会提到 ignore_errors，
+        # 直接查子串会把"解释为什么不能用"判成"用了"（本断言第一版就误报了）。
+        bad = re.search(r"shutil\.rmtree\([^)]*ignore_errors\s*=\s*True", blk)
+        self.assertIsNone(bad,
+                          "删除脚本集不能吞掉 rmtree 的错误，会假报成功: %s"
+                          % (bad.group(0) if bad else ""))
+        self.assertIn("os.path.isdir(d)", blk, "删完必须复核目录确实不存在")
+        self.assertIn("referenced_by", blk, "被实例引用时必须给出引用清单")
+
+    def test_script_set_delete_has_ui_entry(self):
+        """后端有的删除能力，界面上必须有入口 —— 反向也要对齐。"""
+        js = _read(ROOT, "ota", "web", "app.js")
+        self.assertIn('data-action="delete-script-set"', js, "脚本集删除没有界面入口")
+        self.assertIn("function deleteScriptSet(", js, "删除脚本集没有前端处理函数")

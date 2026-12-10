@@ -55,7 +55,9 @@ var EVENT_LABEL = {
   task_claimed: "任务领取", task_released: "任务释放",
   config_file_saved: "配置文件保存", config_file_deleted: "配置文件删除",
   script_file_saved: "脚本文件保存", script_set_created: "脚本集创建",
-  script_set_imported: "脚本集导入",
+  script_set_imported: "脚本集导入", script_set_deleted: "脚本集删除",
+    archive_deleted: "版本档删除",
+    settings_updated: "设置变更",
   // v2.12 新增的事件：漏翻译会让审计列表直接显示英文原名。
   // tests/test_web_parity.py::EventLabels 会比对后端全部事件类型，漏了直接红。
   audit_segment_start: "审计段封存", audit_cursor_reset: "上报游标重置",
@@ -965,9 +967,32 @@ function openArchive(key) {
   } else { body += '<p class="faint">无工件</p>'; }
   body += "</div>";
   openDrawer("版本 " + a.version, a.version_set_id + " · " + a.type_id, body,
-    '<button class="btn btn-ghost" data-action="close-drawer">关闭</button>');
+    '<button class="btn btn-ghost" data-action="close-drawer">关闭</button>' +
+    '<button class="btn btn-danger" data-action="delete-arch" data-id="' +
+    esc(a.version_set_id + "/" + a.version) + '"' + (writable() ? "" : " disabled") + ">删除版本档</button>");
 }
 
+function deleteArchive(key) {
+  /* 删版本档没有「强制」选项，这是刻意的：脚本集删了还能改指向别的版本，
+     版本档删了之后在途切换单只能作废重发。所以先让用户看到引用者，
+     由人先把指针/在途单处理掉。 */
+  var parts = key.split("/");
+  var vs = parts[0], ver = parts[1];
+  confirmAction({
+    title: "删除版本档 · " + ver, danger: true, ok: "删除",
+    text: "将删除 " + vs + " 下的版本 " + ver + "。被实例指针或在途切换单引用时会被拒绝，" +
+      "错误里会点名引用者。",
+    detail: vs + " / " + ver
+  }).then(async function (yes) {
+    if (!yes) return;
+    try {
+      var r = await api("versions/delete", { version_set: vs, version: ver, operator: operator() });
+      closeDrawer();
+      toast("ok", "已删除版本档", vs + " " + ver);
+      await refresh({ silent: true });
+    } catch (e) { toast("err", "删除失败", e.message); }
+  });
+}
 function publishVersionModal() {
   var names = (S.manifests || []).map(function (m) {
     return '<option value="' + esc(m.name) + '">' + esc(m.name) + " · " + esc(m.version_set_id + " " + m.version) + "</option>";
@@ -1316,6 +1341,33 @@ function rotateAudit() {
       toast("ok", "已封存", "共 " + r.segments + " 段 · 新段内 " + r.active_events + " 条");
       refresh();
     } catch (e) { toast("err", "封存失败", e.message); }
+  });
+}
+
+function deleteScriptSet(sid, ver) {
+  /* 删除脚本集是**有引用后果**的操作：实例的 script_ref 指向它，删掉之后下一次
+     执行会以 SCRIPT_NOT_FOUND 失败，而现场常常几小时后才发现。
+     所以这里不直接删：先让用户看清"这会影响到哪些实例"，再决定。 */
+  var users = (S.instances || []).filter(function (i) {
+    var r = i.script_ref || {};
+    return r.script_set_id === sid && String(r.script_version) === String(ver);
+  }).map(function (i) { return i.instance_id; });
+  var text = users.length
+    ? "以下实例正在引用该脚本集，删除后其执行会失败：" + users.join("、") +
+      "。请先把这些实例改指向别的版本。"
+    : "将删除 scripts/" + sid + "/" + ver + " 整个目录，不可恢复（配置文件删除会备份，脚本集不会）。";
+  confirmAction({
+    title: "删除脚本集 · " + sid + "/" + ver, danger: true,
+    ok: users.length ? "仍然删除" : "删除", text: text, detail: sid + "/" + ver
+  }).then(async function (yes) {
+    if (!yes) return;
+    try {
+      // force 只在用户已确认引用清单后使用；后端仍会把引用清单写进审计
+      await api("scripts/delete", { set_id: sid, version: ver,
+                                    force: !!users.length, operator: operator() });
+      toast("ok", "已删除", sid + "/" + ver + (users.length ? "（含被引用版本）" : ""));
+      await refresh({ silent: true });
+    } catch (e) { toast("err", "删除失败", e.message); }
   });
 }
 
@@ -1671,7 +1723,10 @@ function scriptsCard() {
         esc(s.set_id) + '" data-version="' + esc(s.version) + '"' +
         (writable() ? "" : " disabled") + ">自检</button> " +
         '<button class="btn btn-sm" data-action="open-script-set" data-set="' +
-        esc(s.set_id) + '" data-version="' + esc(s.version) + '">管理文件</button></td></tr>';
+        esc(s.set_id) + '" data-version="' + esc(s.version) + '">管理文件</button> ' +
+        '<button class="btn btn-sm btn-danger" data-action="delete-script-set" data-set="' +
+        esc(s.set_id) + '" data-version="' + esc(s.version) + '"' +
+        (writable() ? "" : " disabled") + ">删除</button></td></tr>";
     });
     h += "</tbody></table></div>";
   }
@@ -2365,28 +2420,32 @@ function renderSimulationHistoryOnly() {
   if (cards.length > 1) cards[1].outerHTML = h;
 }
 
-/* ---------- 连接设置 ---------- */
+/* ---------- 系统设置 ----------
+   v2.12.6 之前这一页只有 Token 和操作者两个输入框，都只存在 sessionStorage 里：
+   关掉浏览器就没了，也跟系统行为无关。真正决定「能不能写、任务多久判死、审计
+   怎么轮转」的参数只能靠 `ota web --writable` 命令行传 —— 而现场单机部署、没有
+   终端。所以这一页现在的结构是：
+
+     运行参数   真的能改，改完立即生效，写 config/settings.yaml
+     部署参数   只能看 + 告诉你用什么命令改（给了输入框却不生效更坏）
+     本标签页   Token / 操作者，会话级，不落盘
+
+   界面上每个可改项都标出「谁在读它」：设置页必须能回答"我改这项影响什么"。
+   写进文件却没人读的项，这个项目已经踩过不止一次。 */
 function openSettings(hint) {
-  var m = S.meta || {};
-  var body = (hint ? '<p class="badge err" style="margin-bottom:12px">' + esc(hint) + "</p>" : "") +
-    '<div class="field"><label>访问 Token（Bearer）</label><input class="input" id="set-token" type="password" autocomplete="off" placeholder="服务端 --token 的值；未启用则留空" value="' +
-    esc(sessionStorage.getItem("ota.token") || "") + '"></div>' +
-    '<div class="field"><label>操作者</label><input class="input" id="set-op" value="' + esc(operator()) + '"></div>' +
-    '<div class="field"><label>服务信息</label><div class="code-block">' +
-    esc(JSON.stringify({ node: m.node, level: m.level, writable: m.writable,
-                         config_root: m.config_root, version: m.version,
-                         token_required: m.token_required }, null, 2)) + "</div></div>" +
-    '<p class="faint" style="font-size:11.5px">Token 与操作者只保存在本标签页 sessionStorage，不落盘。</p>';
+  var body = (hint ? '<p class="badge err" style="display:block;margin-bottom:10px">' + esc(hint) + "</p>" : "") +
+    '<div id="set-body" class="faint">正在读取设置…</div>';
   openModal({
-    title: "连接设置", body: body,
-    foot: '<button class="btn" data-close="1">取消</button><button class="btn" id="test-conn">测试连接</button>' +
-      '<button class="btn btn-primary" id="save-settings">保存</button>',
+    title: "系统设置", body: body,
+    foot: '<button class="btn" data-close="1">关闭</button>' +
+      '<button class="btn" id="test-conn">测试连接</button>' +
+      '<button class="btn btn-primary" id="save-settings">保存设置</button>',
     onOpen: function () {
       $("modal-foot").querySelector("[data-close]").addEventListener("click", closeModal);
     }
   });
   $("test-conn").addEventListener("click", function () {
-    var t = $("set-token").value.trim();
+    var t = $("set-token") ? $("set-token").value.trim() : (sessionStorage.getItem("ota.token") || "");
     fetch("/api/health", { headers: t ? { Authorization: "Bearer " + t } : {} })
       .then(function (r) { return r.json(); })
       .then(function (d) {
@@ -2395,13 +2454,136 @@ function openSettings(hint) {
       })
       .catch(function (e) { toast("err", "连接失败", e.message); });
   });
-  $("save-settings").addEventListener("click", async function () {
-    sessionStorage.setItem("ota.token", $("set-token").value.trim());
-    sessionStorage.setItem("ota.operator", $("set-op").value.trim() || "web");
-    closeModal();
-    toast("ok", "设置已保存", "当前操作者 " + operator());
-    await refresh({ silent: true });
+  $("save-settings").addEventListener("click", saveSettings);
+  loadSettings();
+}
+
+function settingInput(it) {
+  var v = it.value;
+  var id = "set-" + it.key.replace(/\./g, "-");
+  if (it.kind === "bool") {
+    return '<label style="display:flex;gap:8px;align-items:center;cursor:pointer">' +
+      '<input type="checkbox" id="' + id + '" data-key="' + esc(it.key) + '" data-kind="bool"' +
+      (v ? " checked" : "") + "> <span>" + (v ? "已开启" : "已关闭") + "</span></label>";
+  }
+  if (it.kind === "num") {
+    return '<input class="input" type="number" id="' + id + '" data-key="' + esc(it.key) +
+      '" data-kind="num" min="' + esc(it.lo === null ? 0 : it.lo) + '" max="' +
+      esc(it.hi === null ? 999999 : it.hi) + '" value="' + esc(v) + '">';
+  }
+  return '<input class="input" id="' + id + '" data-key="' + esc(it.key) +
+    '" data-kind="str" value="' + esc(v) + '">';
+}
+
+function renderSettings(d) {
+  var h = "";
+  if ((d.problems || []).length) {
+    h += '<div class="badge err" style="display:block;margin-bottom:12px;white-space:pre-wrap">' +
+      "配置文件有问题（已回落默认值）：\n" + esc(d.problems.join("\n")) + "</div>";
+  }
+  h += '<div class="drawer-section"><h3>运行参数</h3>' +
+    '<p class="faint" style="font-size:11.5px;margin-bottom:8px">保存在 <span class="hash">' +
+    esc(d.file) + "</span>，保存后立即生效。</p>";
+  (d.items || []).forEach(function (it) {
+    var drift = it.live && String(it.disk) !== String(it.value);
+    h += '<div class="field"><label>' + esc(it.key) + "</label>" + settingInput(it) +
+      '<div class="hint">' + esc(it.desc) + "</div>" +
+      '<div class="hint" style="opacity:.75">读取点: ' + esc(it.applied) + "</div>" +
+      (drift ? '<div class="hint" style="color:var(--warn)">文件里写的是 ' + esc(it.disk) +
+        "，当前生效的是 " + esc(it.value) + "（" +
+        (it.source ? "由" + esc(it.source) + "指定，保存后会以文件为准"
+                   : "文件被手工改过？保存后以本页为准") + "）</div>" : "") +
+      "</div>";
   });
+  h += "</div>";
+
+  h += '<div class="drawer-section"><h3>部署参数（需重启，界面上不可改）</h3>' +
+    '<p class="faint" style="font-size:11.5px;margin-bottom:8px">' +
+    "这些值在进程启动时定死，运行期改只会出现「界面显示 L2、实际按 L1 跑」这种假象，" +
+    "所以只显示怎么改。</p><div class=\"table-wrap\"><table><thead><tr>" +
+    "<th>项</th><th>当前值</th><th>怎么改</th></tr></thead><tbody>";
+  (d.readonly || []).forEach(function (r) {
+    h += "<tr><td>" + esc(r.key) + '</td><td><span class="hash">' + esc(r.value === "" ? "（空）" : r.value) +
+      "</span></td><td><span class=\"sub\">" + esc(r.how) + "</span></td></tr>";
+  });
+  h += "</tbody></table></div></div>";
+
+  h += '<div class="drawer-section"><h3>本标签页（不落盘）</h3>' +
+    '<div class="field"><label>访问 Token（Bearer）</label><input class="input" id="set-token" type="password" autocomplete="off" placeholder="服务端 --token 的值；未启用则留空" value="' +
+    esc(sessionStorage.getItem("ota.token") || "") + '"></div>' +
+    '<div class="field"><label>操作者</label><input class="input" id="set-op" value="' +
+    esc(sessionStorage.getItem("ota.operator") || d.operator_default || "web") + '"></div>' +
+    '<p class="faint" style="font-size:11.5px">Token 与操作者只保存在本标签页 sessionStorage，关掉浏览器即失效。</p></div>';
+
+  $("set-body").className = "";
+  $("set-body").innerHTML = h;
+  (d.items || []).forEach(function (it) {
+    var el = $("set-" + it.key.replace(/\./g, "-"));
+    if (el && it.kind === "bool") {
+      el.addEventListener("change", function () {
+        el.parentNode.querySelector("span").textContent = el.checked ? "已开启" : "已关闭";
+      });
+    }
+  });
+}
+
+async function loadSettings() {
+  try {
+    var d = await api("settings");
+    if ($("set-body")) renderSettings(d);
+  } catch (e) {
+    if ($("set-body")) $("set-body").textContent = "读取设置失败: " + e.message;
+  }
+}
+
+async function saveSettings() {
+  var values = {};
+  Array.prototype.forEach.call(document.querySelectorAll("#set-body [data-key]"), function (el) {
+    var k = el.getAttribute("data-key");
+    var kind = el.getAttribute("data-kind");
+    values[k] = kind === "bool" ? el.checked : (kind === "num" ? parseInt(el.value, 10) || 0 : el.value.trim());
+  });
+  var op = $("set-op") ? $("set-op").value.trim() : operator();
+  var body = { values: values, operator: op };
+  var wasWritable = writable();
+
+  /* 只读模式下开启写操作是一次权限变更，不随手做：界面上要一次确认，
+     请求里也带 unlock，后端才认（见 web.py _set_settings 的说明）。
+     注意 confirmAction 会**替换掉**当前弹窗 —— 设置页在它返回时已经不在 DOM 里了，
+     所以后面的收尾必须按"页面还在不在"分别处理（第一版就是在这里抛
+     Cannot set properties of null，用户填的东西全丢）。 */
+  if (!wasWritable && values["web.writable"] === true) {
+    var ok = await confirmAction({
+      title: "开启写操作", danger: true, ok: "确认开启",
+      text: "开启后，本界面就能改实例配置、发布/删除版本档、执行切换单。" +
+        "现场单机部署时这是必要的，但也意味着误点一下就会改到真实配置。",
+      detail: "web.writable: false → true（写入 config/settings.yaml，重启后仍生效）"
+    });
+    if (!ok) return;
+    /* 先单独提交 unlock 这一次：只读模式下后端只接受「仅把 writable 打开」。
+       表单里往往还带着用户先前改过的别的项，一起提交会被拒（实测踩到过）。 */
+    try {
+      await api("settings", { values: { "web.writable": true }, unlock: true, operator: op });
+      wasWritable = true;
+    } catch (e) {
+      toast("err", "开启写操作失败", e.message);
+      return;
+    }
+    await refresh({ silent: true });
+  }
+
+  try {
+    var r = await api("settings", body);
+    sessionStorage.setItem("ota.token", $("set-token") ? $("set-token").value.trim() : "");
+    sessionStorage.setItem("ota.operator", op || "web");
+    var n = Object.keys(r.changed || {}).length;
+    toast("ok", n ? "设置已保存（" + n + " 项变更）" : "设置无变化",
+      (r.restart_required || []).length ? "需重启: " + r.restart_required.join(", ") : "已立即生效");
+    await refresh({ silent: true });
+    /* 设置页可能已经被确认框替换掉了：还在就原地刷新，不在就重新打开 ——
+       否则用户会以为"保存之后页面自己关了"。 */
+    if ($("set-body")) loadSettings(); else openSettings();
+  } catch (e) { toast("err", "保存失败", e.message); }
 }
 
 /* ---------- 动作分发 ---------- */
@@ -2435,6 +2617,9 @@ function handleAction(action, el) {
       checkScriptSet(el.getAttribute("data-set"), el.getAttribute("data-version")); break;
     case "selftest-script-set":
       selftestScriptSet(el.getAttribute("data-set"), el.getAttribute("data-version")); break;
+    case "delete-script-set":
+      deleteScriptSet(el.getAttribute("data-set"), el.getAttribute("data-version")); break;
+    case "delete-arch": deleteArchive(id); break;
     case "export-audit": exportAudit(); break;
     case "import-audit": importAudit(); break;
     case "reload-config": postSimple("config/reload", "配置重载"); break;

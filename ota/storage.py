@@ -160,6 +160,20 @@ class Store:
             rows = self.conn.execute("SELECT data FROM instances").fetchall()
         return [self._load_data(r, Instance) for r in rows]
 
+    def delete_instance(self, instance_id: str) -> bool:
+        """删除实例记录。返回是否有行被删。
+
+        只删运行库里的记录；配置文件由调用方（web 层）负责删，因为"删文件"
+        与"删运行态"是两件事：手工改配置目录的用户可能只想清掉库里的残留。
+        锁定语义不在这里判 —— 锁是业务规则，放在 Framework/Web 层，存储层只
+        管一行数据。这样别的调用方（迁移包导入、清理工具）也能复用。
+        """
+        with self._lock:
+            cur = self.conn.execute(
+                "DELETE FROM instances WHERE instance_id=?", (instance_id,))
+            self._commit()
+            return cur.rowcount > 0
+
     # ---- 版本档 ----
     def save_archive(self, arc: VersionArchive) -> None:
         with self._lock:

@@ -664,6 +664,75 @@ def create_script_set(config_root: str, set_id: str, version: str,
                         if not os.path.isfile(os.path.join(d, e))]}
 
 
+def delete_script_set(config_root: str, set_id: str, version: str,
+                      force: bool = False) -> Dict:
+    """删除一个脚本集版本目录（整目录）。
+
+    与删配置文件不同，这里**必须**先确认没有实例引用它 —— 脚本集是切换单执行的
+    依据，删掉一个在用的版本，下一次执行会以 SCRIPT_NOT_FOUND 失败，而现场往往
+    是几小时后才发现。所以默认拒绝，且报出引用它的实例清单，由人来决定。
+
+    force=True 只用于"我已经把实例改指向别处"的场景，仍然会报出引用清单
+    （写进返回值），不静默通过。
+    """
+    d = _script_dir(config_root, set_id, version)
+    if not os.path.isdir(d):
+        raise ConfigApiError("脚本集不存在: %s/%s" % (set_id, version), 404)
+    refs = _script_refs(config_root, set_id, version)
+    if refs and not force:
+        raise ConfigApiError(
+            "脚本集正被实例引用，不能删除：%s。改指向别的版本后重试，或确认无误后强制删除。"
+            % ", ".join(refs), 409)
+    # 先统计，方便审计里留下"删掉了什么"
+    files = []
+    for base, _dirs, names in os.walk(d):
+        for n in names:
+            files.append(os.path.relpath(os.path.join(base, n), d).replace("\\", "/"))
+    # 不能 ignore_errors=True：它在 Windows 上会因为"目录非空/文件被占"静默失败，
+    # 于是接口返回 200「已删除」而目录还在 —— 实测踩到过，用户以为删了、下次
+    # 上传还撞名。删完必须复核，删不掉就如实报错。
+    try:
+        shutil.rmtree(d)
+    except OSError as e:
+        raise ConfigApiError("删除目录失败（可能有进程正在使用）: %s" % e, 409)
+    if os.path.isdir(d):
+        raise ConfigApiError("删除后目录仍存在: %s" % os.path.relpath(d, config_root), 500)
+    # 顺手清掉空的父目录（<root>/scripts/<set_id>），否则删完版本还留个空壳，
+    # 列表里看不到它，但目录树里一直有。
+    parent = os.path.dirname(d)
+    try:
+        if os.path.isdir(parent) and not os.listdir(parent):
+            os.rmdir(parent)
+    except OSError:
+        pass
+    return {"set_id": set_id, "version": version,
+            "dir": os.path.relpath(d, config_root).replace("\\", "/"),
+            "files": sorted(files), "referenced_by": refs}
+
+
+def _script_refs(config_root: str, set_id: str, version: str) -> List[str]:
+    """扫描配置目录里引用了该脚本集的实例。只读 YAML，不依赖运行库 ——
+    删除是配置层操作，不该要求状态库在线。"""
+    import yaml
+    out: List[str] = []
+    d = os.path.join(config_root, "instances")
+    if not os.path.isdir(d):
+        return out
+    for fn in sorted(os.listdir(d)):
+        if not fn.endswith(".yaml"):
+            continue
+        try:
+            with io.open(os.path.join(d, fn), encoding="utf-8") as f:
+                doc = yaml.safe_load(f) or {}
+        except Exception:
+            continue
+        ref = doc.get("script_ref") or {}
+        if ref.get("script_set_id") == set_id and \
+                str(ref.get("script_version") or "") == str(version):
+            out.append(str(doc.get("instance_id") or fn[:-5]))
+    return out
+
+
 def import_script_zip(config_root: str, set_id: str, version: str, data: bytes,
                       state_root: str = "", overwrite: bool = False) -> Dict:
     """从 zip 内容导入一个脚本集目录。

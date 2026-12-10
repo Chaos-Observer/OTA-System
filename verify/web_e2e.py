@@ -943,12 +943,256 @@ def s16():
         stop(p)
 
 
+def s17():
+    banner("S17", "图形界面增删改查：实例与脚本集")
+    import socket
+    import shutil as _sh
+
+    # 配置目录必须是副本：这一节要真建、真删配置文件，不能动仓库自带的 config/
+    cfg = os.path.join(WORK, "crud_cfg")
+    _sh.rmtree(cfg, ignore_errors=True)
+    _sh.copytree(os.path.join(ROOT, "config"), cfg)
+
+    s = socket.socket()
+    s.bind(("127.0.0.1", 0))
+    port = s.getsockname()[1]
+    s.close()
+    proc = start(port, writable=True, name="crud", config_root=cfg)
+    try:
+        base = {"instance_id": "inst-crud", "device_type": "robot-mcu-v2",
+                "type_id": "mcu_firmware", "version_set": "vs-robot-mcu",
+                "version": "1.0.0", "artifact_hash": "sha256:baseline",
+                "script_set_id": "example-mcu", "script_version": "1.0.0",
+                "script_hash": "sha256:ops-maintained",
+                "member_snapshot": ["DEV-501", "DEV-502"],
+                "exclude_device_ids": [],
+                "strategy": {"timeout_sec": 60, "retry_count": 0, "concurrency": 0,
+                             "allow_downgrade": False, "rollback_mode": "manual_confirm",
+                             "default_rollout_mode": "all"}}
+
+        # ---- 1. 建 ----
+        n0 = len([i for i in req("/api/instances", port=port)[1]["data"]])
+        code, body, _ = req("/api/config/instances", "POST", base, port=port)
+        check(code == 200, "建实例返回 200", body.get("error", "")[:40])
+        n1 = len(req("/api/instances", port=port)[1]["data"])
+        check(n1 == n0 + 1, "建后实例数 +1", "%d -> %d" % (n0, n1))
+        check(os.path.isfile(os.path.join(cfg, "instances", "inst-crud.yaml")),
+              "配置文件真的落盘", "instances/inst-crud.yaml")
+
+        # ---- 2. 改 ----
+        upd = dict(base, strategy=dict(base["strategy"], timeout_sec=77))
+        code, body, _ = req("/api/config/instances", "POST", upd, port=port)
+        one = req("/api/instances/inst-crud", port=port)[1].get("data") or {}
+        check(code == 200 and (one.get("strategy") or {}).get("timeout_sec") == 77,
+              "改实例立即生效", (one.get("strategy") or {}).get("timeout_sec"))
+
+        # ---- 3. 删（v2.12.5 之前这里 404，功能从上线起就是坏的）----
+        code, body, _ = req("/api/config/instances/delete", "POST",
+                            {"instance_id": "inst-crud", "operator": "e2e"}, port=port)
+        check(code == 200, "删实例返回 200（不再是「未知 POST 接口」）",
+              body.get("error", "")[:50])
+        check(body.get("data", {}).get("record_removed") is True,
+              "运行库记录一并清除", body.get("data"))
+        left = [i["instance_id"] for i in req("/api/instances", port=port)[1]["data"]]
+        check("inst-crud" not in left, "实例从列表消失", left)
+        check(not os.path.isfile(os.path.join(cfg, "instances", "inst-crud.yaml")),
+              "配置文件同时删除", "instances/inst-crud.yaml")
+
+        # ---- 4. 再删 -> 404 ----
+        code, body, _ = req("/api/config/instances/delete", "POST",
+                            {"instance_id": "inst-crud"}, port=port)
+        check(code == 404, "重复删除返回 404", body.get("error", "")[:40])
+
+        # ---- 5. 锁定实例不能删 ----
+        runs = req("/api/runs", port=port)[1]["data"]
+        locked = [r for r in runs if not r.get("closed")]
+        victim = locked[0]["instance_id"] if locked else ""
+        if victim:
+            code, body, _ = req("/api/config/instances/delete", "POST",
+                                {"instance_id": victim}, port=port)
+            check(code == 409, "锁定实例拒绝删除", body.get("error", "")[:40])
+        else:
+            check(True, "锁定实例拒绝删除", "无锁定实例，跳过")
+
+        # ---- 6. 脚本集：建 -> 删 -> 再删 404 ----
+        code, body, _ = req("/api/scripts/create", "POST",
+                            {"set_id": "tmp-crud", "version": "0.0.1"}, port=port)
+        check(code == 200, "新建脚本集", body.get("error", "")[:40])
+        tdir = os.path.join(cfg, "scripts", "tmp-crud", "0.0.1")
+        check(os.path.isdir(tdir), "脚本集目录建立", "scripts/tmp-crud/0.0.1")
+        code, body, _ = req("/api/scripts/delete", "POST",
+                            {"set_id": "tmp-crud", "version": "0.0.1"}, port=port)
+        check(code == 200, "删除未引用脚本集", body.get("error", "")[:40])
+        check(not os.path.isdir(tdir), "目录真的消失（不是假报成功）",
+              os.path.isdir(tdir))
+        check(not os.path.isdir(os.path.dirname(tdir)), "空父目录一并清理",
+              os.path.dirname(tdir))
+        code, body, _ = req("/api/scripts/delete", "POST",
+                            {"set_id": "tmp-crud", "version": "0.0.1"}, port=port)
+        check(code == 404, "重复删除脚本集 404", body.get("error", "")[:40])
+
+        # ---- 7. 被引用的脚本集拒绝删除 ----
+        # 先让一个实例指向 example-mcu/1.0.0（base 已经这么配了）
+        req("/api/config/instances", "POST", base, port=port)
+        code, body, _ = req("/api/scripts/delete", "POST",
+                            {"set_id": "example-mcu", "version": "1.0.0"}, port=port)
+        err = (body.get("error") or "")
+        check(code == 409, "被引用的脚本集拒绝删除", err[:60])
+        check("inst-crud" in err, "错误里点名引用者", err[:60])
+        check(os.path.isdir(os.path.join(cfg, "scripts", "example-mcu", "1.0.0")),
+              "拒绝时目录未被破坏", "example-mcu/1.0.0")
+
+        # ---- 8. force 才允许 ----
+        code, body, _ = req("/api/scripts/delete", "POST",
+                            {"set_id": "example-mcu", "version": "1.0.0", "force": True},
+                            port=port)
+        check(code == 200 and body.get("data", {}).get("referenced_by") == ["inst-crud"],
+              "force 删除并在返回里列出引用者", body.get("data", {}).get("referenced_by"))
+
+        # ---- 9. 删除留审计 ----
+        types = [e["event_type"] for e in req("/api/audit?last=50", port=port)[1]["data"]["events"]]
+        check("instance_config_deleted" in types, "删实例留审计",
+              [t for t in types if "delete" in t][:3])
+        check("script_set_deleted" in types, "删脚本集留审计",
+              [t for t in types if "script_set" in t][:3])
+    finally:
+        stop(proc)
+
+
+def s18():
+    banner("S18", "图形界面做设置：运行参数、只读解锁、版本档删除")
+    import socket
+    import shutil as _sh
+
+    # 设置要写到 config/settings.yaml，必须是副本（同 S17 的理由）
+    cfg = os.path.join(WORK, "set_cfg")
+    _sh.rmtree(cfg, ignore_errors=True)
+    _sh.copytree(os.path.join(ROOT, "config"), cfg)
+
+    s = socket.socket()
+    s.bind(("127.0.0.1", 0))
+    port = s.getsockname()[1]
+    s.close()
+    # 故意不加 --writable：这一节要从"只读启动"开始，验证界面上能不能自己解锁
+    proc = start(port, writable=False, name="settings", config_root=cfg)
+    setfile = os.path.join(cfg, "settings.yaml")
+    try:
+        # ---- 1. 读设置 ----
+        code, body, _ = req("/api/settings", port=port)
+        d = body.get("data") or {}
+        check(code == 200, "读设置返回 200", body.get("error", "")[:60])
+        keys = [i["key"] for i in (d.get("items") or [])]
+        check("web.writable" in keys and "executor.stale_after" in keys,
+              "可改项清单齐全", keys)
+        check(all(i.get("applied") for i in (d.get("items") or [])),
+              "每项都标出「谁在读它」", [i["key"] for i in d.get("items") or [] if not i.get("applied")])
+        ro = [r["key"] for r in (d.get("readonly") or [])]
+        check("port" in ro and "level" in ro, "只读部署参数列出端口与级别", ro)
+        check(d.get("problems") == [], "仓库自带 settings.yaml 无问题", d.get("problems"))
+        check((d.get("values") or {}).get("web.writable") is False,
+              "默认只读启动", (d.get("values") or {}).get("web.writable"))
+
+        # ---- 2. 只读模式下改运行参数：拒绝 ----
+        code, body, _ = req("/api/settings", "POST",
+                            {"values": {"executor.stale_after": 90}}, port=port)
+        err = body.get("error") or ""
+        check(code == 403, "只读模式拒绝改运行参数", err[:60])
+        check("unlock" in err, "错误里说明怎么解锁", err[:60])
+
+        # ---- 3. 只读模式下开写但不带 unlock：拒绝 ----
+        code, body, _ = req("/api/settings", "POST",
+                            {"values": {"web.writable": True}}, port=port)
+        check(code == 403, "开写必须显式 unlock",
+              (body.get("error") or "")[:60])
+
+        # ---- 4. 带 unlock 解锁 ----
+        code, body, _ = req("/api/settings", "POST",
+                            {"values": {"web.writable": True}, "unlock": True,
+                             "operator": "e2e"}, port=port)
+        r = body.get("data") or {}
+        check(code == 200 and (r.get("changed") or {}).get("web.writable"),
+              "解锁成功并报出变更项", r.get("changed"))
+        check(req("/api/health", port=port)[1]["data"]["writable"] is True,
+              "解锁后立即变为可写（不用重启）", "")
+        with io.open(setfile, encoding="utf-8") as f:
+            saved = f.read()
+        check("writable: true" in saved, "写操作开关落盘（重启后仍生效）",
+              [ln for ln in saved.splitlines() if "writable" in ln])
+
+        # ---- 5. 解锁后改运行参数：立即生效 ----
+        code, body, _ = req("/api/settings", "POST",
+                            {"values": {"executor.stale_after": 90,
+                                        "audit.rotate_events": 500,
+                                        "web.operator_default": "现场A"},
+                             "operator": "e2e"}, port=port)
+        r = body.get("data") or {}
+        check(code == 200, "改运行参数返回 200", (body.get("error") or "")[:60])
+        check((r.get("values") or {}).get("executor.stale_after") == 90,
+              "返回体是生效后的值", (r.get("values") or {}).get("executor.stale_after"))
+        code, body, _ = req("/api/settings", port=port)
+        vals = ((body.get("data") or {}).get("values") or {})
+        check(vals.get("audit.rotate_events") == 500 and
+              vals.get("web.operator_default") == "现场A",
+              "重新读取拿到新值", vals)
+        check(((body.get("data") or {}).get("values") or {}).get("web.writable") is True,
+              "可写状态在设置页上一致", vals.get("web.writable"))
+
+        # ---- 6. 非法值 / 未知键：拒绝且不写坏文件 ----
+        with io.open(setfile, encoding="utf-8") as f:
+            before = f.read()
+        code, body, _ = req("/api/settings", "POST",
+                            {"values": {"executor.stale_after": -5}}, port=port)
+        check(code == 400, "越界值被拒", (body.get("error") or "")[:60])
+        code, body, _ = req("/api/settings", "POST",
+                            {"values": {"web.no_such_key": 1}}, port=port)
+        check(code == 400 and "no_such_key" in (body.get("error") or ""),
+              "未知键被拒并点名", (body.get("error") or "")[:60])
+        with io.open(setfile, encoding="utf-8") as f:
+            after = f.read()
+        check(before == after, "被拒的写入没有动文件", "")
+
+        # ---- 7. 设置变更留审计 ----
+        ev = req("/api/audit?last=60", port=port)[1]["data"]["events"]
+        types = [e["event_type"] for e in ev if e.get("event_type") == "settings_updated"]
+        check(bool(types), "设置变更留审计", types[:2])
+
+        # ---- 8. 版本档删除：被引用拒绝 ----
+        code, body, _ = req("/api/versions/delete", "POST",
+                            {"version_set": "vs-robot-mcu", "version": "1.0.0"},
+                            port=port)
+        err = body.get("error") or ""
+        check(code == 409, "被实例指针引用的版本档拒绝删除", err[:80])
+        check("robot-mcu-v2" in err, "错误里点名哪个实例在引用", err[:80])
+
+        # ---- 9. 未被引用的版本档可以删 ----
+        code, body, _ = req("/api/versions/delete", "POST",
+                            {"version_set": "vs-robot-mcu", "version": "2.0.0"},
+                            port=port)
+        check(code == 200 and (body.get("data") or {}).get("row_removed") is True,
+              "未被引用的版本档删除成功", (body.get("error") or "")[:60])
+        left = [a["version"] for a in req("/api/archives", port=port)[1]["data"]]
+        check("2.0.0" not in left, "版本列表里真的没了", left)
+
+        # ---- 10. 重复删除 / 不存在 ----
+        code, body, _ = req("/api/versions/delete", "POST",
+                            {"version_set": "vs-robot-mcu", "version": "2.0.0"},
+                            port=port)
+        check(code == 404, "重复删除返回 404", (body.get("error") or "")[:60])
+
+        ev = req("/api/audit?last=60", port=port)[1]["data"]["events"]
+        types = [e["event_type"] for e in ev]
+        check("archive_deleted" in types, "删版本档留审计",
+              [t for t in types if "archive" in t][:3])
+    finally:
+        stop(proc)
+
+
 def main():
     shutil.rmtree(WORK, ignore_errors=True)
     p = start(PORT, writable=True)
     try:
         for f in (s1, s2, s3, s4, s5, s6, s7, s8, s9, s10, s11, s12,
-                  s13, s14, s15, s16):
+                  s13, s14, s15, s16, s17, s18):
             f()
     finally:
         stop(p)

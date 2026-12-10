@@ -20,7 +20,7 @@ import sys
 import threading
 import urllib.parse
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from typing import Any, Dict, Optional
+from typing import Any, Dict, List, Optional
 
 # 请求体上限按端点分级：默认 1MB 对普通 JSON 足够；配置文件与脚本是上限 2MB 的
 # 文本，经 JSON 转义后可能接近翻倍；脚本集 zip 走 base64 还要再放大 4/3。
@@ -62,10 +62,11 @@ from .config_api import ConfigApiError, _atomic_write_text
 from .engine import Framework
 from .models import Rollout
 from .script_contract import ENTRYPOINTS
+from . import settings as ota_settings
 from .storage import Store
 
 WEB_ROOT = os.path.dirname(os.path.abspath(__file__))
-WEB_UI_VERSION = "2.12.4"
+WEB_UI_VERSION = "2.12.6"
 
 
 # 配置落盘统一走 config_api._atomic_write_text（写临时文件 + 原子替换）。
@@ -95,7 +96,8 @@ class WebState:
                  token: str = "", writable: bool = False,
                  script_dir: str = "", upper_state: str = "",
                  config_root: str = "config", transport=None, notifier=None,
-                 daemon=None):
+                 daemon=None, settings: Optional[Dict[str, Any]] = None,
+                 port: int = 0):
         self.state_root = state_root
         self.level = level
         self.node_id = node_id
@@ -115,6 +117,23 @@ class WebState:
         # 局限：只覆盖单个 Web 进程；两个 Web 进程同时写同一 config_root
         # 不在处理范围。
         self.config_lock = threading.Lock()
+        # 运行设置（config/settings.yaml）。由 main() 读进来，之后 GET/POST
+        # `settings` 接口读写它。**只存扁平化后的生效值**，不存原始文档 ——
+        # 「界面显示的」和「代码实际用的」必须是同一份数据，否则就会出现
+        # v2.12.4 那种「侧边栏写 2、仪表盘写 4」的分叉。
+        self.port = port
+        self.settings: Dict[str, Any] = dict(settings or {})
+        self.operator_default: str = self.settings.get("web.operator_default") or "web"
+        # 启动参数里显式给了 --writable 就以命令行为准：命令行是更强的意志，
+        # 界面上把它关掉仍可关（见 apply_settings），但启动时命令行开着就开着。
+        # 记住"可写是命令行给的"：设置页要能说清「为什么文件里写 false、实际却可写」，
+        # 否则用户只会看到一条含糊的"有人手工改过文件？"
+        self.writable_from_cli = bool(writable)
+        if writable:
+            self.settings["web.writable"] = True
+            self.writable = True
+        else:
+            self.writable = bool(self.settings.get("web.writable"))
         os.makedirs(state_root, exist_ok=True)
 
     def bundle_dir(self) -> str:
@@ -148,13 +167,44 @@ class WebState:
         with self._fw_lock:
             if self._fw is None:
                 from .auditor import AuditLog
+                # 审计轮转与判死阈值都从设置来。原先这里写死 AuditLog(path)，
+                # 等于 Web 进程不管设置多少都不轮转 —— 设置页上会出现「显示 200，
+                # 实际不限」的假象，正是本项目反复强调要避免的那类不一致。
+                mb = float(self.settings.get("audit.rotate_mb") or 0)
+                ev = int(self.settings.get("audit.rotate_events") or 0)
                 self._fw = Framework(
                     self.level, Store(os.path.join(self.state_root, "ota.db")),
-                    AuditLog(os.path.join(self.state_root, "audit.wal")),
-                    node_id=self.node_id)
+                    AuditLog(os.path.join(self.state_root, "audit.wal"),
+                             max_bytes=int(mb * 1024 * 1024) if mb else 0,
+                             max_events=ev),
+                    node_id=self.node_id,
+                    stale_after=float(self.settings.get("executor.stale_after") or 0))
             self._fw.audit.refresh()
             self._fw.recompute_view()
             return self._fw
+
+
+    def apply_settings(self, flat: Dict[str, Any]) -> List[str]:
+        """把设置应用到**已经活着**的对象上，返回「需重启才生效」的键。
+
+        为什么运行期直接改属性而不要求重启：现场单机、没有终端，重启意味着有人
+        走到机器跟前。这几项都是普通属性，下一次判断就读到新值，没必要重启。
+
+        但改完之后 `fw` 可能是 None（还没被任何请求触发过），这时只更新
+        `self.settings`，等首次构造 Framework 时自然读到新值 —— 两条路径得到
+        同一个结果，不需要特判。
+        """
+        self.settings.update(flat)
+        self.writable = bool(self.settings.get("web.writable"))
+        self.operator_default = self.settings.get("web.operator_default") or "web"
+        mb = float(self.settings.get("audit.rotate_mb") or 0)
+        ev = int(self.settings.get("audit.rotate_events") or 0)
+        fw = self._fw
+        if fw is not None:
+            fw.stale_after = float(self.settings.get("executor.stale_after") or 0)
+            fw.audit.max_bytes = int(mb * 1024 * 1024) if mb else 0
+            fw.audit.max_events = ev
+        return []
 
 
 class ApiError(Exception):
@@ -559,6 +609,8 @@ class OtaHandler(BaseHTTPRequestHandler):
                     "child_views": fw.store.load_child_views_meta(),
                     "view_status": fw.view_status,
                 }
+            if path == "settings":
+                return self._get_settings(fw)
             if path == "capabilities":
                 from .errors import CATALOG
                 from .plugin import PluginRegistry
@@ -602,7 +654,12 @@ class OtaHandler(BaseHTTPRequestHandler):
             raise ApiError(404, "未知 GET 接口: " + path)
 
         if method == "POST":
-            self._require_writable()
+            # settings 是唯一的例外：它是解除写门禁的**界面入口**，自己按
+            # 「只读时只能解锁、且必须显式 unlock」的规则把关（见 _set_settings）。
+            # 若让总门禁挡在前面，就等于"要开写必须先上机敲命令"—— 而现场是
+            # 单机部署、没有终端，这正是用户提「用图形界面做设置」的原因。
+            if path != "settings":
+                self._require_writable()
             if path == "runs":
                 op = b.get("operator") or "web"
                 rollout = b.get("rollout")
@@ -747,19 +804,31 @@ class OtaHandler(BaseHTTPRequestHandler):
                 res = self._reload_config(fw)
                 fw.append_audit("config_reloaded", b.get("operator") or "web", res)
                 return res
-            if len(parts) == 4 and parts[0] == "config" and parts[1] == "instances" \
-                    and parts[3] == "delete":
-                iid = safe_id(b.get("instance_id"), "instance_id")
-                path = os.path.join(self.state.config_root, "instances", iid + ".yaml")
-                if not os.path.isfile(path):
-                    raise ApiError(404, "实例配置不存在")
-                old = fw.store.load_instance(iid)
-                if old and old.locked_by:
-                    raise ApiError(409, "实例已锁定，不能删除: " + old.locked_by)
-                os.remove(path)
-                fw.append_audit("instance_config_deleted", b.get("operator") or "web",
-                                {"instance_id": iid})
-                return {"deleted": iid}
+            # 两种调用形态都要支持，来自不同调用方：
+            #   POST config/instances/delete        {instance_id}   前端用这种
+            #   POST config/instances/<id>/delete   id 在路径里      REST 风格
+            # 早先只写了 len(parts) == 4 却配 3 段路径，条件永远不成立，界面上
+            # 的删除按钮必定 404 —— 功能从上线起就是坏的。两个分支写全，
+            # tests/test_web_parity.py::FrontendApiRoutes 会校验前端那条能匹配上。
+            if len(parts) == 3 and parts[0] == "config" \
+                    and parts[1] == "instances" and parts[2] == "delete":
+                return self._delete_instance(
+                    fw, safe_id(b.get("instance_id"), "instance_id"),
+                    b.get("operator"))
+            if len(parts) == 4 and parts[0] == "config" \
+                    and parts[1] == "instances" and parts[3] == "delete":
+                # 兼容旧的 REST 风格调用：id 在路径里。请求体里也带 instance_id 时
+                # 两者必须一致 —— 不一致说明调用方在猜，宁可 400 也不要按其中一个
+                # 去删另一份配置。安全审查用例（review_v29 S11）正是拿请求体里的
+                # "../../secret" 探这条路径，早先它落到了 404，看着像"也是拒绝"，
+                # 其实是因为路径 id 合法、body 根本没被看。
+                pid = safe_id(parts[2], "instance_id")
+                if b.get("instance_id") is not None:
+                    bid = safe_id(b.get("instance_id"), "instance_id")
+                    if bid != pid:
+                        raise ApiError(400, "路径与请求体里的 instance_id 不一致: %s / %s"
+                                            % (pid, bid))
+                return self._delete_instance(fw, pid, b.get("operator"))
             if path == "versions/publish":
                 from .rules import load_archive, validate_archive
                 from .rules import load_type_template
@@ -785,6 +854,19 @@ class OtaHandler(BaseHTTPRequestHandler):
                                          safe_int(b.get("retain"), "retain", 5, 1, 1000),
                                          b.get("protect", []))
                 return {"removed": removed}
+            if path == "versions/delete":
+                vs = safe_id(b.get("version_set"), "version_set")
+                ver = b.get("version")
+                if not isinstance(ver, str) or not ver.strip():
+                    raise ApiError(400, "version 不能为空")
+                try:
+                    res = fw.delete_archive(vs, ver.strip())
+                except ValueError as e:
+                    # 被引用 / 不存在都由 ValueError 出来：前者 409、后者 404。
+                    raise ApiError(409 if "被引用" in str(e) else 404, str(e))
+                return res
+            if path == "settings":
+                return self._set_settings(fw, b)
             if path == "audit/import":
                 ok, msg = fw.import_audit_batch(b.get("batch", {}))
                 return {"accepted": ok, "message": msg}
@@ -906,6 +988,17 @@ class OtaHandler(BaseHTTPRequestHandler):
                                 {"set_id": sid, "version": ver,
                                  "written": res["written"]})
                 return res
+            if path == "scripts/delete":
+                from .config_api import delete_script_set
+                sid = b.get("set_id") or ""
+                ver = b.get("version") or ""
+                res = delete_script_set(self.state.config_root, sid, ver,
+                                        force=bool(b.get("force")))
+                fw.append_audit("script_set_deleted", b.get("operator") or "web",
+                                {"set_id": sid, "version": ver,
+                                 "files": len(res.get("files") or []),
+                                 "referenced_by": res.get("referenced_by") or []})
+                return res
             if path == "scripts/upload":
                 from .config_api import import_script_zip
                 raw = b.get("zip")
@@ -929,6 +1022,116 @@ class OtaHandler(BaseHTTPRequestHandler):
                 return res
             raise ApiError(404, "未知 POST 接口: " + path)
         raise ApiError(405, "不支持的方法: " + method)
+
+    def _get_settings(self, fw: Framework) -> Dict:
+        """设置页的数据源：能改的项 + 只能看的部署参数 + 配置文件里的问题。
+
+        刻意把「谁在读这个键」（applied）一起返回：设置页要能回答"我改这项到底
+        影响什么"。写进文件却没人读的项，本项目已经踩过不止一次。
+
+        值的优先级：**运行态 > 磁盘文件**。有人手工改了 settings.yaml 却没重启，
+        磁盘值和生效值就会不同 —— 这时界面必须显示生效的那个，同时把磁盘值也带
+        出来，否则用户会以为改文件立刻生效了。
+        """
+        disk, problems = ota_settings.load_settings(self.state.config_root)
+        live = dict(self.state.settings or {})
+        values = dict(disk)
+        values.update(live)
+        items = []
+        for d in ota_settings.describe():
+            k = d["key"]
+            src = ""
+            if k == "web.writable" and getattr(self.state, "writable_from_cli", False):
+                src = "启动参数 --writable"
+            items.append(dict(d, value=values.get(k, d["default"]),
+                              disk=disk.get(k, d["default"]),
+                              live=k in live, source=src))
+        readonly = [
+            {"key": "level", "value": fw.level,
+             "how": "ota web --level N（节点层级，决定级联上报关系）"},
+            {"key": "node", "value": fw.node_id,
+             "how": "ota web --node <ID>（同层多台时区分，缺省 L<level>）"},
+            {"key": "config_root", "value": self.state.config_root,
+             "how": "ota web --config-root <目录>"},
+            {"key": "state_root", "value": self.state.state_root,
+             "how": "ota web --state-root <目录>"},
+            {"key": "port", "value": getattr(self.state, "port", 0),
+             "how": "ota web --port N"},
+            {"key": "token", "value": "已启用" if self.state.token else "未启用",
+             "how": "ota web --token <secret>（启动参数，不可在界面改）"},
+            {"key": "script_dir", "value": self.state.script_dir or "",
+             "how": "ota web --script-dir <目录>（不设则界面不能执行）"},
+        ]
+        return {"values": values, "items": items, "problems": problems,
+                "file": "config/settings.yaml", "readonly": readonly,
+                "operator_default": self.state.operator_default}
+
+    def _set_settings(self, fw: Framework, b: Dict) -> Dict:
+        """保存设置并立即生效。
+
+        只读模式下的例外：允许把 `web.writable` 打开，但必须显式 `unlock: true`。
+        两边都有理由 ——
+          * 不让它例外：设置页是解除写门禁的**唯一界面入口**，它自己被门禁挡住，
+            就等于"要开写必须先上机敲命令"，而现场没有终端。
+          * 不要求 unlock：只读模式的意义就是防误操作，随手一点就变可写，
+            这道门等于不存在。所以界面上那一步是显式的、带红色警告的。
+        """
+        patch = b.get("values")
+        if not isinstance(patch, dict) or not patch:
+            raise ApiError(400, "values 必须是非空对象（点号键 → 值）")
+        try:
+            norm = ota_settings.normalize(patch)
+        except ota_settings.SettingsError as e:
+            raise ApiError(e.code, e.msg)
+        before = dict(self.state.settings or {})
+        # 「真正会变的项」而不是「提交了哪些字段」：设置页会把整个表单一起提交，
+        # 里面绝大多数项只是原样回传。按提交字段判断的话，用户根本没法在只读状态
+        # 下解锁 —— 第一次实测就是这样被拒的。
+        changed = {k: v for k, v in norm.items() if before.get(k) != v}
+        if not self.state.writable:
+            only_unlock = (set(changed) == {"web.writable"}
+                           and changed["web.writable"] is True
+                           and b.get("unlock") is True)
+            if not only_unlock:
+                blocked = sorted(set(changed) - {"web.writable"})
+                raise ApiError(403, "服务为只读模式：只能开启写操作（需 unlock=true）。"
+                                    "本次还改了 %s，请先开启写操作再改。"
+                                    % "、".join(blocked or ["（未带 unlock）"]))
+        op = b.get("operator") or self.state.operator_default or "web"
+        with self.state.config_lock:
+            try:
+                saved = ota_settings.save_settings(
+                    self.state.config_root, norm, keep=self.state.settings)
+            except ota_settings.SettingsError as e:
+                raise ApiError(e.code, e.msg)
+            restart = self.state.apply_settings(saved)
+        changed = {k: {"from": before.get(k), "to": saved.get(k)}
+                   for k in saved if before.get(k) != saved.get(k)}
+        fw.append_audit("settings_updated", op,
+                        {"changed": changed, "restart_required": restart})
+        return {"values": saved, "changed": changed, "restart_required": restart}
+
+    def _delete_instance(self, fw: Framework, iid: str, operator: str = "") -> Dict:
+        """删除实例：配置文件 + 运行库记录 + 审计，三件一起做。
+
+        为什么两件都要删：界面读的是运行库（store），只删 yaml 的话刷新后实例
+        照样显示 —— 用户会以为"点了没反应"。反过来只删库不删文件，下次 reload
+        又把它读回来。所以两者必须在同一次操作里完成。
+        """
+        path = os.path.join(self.state.config_root, "instances", iid + ".yaml")
+        if not os.path.isfile(path):
+            raise ApiError(404, "实例配置不存在")
+        old = fw.store.load_instance(iid)
+        if old and old.locked_by:
+            # G9：执行期锁定不可被删除绕过，否则在途切换单会指向不存在的实例
+            raise ApiError(409, "实例已锁定，不能删除: " + old.locked_by)
+        with self.state.config_lock:
+            os.remove(path)
+            removed = fw.store.delete_instance(iid)
+        fw.append_audit("instance_config_deleted", operator or "web",
+                        {"instance_id": iid, "file_removed": True,
+                         "record_removed": bool(removed)})
+        return {"deleted": iid, "record_removed": bool(removed)}
 
     def _reload_config(self, fw: Framework) -> Dict:
         """重新加载实例配置，返回 {changed, loaded, skipped}。
@@ -1015,9 +1218,16 @@ def main(argv=None) -> int:
     a = p.parse_args(argv)
 
     upper = a.upper_state or os.path.join(a.state_root, "upper")
+    # 设置从 config/settings.yaml 读。命令行显式 --writable 时以命令行为准，
+    # 其余参数（判死阈值、审计轮转）全部由设置文件决定 —— 现场没有终端，
+    # 这些必须能在界面上改，而界面改的就是这个文件。
+    flat, problems = ota_settings.load_settings(a.config_root)
+    for msg in problems:
+        print("[web] 设置警告: " + msg, flush=True)
     OtaHandler.state = WebState(a.state_root, a.level, a.node, a.token,
                                 a.writable, a.script_dir, upper,
-                                config_root=a.config_root)
+                                config_root=a.config_root, settings=flat,
+                                port=a.port)
     srv = ThreadingHTTPServer((a.host, a.port), OtaHandler)
     srv.daemon_threads = True     # 关停时不让在途请求线程挂住进程
     print("[web] http://%s:%d  level=%d writable=%s token=%s" %
