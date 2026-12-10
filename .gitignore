@@ -20,6 +20,9 @@ verify/*.exe
 verify/run1.txt
 verify/run2.txt
 
+# 演示现场（verify/_demo_web.py 播种的数据，可随时 --reset 重播）
+.demo-state/
+
 # 真实浏览器检查的临时目录（Chrome profile 上百 MB，截图可随时重跑生成）
 .webdbg/
 

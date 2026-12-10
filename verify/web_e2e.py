@@ -12,6 +12,7 @@
 运行：python verify/web_e2e.py
 """
 
+import io
 import json
 import os
 import shutil
@@ -26,7 +27,35 @@ sys.path.insert(0, ROOT)
 
 from _sandbox import work_dir  # noqa: E402
 WORK = work_dir("web_e2e_%d" % os.getpid())
-PORT = 18300 + os.getpid() % 500
+def _pick_port_base(need=4, lo=18300, hi=23000):
+    """挑一段连续空闲端口。
+
+    原先用 `18300 + pid % 500`：PID 会复用，撞上残留服务时 start() 只会看到
+    "端口有响应"从而误判启动成功（已在 start 里加前置 bind 检查）。但那样
+    全量连跑仍可能因碰撞直接失败，所以这里改成主动探测一段空闲段。
+    挑不到就报错 —— 不静默降级到可能冲突的端口。
+    """
+    import random
+    import socket
+
+    def free(pt):
+        sk = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        try:
+            sk.bind(("127.0.0.1", pt))
+            return True
+        except OSError:
+            return False
+        finally:
+            sk.close()
+
+    for _ in range(60):
+        base = random.randint(lo, hi - need)
+        if all(free(base + i) for i in range(need)):
+            return base
+    raise RuntimeError("在 %d-%d 之间找不到 %d 个连续空闲端口" % (lo, hi, need))
+
+
+PORT = _pick_port_base()
 PASS = FAIL = 0
 
 
@@ -83,16 +112,66 @@ def start(port, writable=False, token="", name="main", config_root=""):
         # S14 要在配置文件上真写，必须指向 WORK 里的副本 —— 否则会改到仓库
         # 自带的 config/。早先 S11/S13 是"建了再删"，崩溃就会留残留。
         args += ["--config-root", config_root]
-    p = subprocess.Popen(args, cwd=ROOT, stdout=subprocess.DEVNULL,
-                         stderr=subprocess.DEVNULL)
-    for _ in range(30):
+    # 服务输出不要丢进 DEVNULL：起不来时那几行 stderr 就是唯一线索。
+    # 早先全量跑出现过"服务启动失败"但拿不到任何现场（stdout/stderr 都被丢弃），
+    # 只能靠重跑碰运气 —— 这类失败必须留下证据。
+    # 起之前先确认端口真的空着。只等 /api/health 有响应是不够的 —— 端口若被
+    # 别的进程（上一个脚本残留的服务、开发机上手工起的 web）占着，那个服务会
+    # 应答 health，于是这里误判"启动成功"，后面整组断言跑在别人的数据上。
+    # 全量序列里偶发的"单跑绿、连跑红"，这是最可能的成因。
+    if not _port_free(port):
+        raise RuntimeError(
+            "端口 %d 已被占用，无法启动 %s。"
+            "先确认没有残留的 ota web 进程（netstat -ano | findstr %d）。"
+            % (port, name, port))
+    log_path = os.path.join(WORK, name + ".serve.log")
+    logf = open(log_path, "wb")
+    p = subprocess.Popen(args, cwd=ROOT, stdout=logf, stderr=subprocess.STDOUT)
+    p._serve_log = (logf, log_path)
+    # 等 15 秒而不是 3 秒：机器同时跑着 Chrome/其它验证脚本时，3 秒会不够。
+    # 全量序列里两次偶发"启动失败"、单跑却全绿，就是这个裕量太小。
+    for _ in range(150):
         try:
             req("/api/health", port=port)
             return p
         except Exception:
+            if p.poll() is not None:      # 进程已经退出，再等也没意义
+                break
             time.sleep(0.1)
-    p.terminate()
-    raise RuntimeError("服务启动失败: " + name)
+    _close_log(p)
+    raise RuntimeError("服务启动失败: %s\n--- %s ---\n%s" % (
+        name, log_path, _tail(log_path)))
+
+
+def _port_free(port):
+    """127.0.0.1:port 能否 bind。不能 = 已被占用。"""
+    import socket
+    sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    try:
+        sock.bind(("127.0.0.1", port))
+        return True
+    except OSError:
+        return False
+    finally:
+        sock.close()
+
+
+def _tail(path, limit=2000):
+    try:
+        with io.open(path, "rb") as f:
+            return f.read().decode("utf-8", "replace")[-limit:]
+    except Exception:
+        return "(读不到日志)"
+
+
+def _close_log(p):
+    pair = getattr(p, "_serve_log", None)
+    if pair:
+        try:
+            pair[0].close()
+        except Exception:
+            pass
+        p._serve_log = None
 
 
 def stop(p):
@@ -102,6 +181,7 @@ def stop(p):
             p.wait(timeout=3)
         except subprocess.TimeoutExpired:
             p.kill()
+        _close_log(p)
 
 
 def s1():

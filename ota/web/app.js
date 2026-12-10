@@ -379,7 +379,11 @@ function syncChrome() {
   var counts = {
     instances: S.instances.length,
     archives: S.archives.length,
-    runs: S.runs.filter(function (r) { return !r.closed; }).length,
+    // 用总数，不能只数未关闭的：仪表盘 KPI 主数字是 `o.runs`（全部单量），
+    // 副文本才写"在途 N · 已关闭 M"。这里若 filter(!closed)，同一页上就会
+    // 左边写「切换单 2」、中间写「切换单 4」—— 又是两个来源（v2.12.3 已踩过）。
+    // 四个角标的语义统一为"这个列表里有几条记录"。
+    runs: S.runs.length,
     audit: (S.auditRecent && S.auditRecent.total) || 0
   };
   Array.prototype.forEach.call(document.querySelectorAll(".nav-item"), function (b) {

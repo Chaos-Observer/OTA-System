@@ -325,6 +325,34 @@ class NavCounts(unittest.TestCase):
         need = {"instances", "archives", "runs", "audit"}
         self.assertTrue(need <= keys, "侧边栏缺计数: %s" % sorted(need - keys))
 
+    def test_runs_count_is_total_not_open_only(self):
+        """侧边栏「切换单」必须是总数，不能只数未关闭的。
+
+        实测踩过（v2.12.3 补的第四处）：`runs: S.runs.filter(r => !r.closed)`
+        在 4 个单（2 在途 2 已关闭）的现场上让侧边栏写 2、仪表盘 KPI 写 4。
+        KPI 主数字是 `o.runs`（全部），只有副文本才分「在途 / 已关闭」，
+        所以角标必须同口径，否则又是「同一事实两个来源」。
+
+        不用正则匹配这一行：转义层数多，实测把可读的表达式写成了不可读的。
+        按行切更直白 —— 也更容易在失败信息里看出到底抓到了什么。
+        """
+        js = _read(ROOT, "ota", "web", "app.js")
+        start = js.find("var counts = {")
+        self.assertGreater(start, -1, "counts 字面量找不到了，结构可能改了")
+        end = js.find("};", start)
+        self.assertGreater(end, start, "counts 字面量没闭合")
+        lines = [ln.strip() for ln in js[start:end].splitlines()]
+        runs = [ln for ln in lines if ln.startswith("runs:")]
+        self.assertEqual(len(runs), 1, "counts.runs 应恰好一行，实际: %s" % runs)
+        expr = runs[0].split(":", 1)[1].strip().rstrip(",")
+        self.assertNotIn("closed", expr,
+                         "侧边栏计数不能按 closed 过滤，与 KPI 主数字口径不一: %s" % expr)
+        self.assertIn("S.runs.length", expr,
+                      "侧边栏计数应取 S.runs.length: %s" % expr)
+        # KPI 主数字必须是全部单量，否则上面这条的对照关系就不成立了
+        self.assertIn("kpi(\"切换单\", o.runs", js,
+                      "KPI「切换单」主数字改了口径，请同步侧边栏与此断言")
+
     def test_every_nav_item_with_count_has_a_source(self):
         """nav-item 的 data-tab 必须能在 counts 里对上，否则显示空白。"""
         import html as _html

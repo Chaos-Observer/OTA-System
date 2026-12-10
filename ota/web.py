@@ -65,7 +65,7 @@ from .script_contract import ENTRYPOINTS
 from .storage import Store
 
 WEB_ROOT = os.path.dirname(os.path.abspath(__file__))
-WEB_UI_VERSION = "2.12.3"
+WEB_UI_VERSION = "2.12.4"
 
 
 # 配置落盘统一走 config_api._atomic_write_text（写临时文件 + 原子替换）。
