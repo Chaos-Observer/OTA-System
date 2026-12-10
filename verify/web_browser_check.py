@@ -276,6 +276,11 @@ def check_audit_scope(b):
               "共 %s 条 / %s 行" % (rows_all, rows_after))
     else:
         skip("分页总数与行数一致", "页面上没有分页条（数据不足一页）")
+    # 截图必须在这个**还勾着**的时刻拍。原来这张图放在 check_event_labels 之后，
+    # 而那个检查收尾会把勾选取消 —— 于是文件名叫 03-audit-all.png，内容却是
+    # 「本段 2 / 全部 42 条」的默认视图。看截图的人会以为「勾选没生效」，
+    # 而断言明明是绿的 —— 自相矛盾的证据比没有证据更容易误导人。
+    b.shot("03-audit-all.png")
     # 收尾：切回默认视图，别把状态留给下一个检查
     if b.js("document.getElementById('audit-scope').checked"):
         b.js("document.getElementById('audit-scope').click()")
@@ -574,7 +579,6 @@ def main(argv=None):
 
         print("[3] 事件类型中文映射")
         check_event_labels(b)
-        b.shot("03-audit-all.png")
 
         print("[4] 徽标文字与逐页巡检")
         check_badges(b)
