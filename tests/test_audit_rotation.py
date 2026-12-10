@@ -20,8 +20,8 @@ import sys
 import tempfile
 import unittest
 
-from ota.auditor import (AuditLog, close_gates, list_segments, segment_path,
-                         verify_segments)
+from ota.auditor import (AuditLog, _last_event, close_gates,
+                         list_segments, segment_path, verify_segments)
 
 
 class RotationCase(unittest.TestCase):
@@ -136,6 +136,85 @@ class RotationCase(unittest.TestCase):
         self.assertFalse(slow._truncated, "轮转不能被误判为截断")
         va = verify_segments(self.wal)
         self.assertTrue(va["ok"], va)
+
+    def test_seq_never_goes_backwards_across_rotation(self):
+        """事件序号跨段单调 —— 这是"接链接对地方"的硬指标。
+
+        回归背景（v2.12.8 实测抓到的证据）：6 进程 × 30 条、max_events=2 的极限
+        轮转压测下，链条会从中间断开，断点特征是 **event_id 从 E298 跳回 E3**。
+        成因是 `_last_seq` 有若干处 `if seq: self._last_seq = seq` 的赋值，只要
+        某次从落后视图里读到一条旧事件，序号就回退；接下来的接链事件写成 E3，
+        prev_hash 也指向早已不在段尾的事件。每段自己看都连续，所以极难发现。
+
+        这里把最小复现固化成断言：落后方轮转后写的事件，序号必须大于历史最大。
+        """
+        slow = self.log()
+        fast = self.log(max_events=3)
+        for i in range(3):
+            slow.append("a", "A", payload={"i": i})
+        fast.append("b", "B")                # 触发轮转，fast 写接链 + 本事件
+        before = 0
+        for _n, path in list_segments(self.wal):
+            e = _last_event(path)
+            if e is not None:
+                before = max(before, int(e.event_id[1:]))
+        slow.append("a2", "A")
+        after = int(slow.events()[-1].event_id[1:])
+        self.assertGreater(after, before,
+                           "落后实例写出的事件序号必须大于所有已封存事件的序号")
+        va = verify_segments(self.wal)
+        self.assertTrue(va["ok"], va)
+        ids = [e.event_id for e in self.log().events()]
+        self.assertEqual(len(ids), len(set(ids)), "事件 ID 不得重号")
+
+    def test_every_segment_links_to_disk_tail(self):
+        """每一段的接链哈希都必须等于**上一段文件里的末条 hash**。
+
+        直接读文件断言，不信任何 API 自述。这条覆盖的是"接链基准取自哪里"：
+        取内存视图时，只要视图比段实际内容落后一条，新段首条就指向一条早不在
+        段尾的事件 —— 链在文件边界断掉，而两段各自看都连续，属于最难排查的
+        损坏形态（v2.12.8 实测：6 进程压测下 7/10 复现，断点特征是 E298→E3）。
+        """
+        lg = self.log(max_events=3)
+        for i in range(10):
+            lg.append("ev", "op", payload={"i": i})
+        seals = list_segments(self.wal)
+        self.assertGreaterEqual(len(seals), 3, "这条用例要求至少切出 3 段")
+        prev_tail = None
+        for n, path in seals:
+            evs = list(self._read(path))
+            self.assertTrue(evs, "段 %d 不应为空" % n)
+            head = evs[0]
+            if prev_tail is not None:
+                self.assertEqual(head["prev_hash"], prev_tail,
+                                 "段 %d 的首条必须指向段 %d 的末条 hash"
+                                 % (n, n - 1))
+            self.assertIn(head["event_type"], ("audit_segment_start", "ev"),
+                          "每段首条要么是接链事件，要么是首个业务事件")
+            # 段尾也用裸行判定，但额外与 `_last_event`（从尾部反读的那个实现）
+            # 对一次：两者不一致说明反读窗口的实现有偏差，接链时就会取错基准。
+            tail = evs[-1]
+            rev = _last_event(path)
+            self.assertIsNotNone(rev, "段 %d 的末条必须能被反读出来" % n)
+            self.assertEqual(rev.hash, tail["hash"],
+                             "段 %d 的反读末条与全量扫描末条不一致" % n)
+            prev_tail = tail["hash"]
+        va = verify_segments(self.wal)
+        self.assertTrue(va["ok"], va)
+
+    @staticmethod
+    def _read(path):
+        """逐行读段文件，产出**裸 dict**（json.loads 的结果）。
+
+        刻意不转成 AuditEvent：这条用例要验证的就是"落盘字节里写了什么"，
+        走 `_event_from` 会把被测对象（解析层）也拉进断言链路，解析层的偏差
+        反而被掩盖。字段名以 `AuditEvent.to_dict()` 为准。
+        """
+        with open(path, "rb") as f:
+            for raw in f.read().split(b"\n"):
+                line = raw.strip()
+                if line:
+                    yield json.loads(line.decode("utf-8"))
 
     def test_readonly_load_repairs_interrupted_rotation(self):
         """改名完成、新段未建时被打断：只读进程也必须看到正确的视图。

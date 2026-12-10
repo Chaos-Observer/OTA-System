@@ -65,27 +65,28 @@ python verify/executor_parity.py    # 22 项：执行链路一致性
 python verify/script_contract_e2e.py # 9 项：脚本接入契约
 
 # —— 端到端 ——
-python verify/web_e2e.py            # 231 项：Web 端到端（含配置/脚本/版本档/审计轮转/增删改查/设置）
+python verify/web_e2e.py            # 276 项：Web 端到端（含配置/脚本/版本档/审计轮转/增删改查/设置/表单建模板/选脚本导入）
 python verify/bundle_e2e.py         # 21 项：实例迁移包
 python verify/script_subprocess_e2e.py # 43 项：真实子进程调七个入口
 python verify/cli_smoke_e2e.py      # 41 项：26 个子命令冒烟（清单自动枚举）
 python verify/multiprocess_e2e.py   # 17 项：三进程共享状态目录并发
 ```
 
-合计 **744 项断言 + 134 项单元测试**，全部以实测状态/审计事件为证据。
-上方每行注释即为该项数，逐行相加可得 744，便于复核。
+合计 **789 项断言 + 143 项单元测试**，全部以实测状态/审计事件为证据。
+上方每行注释即为该项数，逐行相加可得 789，便于复核。
 
-除以上无头脚本外，还有一个**需要真浏览器**的可选检查（不计入 744 项）：
+除以上无头脚本外，还有一个**需要真浏览器**的可选检查（不计入 789 项）：
 
 ```bash
 python -m ota.cli web --host 127.0.0.1 --port 18777 --state-root <已有状态目录>
 python verify/web_browser_check.py --base http://127.0.0.1:18777 [--with-selftest]
 ```
 
-它用 headless Chrome + CDP 真实渲染页面，目前 **23 项断言**：侧边栏与 KPI 同源、
+它用 headless Chrome + CDP 真实渲染页面，目前 **42 项断言**：侧边栏与 KPI 同源、
 审计范围给出分母、事件类型全是中文、徽标没有裸英文枚举、审计摘要列无空行也无英文枚举、
 十个视图无 undefined/NaN、每个术语都有解释、页面上的枚举都有中文名、每页都有引导条、
-帮助面板能打开、控制台无异常。截图落在 `.webdbg/shots/`。
+帮助面板能打开、控制台无异常、模板表单六段齐全且引擎锁定项没被做成输入框。
+截图落在 `.webdbg/shots/`。
 
 断言测接口返回什么，测不到「两处对同一事实给了不同答案」—— 后者只能截图看。
 v2.12.3 / 2.12.4 / 2.12.7 的缺陷全是这样找到的。
@@ -109,7 +110,7 @@ python verify/_demo_web.py            # 2 实例 / 2 版本档 / 4 切换单 / 4
 数据落 `.demo-state/`，全部用生产 API 播种；`--reset` 重播，`--port` 换端口。
 
 > 远端 CI（GitHub Actions）已于 v2.12.4 关闭：项目是单机部署，验收门槛是这台机器上
-> 862 项断言。CI 后期失败多来自运行环境本身（`ubuntu-latest` 漂移、装不出 3.9），
+> 932 项断言（789 项流程/接口 + 143 项单元）。CI 后期失败多来自运行环境本身（`ubuntu-latest` 漂移、装不出 3.9），
 > 排查成本不落在代码上。**这不是降低标准** —— 提交前仍须跑完单元测试与 20 个验证脚本，
 > 覆盖比原来的三版本矩阵更全。详见设计说明第 38 章。
 

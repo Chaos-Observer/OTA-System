@@ -20,7 +20,7 @@ import sys
 import threading
 import urllib.parse
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Tuple
 
 # 请求体上限按端点分级：默认 1MB 对普通 JSON 足够；配置文件与脚本是上限 2MB 的
 # 文本，经 JSON 转义后可能接近翻倍；脚本集 zip 走 base64 还要再放大 4/3。
@@ -37,6 +37,9 @@ def body_limit(path: str) -> int:
         return MAX_CONFIG_BODY
     return MAX_BODY
 _ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
+# 类型模板的 type_id 比通用 id 更严：它同时是文件名（types/<id>.yaml）
+# 和实例里的引用键，大写与点号会让 Linux/Windows 上的行为不一致。
+_TYPE_ID_RE = re.compile(r"^[a-z][a-z0-9_]{1,47}$")
 
 
 def safe_id(value: Any, what: str) -> str:
@@ -67,7 +70,7 @@ from . import settings as ota_settings
 from .storage import Store
 
 WEB_ROOT = os.path.dirname(os.path.abspath(__file__))
-WEB_UI_VERSION = "2.12.7"
+WEB_UI_VERSION = "2.12.8"
 
 
 # 配置落盘统一走 config_api._atomic_write_text（写临时文件 + 原子替换）。
@@ -75,6 +78,21 @@ WEB_UI_VERSION = "2.12.7"
 # 只在「Windows 上目标文件被占用（PermissionError）」这条路径上才会踩到，
 # 属于平时测不出来、恰好在最需要重试的时候抛 NameError 的一类缺陷。
 # 既然 config_api 已有同一份实现，就只留一处。
+
+
+def _deep_merge(base: Dict, over: Dict) -> Dict:
+    """递归合并：`over` 覆盖同名键，`base` 独有的键原样保留。
+
+    表单保存时用它保住"表单没覆盖的契约字段"。只合并 dict —— 列表一律整体替换，
+    因为"合并两个列表"（是追加还是覆盖？）没有唯一正确答案，猜错就是在改语义。
+    """
+    out = dict(base or {})
+    for k, v in (over or {}).items():
+        if isinstance(v, dict) and isinstance(out.get(k), dict):
+            out[k] = _deep_merge(out[k], v)
+        else:
+            out[k] = v
+    return out
 
 
 def plain(obj: Any) -> Any:
@@ -225,7 +243,12 @@ class OtaHandler(BaseHTTPRequestHandler):
     # ---------------- 基础响应 ----------------
     def _send(self, code: int, data: Any, ctype: str = "application/json") -> None:
         if isinstance(data, (dict, list)):
-            body = json.dumps(data, ensure_ascii=False, sort_keys=True).encode("utf-8")
+            # 不排序键：映射的**顺序本身是业务语义**。全局 sort_keys 会把
+            # task_state_machine.transitions 按字母排成 CANCELLED/FAILED/PENDING…，
+            # 规则表单照这个顺序渲染，"状态迁移"读起来就没有起点也没有流向
+            # （实测量到，截图里 CANCELLED 排第一）。审计摘要的稳定性不依赖这里 ——
+            # 它在 auditor 内部单独 sort_keys，那处保留。
+            body = json.dumps(data, ensure_ascii=False).encode("utf-8")
         else:
             body = data.encode("utf-8") if isinstance(data, str) else data
         self.send_response(code)
@@ -524,6 +547,8 @@ class OtaHandler(BaseHTTPRequestHandler):
                 d = os.path.join(self.state.config_root, "types")
                 return [plain(load_type_template(os.path.join(d, f)))
                         for f in sorted(os.listdir(d)) if f.endswith(".yaml")]
+            if path == "config/template-schema":
+                return self._template_schema()
             if path == "config/instances":
                 from .rules import load_instance
                 d = os.path.join(self.state.config_root, "instances")
@@ -980,6 +1005,8 @@ class OtaHandler(BaseHTTPRequestHandler):
                                 {"kind": kind, "name": name, "deleted": res["deleted"],
                                  "backup": res["backup"]})
                 return res
+            if path == "config/template":
+                return self._save_template(fw, b)
             if path == "scripts/file":
                 from .config_api import write_script_file
                 content = b.get("content")
@@ -995,6 +1022,26 @@ class OtaHandler(BaseHTTPRequestHandler):
                                 {"set_id": sid, "version": ver, "filename": fname,
                                  "hash": res["hash"], "backup": res["backup"],
                                  "created": res["created"]})
+                return res
+            if path == "scripts/import-files":
+                from .config_api import ConfigApiError, import_script_files
+                files = b.get("files")
+                if not isinstance(files, list):
+                    raise ApiError(400, "files 必须是数组，元素为 {name, content}")
+                sid = (b.get("set_id") or "").strip()
+                ver = (b.get("version") or "").strip()
+                try:
+                    res = import_script_files(
+                        self.state.config_root, sid, ver, files,
+                        state_root=self.state.state_root,
+                        overwrite=bool(b.get("overwrite")))
+                except ConfigApiError as e:
+                    raise ApiError(getattr(e, "code", 400), e.msg)
+                fw.append_audit("script_set_imported", b.get("operator") or "web",
+                                {"set_id": sid, "version": ver,
+                                 "written": res["written"],
+                                 "rejected": res["rejected"],
+                                 "source": "files"})
                 return res
             if path == "scripts/create":
                 from .config_api import create_script_set
@@ -1042,6 +1089,378 @@ class OtaHandler(BaseHTTPRequestHandler):
                 return res
             raise ApiError(404, "未知 POST 接口: " + path)
         raise ApiError(405, "不支持的方法: " + method)
+
+    def _save_template(self, fw: Framework, b: Dict) -> Dict:
+        """表单 → YAML → 校验 → 落盘。
+
+        为什么中间要过 YAML 而不是直接写结构化文件
+        ----------------------------------------
+        配置的**唯一真相是磁盘上的 YAML**（框架启动、迁移包、人工排障都读它）。
+        表单只是它的一个编辑器。所以表单提交的结构化数据必须先还原成同样的
+        YAML，再走 `write_config` 的既有校验 —— 而不是另开一条只认识 JSON 的
+        写入路径。否则「界面建出来的东西」和「手写出来的东西」会变成两种东西。
+
+        错误必须指回字段
+        ----------------
+        校验失败时把错误列表原样带回（`errors`），并尽力把每条错误映射到具体
+        字段名（`fields`）。用户点"保存"后看到"类型模板缺少必需声明: apply_method"
+        却不知道是哪个框，等于没校验。
+        """
+        import yaml
+        from .config_api import ConfigApiError, write_config
+
+        kind = (b.get("kind") or "").strip()
+        if kind not in ("type", "rules"):
+            raise ApiError(400, "kind 只能是 type 或 rules")
+        name = (b.get("name") or "").strip()
+        fields = b.get("fields")
+        if not isinstance(fields, dict):
+            raise ApiError(400, "fields 必须是对象")
+
+        doc, name, warns = self._template_from_fields(kind, name, fields)
+        # 与磁盘上已有的文件合并，而不是覆盖。
+        #
+        # 这道合并是必须的，不是保守：第一版是"表单字段直接重写整份文件"，
+        # 实测发现规则模板里还有 create_requires / audit_event_schema /
+        # manifest_semantics 三块契约声明不在表单上 —— 保存一次就把它们
+        # **静默删掉**，而且校验不会报错（加载器不要求它们存在），
+        # 直到某天有人查"为什么设备互斥没生效"才会发现。
+        # 保留式合并让"表单没覆盖的字段"天然安全，也能容纳以后新增的契约字段。
+        existing = self._read_template_doc(kind, name)
+        merged = _deep_merge(existing, doc)
+        text = yaml.safe_dump(merged, allow_unicode=True, sort_keys=False,
+                              default_flow_style=False, width=100)
+        text = self._template_header(kind, doc) + text
+
+        try:
+            res = write_config(self.state.config_root, kind, name, text,
+                               state_root=self.state.state_root, allow_create=True)
+        except ConfigApiError as e:
+            # 把后端的校验错误转成 400 + errors 列表，前端按字段高亮。
+            msg = e.msg if hasattr(e, "msg") else str(e)
+            if msg.startswith("校验未通过："):
+                items = [x.strip() for x in msg[len("校验未通过："):].split(";") if x.strip()]
+                raise ApiError(400, "；".join(items))
+            raise ApiError(e.code if hasattr(e, "code") else 400, msg)
+
+        fw.append_audit("config_template_saved", b.get("operator") or "web",
+                        {"kind": kind, "name": name, "path": res["path"],
+                         "hash": res["hash"], "created": res["created"]})
+        res["warnings"] = list(warns) + list(res.get("warnings") or [])
+        return res
+
+    def _read_template_doc(self, kind: str, name: str) -> Dict:
+        """读磁盘上已有的模板（不存在则空）。读失败不阻断保存 —— 用户正在修它。"""
+        import yaml
+        from .config_api import resolve
+        try:
+            path = resolve(self.state.config_root, kind, name)
+        except Exception:
+            return {}
+        if not os.path.isfile(path):
+            return {}
+        try:
+            with open(path, "r", encoding="utf-8") as f:
+                doc = yaml.safe_load(f)
+            return doc if isinstance(doc, dict) else {}
+        except Exception:
+            return {}
+
+    @staticmethod
+    def _template_header(kind: str, doc: Dict) -> str:
+        """生成的 YAML 顶部写清来源。
+
+        现场看到一份配置文件时，第一个问题是"这是谁建的、还能不能改"。
+        表单建出来的文件如果和手写的一模一样，下次有人手改就会与表单字段脱节，
+        再打开表单保存会把手工加的内容覆盖掉 —— 这句注释是唯一的提醒。
+        """
+        if kind == "type":
+            return ("# 由界面表单保存过（类型模板）。\n"
+                    "# 表单没有的字段会原样保留，手改不会被覆盖。\n")
+        return ("# 由界面表单保存过（元规则模板）。\n"
+                "# 这是框架级契约：状态机与回传字段写错会导致整个框架起不来。\n"
+                "# 表单没有的字段（哈希链、清单语义）会原样保留。\n")
+
+    def _template_from_fields(self, kind: str, name: str,
+                              f: Dict) -> Tuple[Dict, str, List[str]]:
+        """把扁平表单还原成嵌套 YAML 结构。
+
+        返回 (doc, 文件名, 警告)。警告用于"填了但框架不读"的字段 —— 表单允许
+        填，但必须当场告诉用户它没作用，而不是让他以为配上了。
+        """
+        warns: List[str] = []
+        def s_(k, default=""):
+            v = f.get(k)
+            return default if v is None else str(v).strip()
+        def i_(k, default=0):
+            v = f.get(k)
+            if v is None or v == "":
+                return default
+            try:
+                return int(v)
+            except (TypeError, ValueError):
+                raise ApiError(400, "字段 %s 必须是整数：%r" % (k, v))
+        def b_(k, default=False):
+            v = f.get(k)
+            return default if v is None else bool(v)
+        def list_(k):
+            v = f.get(k)
+            if v is None:
+                return []
+            if isinstance(v, str):
+                return [x.strip() for x in v.replace("，", ",").split(",") if x.strip()]
+            return [str(x).strip() for x in v if str(x).strip()]
+
+        if kind == "rules":
+            name = name or "rules"
+            states = list_("states")
+            terminal = list_("terminal")
+            doc = {
+                "rule_version": s_("rule_version", "1.0.0"),
+                "required_script_entrypoints": list_("required_script_entrypoints"),
+                "instance_schema": {
+                    "required_fields": list_("instance_required_fields"),
+                },
+                "type_template_schema": dict(
+                    {"required_declarations": list_("required_declarations")},
+                    # 与顶层 required_script_entrypoints **不是**一回事：顶层管
+                    # "脚本集必须含哪些入口"，这里管"类型模板必须声明哪些入口"。
+                    # 两者都读同一个表单键时会被强行绑成同一个值 —— 界面上也就
+                    # 无法表达差异，属于静默耦合。表单没给这个键时**不进 doc**，
+                    # 让 _deep_merge 保留磁盘上的原值，而不是用空列表覆盖掉。
+                    **({"required_script_entrypoints":
+                        list_("type_required_script_entrypoints")}
+                       if "type_required_script_entrypoints" in f else {})),
+                "task_state_machine": {
+                    "states": states,
+                    "terminal": terminal,
+                },
+                "script_result_schema": {
+                    "required_fields": list_("result_required_fields"),
+                    "status_enum": list_("status_enum"),
+                    "success_requires": list_("success_requires"),
+                    "timestamp_monotonic": b_("timestamp_monotonic", True),
+                },
+                "run_lifecycle": {
+                    "view_status": list_("view_status"),
+                    "close_when": s_("close_when", "all_tasks_terminal"),
+                    "on_success_close": s_("on_success_close",
+                                           "advance_target_pointer"),
+                    "create_requires": list_("create_requires"),
+                },
+            }
+            # 状态机是框架的硬契约：状态漏了、终态与状态对不上，框架起不来或
+            # 任务永远关不掉。这里只做能明确判定的检查，其余交给加载校验。
+            bad = [x for x in terminal if states and x not in states]
+            if bad:
+                raise ApiError(400, "终态必须出现在状态列表里：%s" % "、".join(bad))
+            return doc, name, warns
+
+        # ---- 类型模板 ----
+        tid = s_("type_id")
+        if not tid:
+            raise ApiError(400, "缺少 type_id")
+        if not _TYPE_ID_RE.match(tid):
+            raise ApiError(400, "type_id 必须以小写字母开头，只含小写字母、数字与下划线（它是文件名）：%r" % tid)
+        name = name or tid
+
+        entrypoints = [e for e in list_("script_entrypoints")]
+        rng = {}
+        for key in ("timeout_sec", "retry_count", "concurrency"):
+            lo = i_("range_%s_min" % key, 0)
+            hi = i_("range_%s_max" % key, 0)
+            de = i_("range_%s_default" % key, 0)
+            if hi and lo > hi:
+                raise ApiError(400, "%s 的最小值不能大于最大值（%d > %d）" % (key, lo, hi))
+            if hi and not (lo <= de <= hi):
+                raise ApiError(400, "%s 的默认值必须落在 [%d, %d] 内，当前 %d"
+                               % (key, lo, hi, de))
+            rng[key] = {"min": lo, "max": hi, "default": de}
+
+        pre = {}
+        for k in ("hardware_models", "kernel_versions", "dependency_units"):
+            v = list_(k)
+            if v:
+                pre[k] = v
+        if s_("min_current_version"):
+            pre["min_current_version"] = s_("min_current_version")
+        if b_("monotonic_version_required"):
+            pre["monotonic_version_required"] = True
+
+        doc = {
+            "type_id": tid,
+            "based_on_rule_version": s_("based_on_rule_version", "1.0.0"),
+            "artifact_format": s_("artifact_format"),
+            "hash_algorithm": s_("hash_algorithm", "sha256"),
+            "preconditions": pre,
+            "apply_method": {
+                "mode": s_("apply_mode"),
+                "atomic": b_("apply_atomic"),
+            },
+            "rollback_method": {
+                "mode": s_("rollback_mode"),
+                "guarantee": s_("rollback_guarantee", "best_effort"),
+            },
+            "self_accept_probe": {
+                "type": s_("probe_type"),
+                "timeout_sec": i_("probe_timeout_sec", 60),
+            },
+            "allowed_strategy_range": rng,
+            "verification": {"method": s_("verification", "hash")},
+            "script_entrypoints": entrypoints,
+        }
+        if not entrypoints:
+            warns.append("没有勾选任何脚本入口，校验会因缺少必需入口而失败")
+        return doc, name, warns
+
+    def _template_schema(self) -> Dict:
+        """类型模板 / 规则模板表单需要的全部选项与默认值。
+
+        为什么由后端给而不是前端硬编码
+        ------------------------------
+        表单里的七个脚本入口、它们的执行阶段、状态机状态名，都是**框架契约**
+        （`script_contract.ENTRYPOINTS` 与 `executor.STAGE_ENTRIES`）。前端复制一份
+        就等于制造第二个真相源 —— 后端加一个入口，界面上的勾选框不会跟着出现，
+        用户建出来的类型模板永远缺那一个。这类"两份清单"在本项目已经踩过
+        （v2.12.7 的 STATUS_LABEL 三处重叠）。
+
+        候选值只来自两处，不凭空造枚举：
+          1. 代码里的常量（入口、阶段、状态）
+          2. 磁盘上**已经存在**的模板里出现过的取值（工件格式、应用方式等）
+
+        第 2 点是有意为之：这些字符串是自由文本（`artifact_format: ko_or_dtb`），
+        框架不校验取值集合。给它编一个"合法取值表"会让界面撒谎 —— 用户会以为
+        填表外的值会被拒。所以只提供"别人用过的"作为建议，同时允许自己填。
+        """
+        from .executor import ROLLBACK_STAGE_ENTRIES, STAGE_ENTRIES
+        from .rules import (ENGINE_CREATE_REQUIRES, ENGINE_RESULT_STATUSES,
+                            ENGINE_RUN_STATUSES, ENGINE_SUCCESS_REQUIRES,
+                            ENGINE_TASK_TRANSITIONS, ENGINE_TERMINAL,
+                            TYPE_DECLARATION_KEYS, load_rule_template,
+                            load_type_template)
+        from .script_contract import ENTRYPOINTS
+
+        root = self.state.config_root
+        rules = load_rule_template(os.path.join(root, "rules.schema.yaml"))
+
+        # 每个入口的执行阶段与顺序：让用户在勾选时就看见"它排在哪儿"。
+        stage_of = {}
+        for name, stage, order in STAGE_ENTRIES:
+            stage_of[name] = {"stage": stage, "order": order, "flow": "升级"}
+        for name, stage, order in ROLLBACK_STAGE_ENTRIES:
+            stage_of.setdefault(name, {"stage": stage, "order": order,
+                                       "flow": "回退"})
+        stage_of.setdefault("self_accept", {"stage": "accept", "order": 100,
+                                            "flow": "两者"})
+        stage_of.setdefault("precheck", {"stage": "precheck", "order": 10,
+                                         "flow": "两者"})
+        stage_of.setdefault("handle_failure", {"stage": "failure", "order": 90,
+                                               "flow": "失败"})
+        entrypoints = []
+        for e in ENTRYPOINTS:
+            info = stage_of.get(e, {})
+            entrypoints.append({
+                "name": e, "stage": info.get("stage", ""),
+                "order": info.get("order", 0), "flow": info.get("flow", ""),
+                "required": e in (rules.required_script_entrypoints or []),
+            })
+        entrypoints.sort(key=lambda x: (x["order"], x["name"]))
+
+        # 从磁盘现有模板汇总"用过的取值"，作为输入建议（不是白名单）。
+        dtypes = os.path.join(root, "types")
+        seen = {"artifact_format": set(), "hash_algorithm": set(),
+                "apply_mode": set(), "rollback_mode": set(),
+                "probe_type": set(), "verification": set(),
+                "hardware_models": set(), "kernel_versions": set(),
+                "dependency_units": set()}
+        existing = []
+        if os.path.isdir(dtypes):
+            for f in sorted(os.listdir(dtypes)):
+                if not f.endswith(".yaml"):
+                    continue
+                try:
+                    tt = load_type_template(os.path.join(dtypes, f))
+                except Exception:
+                    continue          # 坏文件不该让整页表单起不来
+                existing.append({"type_id": tt.type_id, "name": f})
+                if tt.artifact_format:
+                    seen["artifact_format"].add(tt.artifact_format)
+                if tt.hash_algorithm:
+                    seen["hash_algorithm"].add(tt.hash_algorithm)
+                am = tt.apply_method or {}
+                if am.get("mode"):
+                    seen["apply_mode"].add(am["mode"])
+                rm = tt.rollback_method or {}
+                if rm.get("mode"):
+                    seen["rollback_mode"].add(rm["mode"])
+                probe = tt.self_accept_probe or {}
+                if probe.get("type"):
+                    seen["probe_type"].add(probe["type"])
+                ver = (tt.verification or {}).get("method")
+                if ver:
+                    seen["verification"].add(ver)
+                pre = tt.preconditions or {}
+                for k in ("hardware_models", "kernel_versions", "dependency_units"):
+                    for v in (pre.get(k) or []):
+                        seen[k].add(str(v))
+
+        pick = lambda k: sorted(seen[k])
+        return {
+            "rule_version": rules.rule_version,
+            "rule_versions": sorted({rules.rule_version}),   # 当前只支持单份元规则
+            "entrypoints": entrypoints,
+            "required_entrypoints": list(rules.required_script_entrypoints or []),
+            "states": list((rules.task_state_machine or {}).get("states") or []),
+            "terminal_states": list((rules.task_state_machine or {}).get("terminal") or []),
+            "status_enum": list((rules.script_result_schema or {}).get("status_enum") or []),
+            # 引擎常量：状态迁移表、终态、回传状态、成功条件、视图状态、建单校验。
+            #
+            # 这不是"可配置项"，是实现事实 —— 规则模板只能与之一致（validate_contract
+            # 会逐条比对）。但界面必须把它们**显示出来**：用户改的是"与实现一致的
+            # 规格说明"，看不见规格就没法判断自己改了什么。所以由后端给，前端不抄。
+            "engine": {
+                "transitions": {k: list(v) for k, v in ENGINE_TASK_TRANSITIONS.items()},
+                "terminal": list(ENGINE_TERMINAL),
+                "result_statuses": list(ENGINE_RESULT_STATUSES),
+                "success_requires": list(ENGINE_SUCCESS_REQUIRES),
+                "run_statuses": list(ENGINE_RUN_STATUSES),
+                "create_requires": list(ENGINE_CREATE_REQUIRES),
+            },
+            # 类型模板八项声明的**规范名**：规则模板的勾选项只能从这里来。
+            "declarations": list(TYPE_DECLARATION_KEYS),
+            "existing_types": existing,
+            "suggest": {k: pick(k) for k in seen},
+            # 默认策略范围：取现有类型模板里最宽松的一档，作为新建时的起点。
+            # 不写死数字，否则改了一处类型模板，表单默认值就与真实能力脱节。
+            "strategy_defaults": self._strategy_defaults(dtypes),
+        }
+
+    def _strategy_defaults(self, dtypes: str) -> Dict:
+        """新建类型时的策略范围默认值：从现有模板取中位数区间，取不到才用兜底。"""
+        from .rules import load_type_template
+        rows = []
+        if os.path.isdir(dtypes):
+            for f in sorted(os.listdir(dtypes)):
+                if not f.endswith(".yaml"):
+                    continue
+                try:
+                    tt = load_type_template(os.path.join(dtypes, f))
+                except Exception:
+                    continue
+                rng = tt.allowed_strategy_range or {}
+                if rng:
+                    rows.append(rng)
+        out = {}
+        for key, fallback in (("timeout_sec", {"min": 30, "max": 600, "default": 180}),
+                              ("retry_count", {"min": 0, "max": 2, "default": 1}),
+                              ("concurrency", {"min": 0, "max": 100, "default": 1})):
+            mins = [r[key]["min"] for r in rows if key in r and "min" in r[key]]
+            maxs = [r[key]["max"] for r in rows if key in r and "max" in r[key]]
+            defs = [r[key]["default"] for r in rows if key in r and "default" in r[key]]
+            out[key] = {"min": min(mins) if mins else fallback["min"],
+                        "max": max(maxs) if maxs else fallback["max"],
+                        "default": defs[0] if defs else fallback["default"]}
+        return out
 
     def _get_settings(self, fw: Framework) -> Dict:
         """设置页的数据源：能改的项 + 只能看的部署参数 + 配置文件里的问题。

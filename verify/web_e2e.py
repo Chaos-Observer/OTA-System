@@ -55,6 +55,30 @@ def _pick_port_base(need=4, lo=18300, hi=23000):
     raise RuntimeError("在 %d-%d 之间找不到 %d 个连续空闲端口" % (lo, hi, need))
 
 
+def _free_port(tries=200):
+    """取一个大概率能用的本地端口，**刻意避开系统临时端口池**。
+
+    原来各处都写 `sock.bind(("127.0.0.1", 0)); port = sock.getsockname()[1];
+    sock.close()`。这个写法有个真实的竞态：`bind(0)` 让**内核**在临时端口池
+    （Windows 是 49152–65535）里挑一个，close 之后那个端口立刻回到池子里；从
+    close 到子进程真正 bind 之间的几百毫秒里，任何一条出站连接都可能被内核分到
+    同一个端口，子进程于是 bind 失败。
+
+    实测踩到过：全量连跑时报「端口 54598 已被占用，无法启动 paritystate」，
+    而单跑永远绿 —— 因为单跑时机器上没有别的东西在发起连接。
+
+    所以改成在 24000–32000 之间主动挑：这一段在系统临时端口池之外，内核不会
+    把它发给普通连接。挑不到也不静默降级（降级到一个可能冲突的端口，失败会以
+    "服务起不来"的形式出现在几百行之后）。
+    """
+    import random
+    for _ in range(tries):
+        pt = random.randint(24000, 32000)
+        if _port_free(pt):
+            return pt
+    raise RuntimeError("在 24000-32000 之间找不到空闲端口")
+
+
 PORT = _pick_port_base()
 PASS = FAIL = 0
 
@@ -518,12 +542,7 @@ def s14():
     import base64
     import io as _io
     import zipfile as _zip
-    import socket
-
-    s = socket.socket()
-    s.bind(("127.0.0.1", 0))
-    port = s.getsockname()[1]
-    s.close()
+    port = _free_port()
     cfg = os.path.join(WORK, "cfg")
     shutil.rmtree(cfg, ignore_errors=True)
     shutil.copytree(os.path.join(ROOT, "config"), cfg)
@@ -696,13 +715,9 @@ def s14():
 
 def s15():
     banner("S15", "审计分段轮转：跨段接链、全链校验、视图范围")
-    import socket
     from ota.auditor import AuditLog as _Audit, list_segments, segment_path
 
-    s = socket.socket()
-    s.bind(("127.0.0.1", 0))
-    port = s.getsockname()[1]
-    s.close()
+    port = _free_port()
     d = os.path.join(WORK, "rotstate")
     shutil.rmtree(d, ignore_errors=True)
     os.makedirs(d)
@@ -834,13 +849,7 @@ def s15():
 
 def s16():
     banner("S16", "Web 功能对齐：脚本校验 / 接入自检 / 审计手工封存")
-    import socket
-
-    s = socket.socket()
-    s.bind(("127.0.0.1", 0))
-    port = s.getsockname()[1]
-    s.close()
-
+    port = _free_port()
     # 配置目录用副本：要在里面造一个"半成品脚本集"，不能写进仓库自带的 config/
     cfg = os.path.join(WORK, "parity_cfg")
     shutil.rmtree(cfg, ignore_errors=True)
@@ -945,7 +954,6 @@ def s16():
 
 def s17():
     banner("S17", "图形界面增删改查：实例与脚本集")
-    import socket
     import shutil as _sh
 
     # 配置目录必须是副本：这一节要真建、真删配置文件，不能动仓库自带的 config/
@@ -953,10 +961,7 @@ def s17():
     _sh.rmtree(cfg, ignore_errors=True)
     _sh.copytree(os.path.join(ROOT, "config"), cfg)
 
-    s = socket.socket()
-    s.bind(("127.0.0.1", 0))
-    port = s.getsockname()[1]
-    s.close()
+    port = _free_port()
     proc = start(port, writable=True, name="crud", config_root=cfg)
     try:
         base = {"instance_id": "inst-crud", "device_type": "robot-mcu-v2",
@@ -1061,7 +1066,6 @@ def s17():
 
 def s18():
     banner("S18", "图形界面做设置：运行参数、只读解锁、版本档删除")
-    import socket
     import shutil as _sh
 
     # 设置要写到 config/settings.yaml，必须是副本（同 S17 的理由）
@@ -1069,10 +1073,7 @@ def s18():
     _sh.rmtree(cfg, ignore_errors=True)
     _sh.copytree(os.path.join(ROOT, "config"), cfg)
 
-    s = socket.socket()
-    s.bind(("127.0.0.1", 0))
-    port = s.getsockname()[1]
-    s.close()
+    port = _free_port()
     # 故意不加 --writable：这一节要从"只读启动"开始，验证界面上能不能自己解锁
     proc = start(port, writable=False, name="settings", config_root=cfg)
     setfile = os.path.join(cfg, "settings.yaml")
@@ -1187,12 +1188,251 @@ def s18():
         stop(proc)
 
 
+def s19():
+    banner("S19", "在界面上创建类型模板 / 元规则模板 / 选脚本导入")
+
+    # 表单会写 config/（模板与脚本集），必须是副本：仓库自带 config/ 不能被
+    # 验证过程改写，否则下一次提交会带上验证产生的 demo 类型。
+    cfg = os.path.join(WORK, "tpl_cfg")
+    shutil.rmtree(cfg, ignore_errors=True)
+    shutil.copytree(os.path.join(ROOT, "config"), cfg)
+
+    port = _free_port()
+    proc = start(port, writable=True, name="tpl", config_root=cfg)
+    try:
+        from ota.rules import (ENGINE_CREATE_REQUIRES, ENGINE_RESULT_STATUSES,
+                               ENGINE_RUN_STATUSES, ENGINE_SUCCESS_REQUIRES,
+                               ENGINE_TASK_TRANSITIONS, ENGINE_TERMINAL,
+                               load_rule_template, load_type_template,
+                               validate_contract, validate_type_template)
+        from ota.script_contract import ENTRYPOINTS
+        import yaml
+
+        # ---- 1. 表单选项：必须由后端给，且与代码常量一致 ----
+        code, body, _ = req("/api/config/template-schema", port=port)
+        d = body.get("data") or {}
+        check(code == 200, "模板选项接口可用", (body.get("error") or "")[:60])
+        got = [e["name"] for e in (d.get("entrypoints") or [])]
+        check(sorted(got) == sorted(ENTRYPOINTS),
+              "七个入口来自 script_contract，不是界面写死",
+              "%d 个：%s" % (len(got), got))
+        orders = [e["order"] for e in (d.get("entrypoints") or [])]
+        check(orders == sorted(orders), "入口按执行顺序排列", orders)
+        check(all(e.get("stage") for e in (d.get("entrypoints") or [])),
+              "每个入口带执行阶段", [(e["name"], e["stage"]) for e in d["entrypoints"]])
+        req_ent = [e["name"] for e in (d.get("entrypoints") or []) if e.get("required")]
+        check(req_ent == ["precheck"], "必需入口标注来自元规则模板", req_ent)
+        eng = d.get("engine") or {}
+        check(sorted((eng.get("transitions") or {}).keys()) ==
+              sorted(ENGINE_TASK_TRANSITIONS.keys()), "状态迁移表与引擎一致",
+              sorted((eng.get("transitions") or {}).keys()))
+        check(eng.get("terminal") == ENGINE_TERMINAL, "终态来自引擎", eng.get("terminal"))
+        check(eng.get("result_statuses") == ENGINE_RESULT_STATUSES,
+              "回传状态枚举来自引擎", eng.get("result_statuses"))
+        check(eng.get("success_requires") == ENGINE_SUCCESS_REQUIRES,
+              "成功条件来自引擎", eng.get("success_requires"))
+        check(eng.get("run_statuses") == ENGINE_RUN_STATUSES,
+              "视图状态来自引擎", eng.get("run_statuses"))
+        check(eng.get("create_requires") == ENGINE_CREATE_REQUIRES,
+              "建单前置校验来自引擎", eng.get("create_requires"))
+        check(d.get("declarations") == [
+            "artifact_format", "hash_algorithm", "preconditions", "apply_method",
+            "rollback_method", "self_accept_probe", "allowed_strategy_range",
+            "script_entrypoints"], "八项类型声明规范名", d.get("declarations"))
+        check("suggest" in d and "hardware_models" in d["suggest"],
+              "给出建议取值（不是白名单）", sorted(d.get("suggest") or {}))
+        check("timeout_sec" in (d.get("strategy_defaults") or {}),
+              "策略范围默认值来自现有模板", d.get("strategy_defaults"))
+
+        # ---- 2. 表单建类型模板 ----
+        tf = {
+            "type_id": "e2e_sensor", "based_on_rule_version": "1.0.0",
+            "artifact_format": "signed_bin", "hash_algorithm": "sha256",
+            "verification": "hash",
+            "hardware_models": ["robot-mcu-v3", "e2e-board"],
+            "kernel_versions": ["6.1"], "dependency_units": ["kernel"],
+            "min_current_version": "1.0.0", "monotonic_version_required": True,
+            "apply_mode": "apply_signed_bin", "apply_atomic": False,
+            "rollback_mode": "restore_previous_bin", "rollback_guarantee": "best_effort",
+            "probe_type": "device_probe_and_dmesg", "probe_timeout_sec": "90",
+            "script_entrypoints": list(ENTRYPOINTS),
+            "range_timeout_sec_min": "30", "range_timeout_sec_max": "600",
+            "range_timeout_sec_default": "180",
+            "range_retry_count_min": "0", "range_retry_count_max": "2",
+            "range_retry_count_default": "1",
+            "range_concurrency_min": "0", "range_concurrency_max": "100",
+            "range_concurrency_default": "1",
+        }
+        code, body, _ = req("/api/config/template", "POST",
+                            {"kind": "type", "name": "e2e_sensor", "fields": tf,
+                             "operator": "e2e"}, port=port)
+        r = body.get("data") or {}
+        check(code == 200 and r.get("created") is True,
+              "表单建出类型模板", (body.get("error") or "")[:80] or r.get("path"))
+        tpath = os.path.join(cfg, "types", "e2e_sensor.yaml")
+        check(os.path.isfile(tpath), "落盘在 types/e2e_sensor.yaml", tpath)
+        tt = load_type_template(tpath)
+        rules = load_rule_template(os.path.join(cfg, "rules.schema.yaml"))
+        check(validate_type_template(tt, rules) == [],
+              "生成的模板能通过类型校验", validate_type_template(tt, rules))
+        check(tt.preconditions.get("hardware_models") == ["robot-mcu-v3", "e2e-board"],
+              "前置条件按勾选+追加合并", tt.preconditions.get("hardware_models"))
+        check(tt.allowed_strategy_range["timeout_sec"] ==
+              {"min": 30, "max": 600, "default": 180},
+              "策略范围三列都落盘", tt.allowed_strategy_range.get("timeout_sec"))
+        with io.open(tpath, encoding="utf-8") as f:
+            head = f.readline()
+        check("界面表单" in head, "文件头写明来源（手改时能看到）", head.strip())
+
+        # ---- 3. 表单校验：错误必须指回字段 ----
+        for bad, why, token in (
+            (dict(tf, type_id="E2E-BAD"), "类型 ID 大写被拒", "小写字母"),
+            (dict(tf, range_timeout_sec_min="900"), "最小>最大被拒", "不能大于最大值"),
+            (dict(tf, range_retry_count_default="9"), "默认值越界被拒", "必须落在"),
+            # 只勾 apply_update：缺的是强制项 precheck。注意不能只用 ["precheck"] ——
+            # 它恰好满足强制要求，那种提交是合法的（这条断言原先就写错了）。
+            (dict(tf, script_entrypoints=["apply_update"]), "缺强制入口被拒", "precheck"),
+            (dict(tf, artifact_format=""), "缺必需声明被拒", "artifact_format"),
+        ):
+            code, body, _ = req("/api/config/template", "POST",
+                                {"kind": "type", "name": bad["type_id"],
+                                 "fields": bad, "operator": "e2e"}, port=port)
+            err = body.get("error") or ""
+            check(code == 400 and token in err, why, err[:90])
+        check(not os.path.isfile(os.path.join(cfg, "types", "E2E-BAD.yaml")),
+              "被拒的提交没有留下文件", "")
+
+        # ---- 4. 表单改规则模板：没在表单上的契约必须原样保留 ----
+        with io.open(os.path.join(cfg, "rules.schema.yaml"), encoding="utf-8") as f:
+            before = yaml.safe_load(f)
+        rf = {
+            "rule_version": "1.0.0", "close_when": "all_tasks_terminal",
+            "on_success_close": "advance_target_pointer",
+            "required_script_entrypoints": ["precheck"],
+            "type_required_script_entrypoints": ["precheck"],
+            "required_declarations": list(before["type_template_schema"]
+                                          ["required_declarations"]),
+            "instance_required_fields": list(before["instance_schema"]["required_fields"]),
+            "result_required_fields": list(before["script_result_schema"]["required_fields"]),
+            "states": list(before["task_state_machine"]["states"]),
+            "terminal": list(before["task_state_machine"]["terminal"]),
+            "status_enum": list(before["script_result_schema"]["status_enum"]),
+            "success_requires": list(before["script_result_schema"]["success_requires"]),
+            "view_status": list(before["run_lifecycle"]["view_status"]),
+            "create_requires": list(before["run_lifecycle"]["create_requires"]),
+            "timestamp_monotonic": True,
+        }
+        code, body, _ = req("/api/config/template", "POST",
+                            {"kind": "rules", "name": "rules", "fields": rf,
+                             "operator": "e2e"}, port=port)
+        check(code == 200, "表单保存元规则模板", (body.get("error") or "")[:80])
+        with io.open(os.path.join(cfg, "rules.schema.yaml"), encoding="utf-8") as f:
+            after = yaml.safe_load(f)
+        check(after["task_state_machine"].get("transitions") ==
+              before["task_state_machine"].get("transitions"),
+              "表单没有的状态迁移表原样保留（不是被清空）",
+              len(after["task_state_machine"].get("transitions") or {}))
+        for key in ("audit_event_schema", "manifest_semantics"):
+            check(after.get(key) == before.get(key),
+                  "%s 原样保留" % key, sorted((after.get(key) or {}).keys()))
+        check(load_rule_template(os.path.join(cfg, "rules.schema.yaml")) is not None,
+              "保存后仍能被加载器解析", "")
+        check(validate_contract(load_rule_template(
+            os.path.join(cfg, "rules.schema.yaml"))) == [],
+              "保存后契约校验仍通过", "")
+
+        # ---- 5. 顶层与类型级强制入口是两个独立声明 ----
+        rf2 = dict(rf, type_required_script_entrypoints=["precheck", "apply_update"])
+        code, body, _ = req("/api/config/template", "POST",
+                            {"kind": "rules", "name": "rules", "fields": rf2,
+                             "operator": "e2e"}, port=port)
+        with io.open(os.path.join(cfg, "rules.schema.yaml"), encoding="utf-8") as f:
+            got = yaml.safe_load(f)
+        check(code == 200 and got["required_script_entrypoints"] == ["precheck"] and
+              got["type_template_schema"]["required_script_entrypoints"] ==
+              ["precheck", "apply_update"],
+              "两个入口清单互不覆盖（曾经被同一个表单键绑在一起）",
+              (got["required_script_entrypoints"],
+               got["type_template_schema"]["required_script_entrypoints"]))
+        # 还原，避免影响后面的脚本集导入断言
+        req("/api/config/template", "POST",
+            {"kind": "rules", "name": "rules", "fields": rf, "operator": "e2e"},
+            port=port)
+
+        # ---- 6. 选脚本导入：precheck.py 必须被规范成 precheck ----
+        import hashlib
+        files = [{"name": e + ".py",
+                  "content": "import json,sys\nprint(json.dumps({}))\n"}
+                 for e in ENTRYPOINTS]
+        files.append({"name": "_helper.py", "content": "VALUE = 1\n"})
+        # script.yaml 的四个字段是硬要求（write_script_file 逐项校验），缺一个
+        # 就进 rejected —— 顺便验证"被拒原因要如实回给界面"。
+        files.append({"name": "script.yaml",
+                      "content": "script_set_id: e2e-set\nscript_version: 1.0.0\n"
+                                 "script_hash: \"sha256:\"\nfiles: []\n"})
+        files.append({"name": "README.md", "content": "# 会被拒\n"})
+        code, body, _ = req("/api/scripts/import-files", "POST",
+                            {"set_id": "e2e-set", "version": "1.0.0",
+                             "files": files, "operator": "e2e"}, port=port)
+        r = body.get("data") or {}
+        check(code == 200, "多选文件导入成功", (body.get("error") or "")[:80])
+        check(r.get("missing") == [], "导入后七入口齐全", r.get("missing"))
+        check(r.get("errors") == [], "整目录契约校验通过", r.get("errors"))
+        check(len(r.get("renamed") or []) == len(ENTRYPOINTS),
+              "入口名全部规范化（precheck.py → precheck）",
+              len(r.get("renamed") or []))
+        sdir = os.path.join(cfg, "scripts", "e2e-set", "1.0.0")
+        check(os.path.isfile(os.path.join(sdir, "precheck")),
+              "落盘文件名无扩展名", os.listdir(sdir)[:4])
+        with io.open(os.path.join(sdir, "precheck"), encoding="utf-8") as f:
+            first = f.readline()
+        check(first.startswith("#!"), "补上了 shebang（Windows 靠它判断启动方式）",
+              first.strip())
+        check(os.path.isfile(os.path.join(sdir, "_helper.py")),
+              "辅助模块照样放行（管理脚本不能只管一半）", "")
+        check("README.md" in (r.get("skipped") or []),
+              "非脚本文件被跳过并点名", r.get("skipped"))
+
+        # ---- 7. 覆盖保护 ----
+        code, body, _ = req("/api/scripts/import-files", "POST",
+                            {"set_id": "e2e-set", "version": "1.0.0",
+                             "files": [{"name": "precheck.py", "content": "x=1\n"}],
+                             "operator": "e2e"}, port=port)
+        check(code in (400, 409) and "已存在" in (body.get("error") or ""),
+              "同名文件默认不覆盖（要求显式 overwrite）",
+              (body.get("error") or "")[:80])
+
+        # ---- 8. 路径穿越被拒 ----
+        # 必须搭一个合法文件：只给穿越文件时，整批会先因"没有可识别的文件"
+        # 被拒，测到的就不是穿越判定了。
+        code, body, _ = req("/api/scripts/import-files", "POST",
+                            {"set_id": "e2e-set", "version": "1.0.0",
+                             "files": [{"name": "../../etc/precheck.py", "content": "x"},
+                                       {"name": "simulation.yaml",
+                                        "content": "fail_at: \"\"\n"}],
+                             "overwrite": True, "operator": "e2e"},
+                            port=port)
+        r2 = body.get("data") or {}
+        check(code == 200 and "../../etc/precheck.py" in (r2.get("skipped") or []),
+              "带 .. 的文件名整条拒绝", r2.get("skipped"))
+
+        # ---- 9. 审计留痕 ----
+        ev = req("/api/audit?last=80", port=port)[1]["data"]["events"]
+        types = [e["event_type"] for e in ev]
+        check("config_template_saved" in types, "表单保存留审计",
+              [t for t in types if "config" in t][:3])
+        check("script_set_imported" in types, "脚本导入留审计",
+              [t for t in types if "script" in t][:3])
+    finally:
+        stop(proc)
+
+
 def main():
     shutil.rmtree(WORK, ignore_errors=True)
     p = start(PORT, writable=True)
     try:
         for f in (s1, s2, s3, s4, s5, s6, s7, s8, s9, s10, s11, s12,
-                  s13, s14, s15, s16, s17, s18):
+                  s13, s14, s15, s16, s17, s18, s19):
             f()
     finally:
         stop(p)

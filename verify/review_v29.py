@@ -56,13 +56,28 @@ def check(cond, desc, evidence):
 
 
 def free_port():
-    """取一个当前空闲的本地端口（避免 CI 上固定端口冲突）。"""
-    s = socket.socket()
-    try:
-        s.bind(("127.0.0.1", 0))
-        return s.getsockname()[1]
-    finally:
-        s.close()
+    """取一个当前空闲的本地端口，**避开系统临时端口池**。
+
+    原来用 `bind(("127.0.0.1", 0))`：内核在池里挑一个，close 之后立刻回池，
+    从 close 到子进程真正 bind 之间任何一条出站连接都可能被分到同一个端口。
+    实测在 web_e2e 上踩过「端口 54598 已被占用」，而单跑永远绿。
+    """
+    # 不用 `bind(("127.0.0.1", 0))`：那让内核在临时端口池（Windows 是 49152–65535）
+    # 里挑一个，close 之后端口立刻回池 —— 从 close 到子进程真正 bind 之间，任何一条
+    # 出站连接都可能被分到同一个端口。实测踩过「端口 54598 已被占用」而单跑永远绿。
+    # 24000–32000 在池外。
+    import random
+    for _ in range(200):
+        port = random.randint(24000, 32000)
+        s = socket.socket()
+        try:
+            s.bind(("127.0.0.1", port))
+            return port
+        except OSError:
+            continue
+        finally:
+            s.close()
+    raise RuntimeError("在 24000-32000 之间找不到空闲端口")
 
 
 def banner(sid, title):

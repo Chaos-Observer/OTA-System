@@ -111,6 +111,15 @@ def load_archive(path: str) -> VersionArchive:
     )
 
 
+# 类型模板的八项声明。元规则模板里的 required_declarations 只能从这八项里选，
+# 界面上的勾选框也必须来自这里 —— 写在界面里就是第二个真相源。
+TYPE_DECLARATION_KEYS = [
+    "artifact_format", "hash_algorithm", "preconditions", "apply_method",
+    "rollback_method", "self_accept_probe", "allowed_strategy_range",
+    "script_entrypoints",
+]
+
+
 def validate_type_template(tt: TypeTemplate, rules: RuleTemplate) -> List[str]:
     """元规则模板校验类型模板。返回错误列表。"""
     errors: List[str] = []
@@ -234,6 +243,10 @@ ENGINE_TERMINAL = ["SUCCESS", "WAIT_CONFIRM", "REJECTED", "CANCELLED"]
 ENGINE_RESULT_STATUSES = ["RUNNING", "SUCCESS", "FAILED", "RETRYING"]
 ENGINE_SUCCESS_REQUIRES = ["self_accept_passed", "current_version_equals_target"]
 ENGINE_RUN_STATUSES = ["RUNNING", "SUCCESS", "DEGRADED", "ABORTED"]
+# 建单前置校验的实际实现（_create_run_in_tx 里逐条硬编码）。规则模板声明它，
+# 是为了让"我到底校验了哪几道门"成为可读、可校验的规格，而不是只存在于代码里。
+ENGINE_CREATE_REQUIRES = ["archive_published", "hash_matches_archive",
+                          "downgrade_allowed_or_rollback", "devices_not_in_open_run"]
 
 
 def validate_contract(rules: RuleTemplate) -> List[str]:
@@ -273,4 +286,30 @@ def validate_contract(rules: RuleTemplate) -> List[str]:
         views = lifecycle.get("view_status", [])
         if sorted(views) != sorted(ENGINE_RUN_STATUSES):
             errors.append("切换单视图状态声明与引擎不一致")
+        # create_requires 曾经是"声明了但没人读"：四项建单校验硬编码在引擎里，
+        # 规则文件写什么都一样。这类字段比没有更糟 —— 运维改完以为改了行为。
+        # 现在它是**断言**：声明必须与实现一致，漂移就在这里报出来。
+        got = lifecycle.get("create_requires", [])
+        if got and sorted(got) != sorted(ENGINE_CREATE_REQUIRES):
+            errors.append("建单前置校验声明与引擎不一致: 声明=%s 引擎=%s"
+                          % (sorted(got), sorted(ENGINE_CREATE_REQUIRES)))
+
+    # 声明的名字必须真的存在。否则拼错的项在 validate_type_template 里
+    # 走 `if key in fields` 分支被静默跳过 —— 用户以为加了一道要求，实际没有。
+    declared = list((rules.type_template_schema or {}).get("required_declarations") or [])
+    unknown = [k for k in declared if k not in TYPE_DECLARATION_KEYS]
+    if unknown:
+        errors.append("未知的类型声明项（拼写错误？）: " + "、".join(unknown))
+
+    # 入口名同样必须是框架真有的七个之一，否则类型模板永远无法满足它。
+    from .script_contract import ENTRYPOINTS
+    for label, ents in (("required_script_entrypoints",
+                         rules.required_script_entrypoints or []),
+                        ("type_template_schema.required_script_entrypoints",
+                         (rules.type_template_schema or {}).get(
+                             "required_script_entrypoints") or [])):
+        bad = [e for e in ents if e not in ENTRYPOINTS]
+        if bad:
+            errors.append("%s 含未知入口: %s（框架只有 %s）"
+                          % (label, "、".join(bad), "、".join(ENTRYPOINTS)))
     return errors

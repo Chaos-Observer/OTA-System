@@ -419,7 +419,10 @@ td .sub { color: var(--text-3); font-size: 11px; }
 .field .hint { font-size: 10.5px; color: var(--text-3); margin-top: 4px; }
 .form-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 0 14px; }
 .form-grid .full { grid-column: 1 / -1; }
-.check { display: flex; align-items: center; gap: 7px; font-size: 12px; color: var(--text-2); }
+.check, .field label.check {
+  display: flex; align-items: center; gap: 7px; font-size: 12px;
+  color: var(--text-2); margin-bottom: 0;
+}
 .check input { accent-color: var(--accent); }
 
 /* ---------- Toast ---------- */
@@ -577,3 +580,73 @@ button.link:hover { text-decoration-style: solid; }
 .help-term p { margin: 2px 0; font-size: 12px; line-height: 1.6; color: var(--text-2); }
 .help-term p.muted { color: var(--text-3); }
 .help-term p.faint { font-size: 11.5px; }
+
+/* ---------- 模板表单（v2.12.8） ---------- */
+/* 表单用"分段"而不是一长列：类型模板有 5 组声明，混在一起用户找不到
+   自己要改的那一项。段标题同时承担说明职责（这一段改错会怎样）。 */
+.form-sec { margin: 18px 0 10px; }
+.form-sec:first-child { margin-top: 0; }
+.form-sec h3 {
+  font-size: 12px; font-weight: 600; color: var(--text-2);
+  margin: 0 0 3px; display: flex; align-items: center; gap: 8px;
+}
+.form-sec h3::after { content: ""; flex: 1; height: 1px; background: var(--border); }
+.form-sec p { font-size: 10.5px; color: var(--text-3); margin: 0 0 10px; line-height: 1.55; }
+.form-sec p b { color: var(--warn); font-weight: 600; }
+
+/* 可点选项组：写 yaml 的八项声明、七个脚本入口都要能一眼看全并点选 */
+.pick { display: flex; flex-wrap: wrap; gap: 7px; }
+/* 选择器必须带 `.field label` 前缀：`.field label` 特异性是 (0,1,1)，比单独的
+   `.pick-item`(0,1,0) 高，会把这里的 display:flex 覆盖成 block —— 实测表现是
+   勾选框占一行、文字掉到第二行，且文字颜色被换成 .field label 的 --text-3。
+   这是"给控件加样式"时最容易漏的一层：所有控件都在 .field 里，而 .field label
+   的规则是为了普通标签写的。 */
+.pick-item, .field label.pick-item {
+  display: flex; align-items: flex-start; gap: 7px;
+  padding: 6px 10px; border: 1px solid var(--border); border-radius: var(--r-sm);
+  background: var(--panel-2); cursor: pointer; font-size: 12px;
+  color: var(--text-2); margin-bottom: 0; line-height: 1.35;
+  transition: border-color .12s, background .12s;
+  max-width: 100%;
+}
+.pick-item:hover { border-color: var(--border-strong); }
+.pick-item input {
+  accent-color: var(--accent); margin: 1px 0 0; flex: none;
+  width: 14px; height: 14px; cursor: pointer;
+}
+.pick-item:has(input:checked) { border-color: var(--accent); background: var(--accent-soft); color: var(--text); }
+.pick-item:has(input:disabled) { opacity: .55; cursor: not-allowed; }
+.pick-main { display: flex; flex-direction: column; gap: 2px; min-width: 0; flex: 1 1 auto; }
+.pick-main em {
+  font-style: normal; font-size: 10px; color: var(--text-3);
+  font-family: var(--mono); white-space: nowrap;
+  overflow: hidden; text-overflow: ellipsis; max-width: 260px;
+}
+/* 只读契约块：引擎实现事实，能看不能改 */
+.locked-box {
+  border: 1px dashed var(--border-strong); border-radius: var(--r-sm);
+  padding: 9px 11px; background: var(--panel-2); font-size: 11.5px;
+  color: var(--text-2); line-height: 1.7;
+}
+.locked-box .mono { color: var(--text); }
+.locked-box .tag-ok { color: var(--ok); font-size: 10.5px; margin-left: 6px; }
+.locked-box .tag-bad { color: var(--danger); font-size: 10.5px; margin-left: 6px; }
+/* 三列数字（min/max/default） */
+.rng { display: grid; grid-template-columns: 1fr 1fr 1fr; gap: 0 8px; }
+.rng .field { margin-bottom: 8px; }
+/* 导入文件预览表：每行显示"原文件名 → 落盘名 + 判定" */
+.imp-table { width: 100%; font-size: 11.5px; }
+.imp-table td { padding: 4px 6px; }
+.imp-name { font-family: var(--mono); color: var(--text); }
+.imp-arrow { color: var(--text-3); padding: 0 4px; }
+
+/* 建议值 chip：自由文本字段旁边把"别人用过的值"摊出来。
+   datalist 的候选在点开输入框之前完全不可见，新建表单整排空白框看起来像没做完。 */
+.sug { display: flex; flex-wrap: wrap; gap: 5px; margin-top: 6px; }
+.sug-chip {
+  font: inherit; font-size: 10.5px; font-family: var(--mono);
+  padding: 3px 8px; border-radius: 999px; cursor: pointer;
+  border: 1px solid var(--border); background: var(--panel-2);
+  color: var(--text-2); transition: border-color .12s, color .12s;
+}
+.sug-chip:hover { border-color: var(--accent); color: var(--accent); }

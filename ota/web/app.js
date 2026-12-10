@@ -58,6 +58,9 @@ var EVENT_LABEL = {
   config_file_saved: "配置文件保存", config_file_deleted: "配置文件删除",
   script_file_saved: "脚本文件保存", script_set_created: "脚本集创建",
   script_set_imported: "脚本集导入", script_set_deleted: "脚本集删除",
+  // 表单保存模板（v2.12.8）：与"手改 YAML"区分开，否则审计里分不清
+  // 这次改动是界面表单还是有人直接编辑了文件。
+  config_template_saved: "模板表单保存",
     archive_deleted: "版本档删除",
     settings_updated: "设置变更",
   // v2.12 新增的事件：漏翻译会让审计列表直接显示英文原名。
@@ -430,8 +433,11 @@ async function refresh(opts) {
     ];
     // 配置类数据与 loadConfig 必须取同一组接口：15 秒自动刷新时若少取
     // config/list 与 scripts，配置页会在下一次刷新后突然变成"没有文件"。
+    // 末尾加上 template-schema：类型卡片要显示"勾了几个入口 / 共几个"，
+    // 总数必须来自后端契约，不能在界面里写死 7。
     var cfgJobs = (S.view === "config" || !S.plan) ? [api("config/plan"), api("config/list"),
-      api("config/rules"), api("config/types"), api("config/manifests"), api("scripts")] : [];
+      api("config/rules"), api("config/types"), api("config/manifests"), api("scripts"),
+      api("config/template-schema")] : [];
     // 迁移包页要列出已有的包：让用户手打文件名是这一页最不友好的地方，
     // 而后端本来就有 bundle/list。只在迁移包页取，别的页面不多付一次请求。
     var bJobs = S.view === "bundle" ? [api("bundle/list")] : [];
@@ -442,6 +448,7 @@ async function refresh(opts) {
     if (cfgJobs.length) {
       S.plan = res[9]; S.cfgFiles = res[10]; S.rules = res[11];
       S.types = res[12]; S.manifests = res[13]; S.scripts = res[14];
+      S.schema = res[15];
     }
     if (bJobs.length) S.bundles = res[9 + cfgJobs.length] || [];
     syncChrome();
@@ -1849,9 +1856,11 @@ async function loadConfig(force) {
   if (S.plan && !force) { renderConfig(); return; }
   try {
     var res = await Promise.all([api("config/plan"), api("config/list"), api("config/rules"),
-      api("config/types"), api("config/manifests"), api("scripts")]);
+      api("config/types"), api("config/manifests"), api("scripts"),
+      api("config/template-schema")]);
     S.plan = res[0]; S.cfgFiles = res[1]; S.rules = res[2];
     S.types = res[3]; S.manifests = res[4]; S.scripts = res[5];
+    S.schema = res[6];
     renderConfig();
   } catch (e) { toast("err", "配置加载失败", e.message); }
 }
@@ -1915,34 +1924,67 @@ function cfgFilesCard() {
 function rulesCard() {
   var rules = S.rules || {};
   var sm = (rules.task_state_machine || {}).states || [];
+  var term = (rules.task_state_machine || {}).terminal || [];
   var se = (rules.script_result_schema || {}).status_enum || [];
+  var lc = rules.run_lifecycle || {};
+  var tts = rules.type_template_schema || {};
+  // 契约项逐条列出，而不是只报"通过"：现场最常问的是「到底校验了哪几道门」。
+  // 建单前置校验以前是"声明了没人读"，现在 validate_contract 会逐条比对。
   return '<div class="card"><div class="card-head"><h2>元规则模板</h2><span class="sub">规则版本 ' +
-    esc(rules.rule_version || "—") + '</span><div class="card-actions">' +
+    esc(rules.rule_version || "—") + ' · 单份（框架只加载 rules.schema.yaml）</span>' +
+    '<div class="card-actions">' +
+    '<button class="btn btn-sm btn-primary" data-action="rule-form"' +
+    (writable() ? "" : " disabled") + ">表单编辑</button>" +
     '<button class="btn btn-sm" data-action="edit-config" data-kind="rules" data-name="rules"' +
-    (writable() ? "" : " disabled") + ">编辑规则</button></div></div>" +
+    (writable() ? "" : " disabled") + ">手改 YAML</button></div></div>" +
     '<div class="card-body"><dl class="kv-grid">' +
     "<dt>规则版本</dt><dd>" + esc(rules.rule_version || "—") + "</dd>" +
     "<dt>强制脚本入口</dt><dd>" + esc((rules.required_script_entrypoints || []).join(", ") || "—") + "</dd>" +
+    "<dt>类型必须声明</dt><dd>" + esc((tts.required_declarations || []).join(", ") || "—") + "</dd>" +
     "<dt>任务状态机</dt><dd>" + esc(sm.join(" → ") || "—") + "</dd>" +
+    "<dt>终态</dt><dd>" + esc(term.join(", ") || "—") + "</dd>" +
     "<dt>回传状态枚举</dt><dd>" + esc(se.join(", ") || "—") + "</dd>" +
-    "<dt>失败重试限制</dt><dd>" + esc(rules.max_retry == null ? "策略字段" : rules.max_retry) + "</dd>" +
+    "<dt>建单前置校验</dt><dd>" + esc((lc.create_requires || []).join(", ") || "—") + "</dd>" +
     "</dl></div></div>";
 }
 
 function typesCard() {
   var h = '<div class="card"><div class="card-head"><h2>类型模板</h2><span class="sub">' +
-    S.types.length + ' 类设备</span></div><div class="card-body tight"><div class="table-wrap"><table>' +
-    '<thead><tr><th>类型</th><th>工件格式</th><th>哈希算法</th><th>验签</th><th>脚本入口</th>' +
-    '<th>允许型号</th><th class="num">操作</th></tr></thead><tbody>';
-  S.types.forEach(function (t) {
-    var pre = (t.preconditions || {}).hardware_models || [];
-    h += "<tr><td><strong>" + esc(t.type_id) + "</strong></td><td>" + esc(t.artifact_format || "—") + "</td>" +
-      "<td>" + esc(t.hash_algorithm || "—") + "</td><td>" + esc((t.verification || {}).method || "hash") + "</td>" +
-      "<td>" + (t.script_entrypoints || []).length + " 个</td><td>" + esc(pre.join(", ") || "—") + "</td>" +
-      '<td class="num"><button class="btn btn-sm" data-action="edit-config" data-kind="type" data-name="' +
-      esc(t.type_id) + '">编辑</button></td></tr>';
-  });
-  return h + "</tbody></table></div></div></div>";
+    (S.types || []).length + " 类设备 · 每种类型的工件格式、前置条件与脚本链路" +
+    '</span><div class="card-actions">' +
+    '<button class="btn btn-sm btn-primary" data-action="type-form"' +
+    (writable() ? "" : " disabled") + ">" + icon("plus") + "新建类型</button></div></div>" +
+    '<div class="card-body tight">';
+  if (!(S.types || []).length) {
+    h += '<p class="faint" style="padding:12px">还没有类型模板。新建一种类型，' +
+      "先描述它的工件格式、应用/回退方式与脚本入口，再据此建实例。</p>";
+  } else {
+    h += '<div class="table-wrap"><table>' +
+      '<thead><tr><th>类型</th><th>工件格式</th><th>应用 / 回退</th><th>自验收</th>' +
+      '<th>脚本入口</th><th>允许型号</th><th class="num">操作</th></tr></thead><tbody>';
+    S.types.forEach(function (t) {
+      var pre = t.preconditions || {};
+      var am = (t.apply_method || {}).mode || "—";
+      var rm = (t.rollback_method || {}).mode || "—";
+      var probe = (t.self_accept_probe || {}).type || "—";
+      h += "<tr><td><strong>" + esc(t.type_id) + "</strong>" +
+        (pre.min_current_version ? '<div class="sub">≥ ' + esc(pre.min_current_version) + "</div>" : "") +
+        "</td><td>" + esc(t.artifact_format || "—") +
+        '<div class="sub">' + esc(t.hash_algorithm || "—") + " / " +
+        esc((t.verification || {}).method || "hash") + "</div></td>" +
+        '<td class="sub">' + esc(am) + "<br>" + esc(rm) + "</td>" +
+        '<td class="sub">' + esc(probe) + "</td>" +
+        '<td class="num">' + (t.script_entrypoints || []).length + " / " +
+        ((S.schema || {}).entrypoints || []).length + "</td>" +
+        '<td class="sub">' + esc((pre.hardware_models || []).join(", ") || "不限") + "</td>" +
+        '<td class="num nowrap">' +
+        '<button class="btn btn-sm" data-action="type-form" data-name="' + esc(t.type_id) + '">表单</button> ' +
+        '<button class="btn btn-sm" data-action="edit-config" data-kind="type" data-name="' +
+        esc(t.type_id) + '"' + (writable() ? "" : " disabled") + ">YAML</button></td></tr>";
+    });
+    h += "</tbody></table></div>";
+  }
+  return h + "</div></div>";
 }
 
 function scriptsCard() {
@@ -1951,13 +1993,16 @@ function scriptsCard() {
   var h = '<div class="card"><div class="card-head"><h2>脚本集</h2><span class="sub">' +
     esc(sc.root || "scripts") + " · " + sets.length + " 个版本 · 七入口契约</span>" +
     '<div class="card-actions">' +
+    '<button class="btn btn-sm" data-action="new-script-set"' + (writable() ? "" : " disabled") +
+    ">新建空集</button>" +
     '<button class="btn btn-sm" data-action="upload-script-set"' + (writable() ? "" : " disabled") +
     ">" + icon("upload") + "上传 zip</button>" +
-    '<button class="btn btn-sm btn-primary" data-action="new-script-set"' + (writable() ? "" : " disabled") +
-    ">新建脚本集</button></div></div><div class=\"card-body tight\">";
+    '<button class="btn btn-sm btn-primary" data-action="import-scripts"' + (writable() ? "" : " disabled") +
+    ">选脚本导入</button></div></div><div class=\"card-body tight\">";
   if (!sets.length) {
-    h += '<p class="faint" style="padding:12px">还没有脚本集。可上传 zip（含七入口与辅助模块），' +
-      "或新建后逐个填入口。</p>";
+    h += '<p class="faint" style="padding:12px">还没有脚本集。最省事的是「选脚本导入」：' +
+      "一次多选目录里的脚本，入口名会自动规范化（precheck.py → precheck）并补 shebang。" +
+      "也可以上传 zip，或新建空集后逐个填入口。</p>";
   } else {
     h += '<div class="table-wrap"><table><thead><tr><th>脚本集</th><th>版本</th>' +
       '<th class="num">入口</th><th>契约校验</th><th>脚本哈希</th><th class="num">操作</th>' +
@@ -2135,6 +2180,618 @@ function newConfigFileModal() {
       }
     });
   });
+}
+
+/* ---------- 模板表单（类型 / 元规则） ----------
+
+   表单不是第二种配置格式：它最终仍生成同样的 yaml，走同一套校验与备份。
+   选项全部来自后端 config/template-schema —— 七个入口、执行阶段、状态名、
+   引擎锁定常量都是框架契约，前端抄一份就是第二个真相源（后端加入口，
+   勾选框不跟着出现，用户建出来的类型模板永远缺那一个）。
+
+   自由文本字段用 datalist 而不是 select：artifact_format 这类取值框架不校验
+   集合，编一个"合法取值表"会让界面撒谎。下拉里只放"别的模板用过的值"。
+------------------------------------------------------------------------- */
+
+async function templateSchema() {
+  // 每次打开都取：模板可能刚被改过，"建议取值"必须反映磁盘现状。
+  S.schema = await api("config/template-schema");
+  return S.schema;
+}
+
+function datalist(id, values) {
+  return '<datalist id="' + id + '">' + (values || []).map(function (v) {
+    return '<option value="' + esc(v) + '"></option>';
+  }).join("") + "</datalist>";
+}
+
+// 自由文本 + 建议值快捷按钮。
+//
+// 为什么不用裸 input[list]：datalist 的候选项在**点开输入框之前完全不可见**，
+// 新建表单上五个字段全是空白框，用户不知道能填什么、也不知道有个下拉。
+// 实测截图里那一排输入框看起来像"还没做完的功能"。所以把建议值摊在外面做
+// 成可点的 chip：一眼看见有哪些、点一下填进去，同时仍然可以自己敲。
+function freeField(id, value, suggestions, placeholder) {
+  var sug = suggestions || [];
+  var h = '<input class="input" id="' + id + '" value="' + esc(value || "") +
+    '" placeholder="' + esc(placeholder || (sug[0] || "")) + '"' +
+    (sug.length ? ' list="dl-' + id + '"' : "") + ">" +
+    (sug.length ? datalist("dl-" + id, sug) : "");
+  if (sug.length) {
+    h += '<div class="sug" data-for="' + id + '">' + sug.map(function (v) {
+      return '<button type="button" class="sug-chip" data-val="' + esc(v) + '">' +
+        esc(v) + "</button>";
+    }).join("") + "</div>";
+  }
+  return h;
+}
+
+// 候选值 = 建议值 ∪ 当前值。只给建议值会**静默丢数据**：某个型号是手写进去的、
+// 不在别处出现过，打开表单保存一次它就不在勾选框里了，然后被覆盖掉。
+function unionPick(suggest, current) {
+  var out = (suggest || []).slice();
+  (current || []).forEach(function (v) {
+    var s = String(v);
+    if (out.indexOf(s) < 0) out.push(s);
+  });
+  return out;
+}
+
+function pickList(id, options, selected) {
+  var sel = {};
+  (selected || []).forEach(function (x) { sel[String(x)] = 1; });
+  var h = '<div class="pick" id="' + id + '">';
+  (options || []).forEach(function (o) {
+    var val = typeof o === "string" ? o : String(o.value);
+    var label = typeof o === "string" ? o : (o.label || String(o.value));
+    var note = typeof o === "string" ? "" : (o.note || "");
+    var dis = typeof o === "string" ? false : !!o.disabled;
+    h += '<label class="pick-item"' +
+      (dis ? ' title="这一项由框架实现锁定，改不了"' : "") + ">" +
+      '<input type="checkbox" value="' + esc(val) + '"' +
+      (sel[val] ? " checked" : "") + (dis ? " disabled" : "") + ">" +
+      '<span class="pick-main">' + esc(label) +
+      (note ? "<em>" + esc(note) + "</em>" : "") + "</span></label>";
+  });
+  return h + "</div>";
+}
+
+function pickValues(id) {
+  var box = $(id);
+  return box ? Array.prototype.slice.call(box.querySelectorAll("input:checked"))
+    .map(function (i) { return i.value; }) : [];
+}
+
+function sameSet(a, b) {
+  var x = (a || []).map(String).sort();
+  var y = (b || []).map(String).sort();
+  if (x.length !== y.length) return false;
+  for (var i = 0; i < x.length; i++) if (x[i] !== y[i]) return false;
+  return true;
+}
+
+function syncTag(a, b) {
+  return sameSet(a, b)
+    ? '<span class="tag-ok">与引擎一致</span>'
+    : '<span class="tag-bad">与引擎不一致</span>';
+}
+
+// 锁定项一行：标题 + 一致性标记 + 实际取值。
+// 只写"与引擎一致"而不写值，等于让人相信一个看不见的结论 —— 现场要的正是
+// "现在这份文件里，建单到底校验哪几道门"。
+function lockRow(label, cur, eng) {
+  var v = (cur || []).join(", ") || "（空）";
+  return "<div style=\"margin-top:7px\">" + esc(label) + syncTag(cur, eng) + "</div>" +
+    '<div style="margin-left:10px" class="mono">' + esc(v) + "</div>";
+}
+
+// 一个委托监听搞定全部建议值按钮。
+function bindSugChips() {
+  var body = $("modal-body");
+  if (!body || body.__sugBound) return;
+  body.__sugBound = 1;
+  body.addEventListener("click", function (ev) {
+    var btn = ev.target.closest ? ev.target.closest(".sug-chip") : null;
+    if (!btn) return;
+    ev.preventDefault();
+    var box = btn.parentNode;
+    var input = box && $(box.getAttribute("data-for"));
+    if (input) {
+      input.value = btn.getAttribute("data-val");
+      input.focus();
+    }
+  });
+}
+
+function formMsg(id, msg, kind) {
+  var box = $(id);
+  if (!box) return;
+  box.style.display = msg ? "block" : "none";
+  box.textContent = msg || "";
+  box.style.color = kind === "warn" ? "var(--warn)" : "";
+}
+
+/* ---------- 类型模板 ---------- */
+var RANGE_KEYS = [["timeout_sec", "超时（秒）"],
+  ["retry_count", "重试次数"], ["concurrency", "并发上限"]];
+
+function typeTemplateForm(t, sch) {
+  t = t || {};
+  var editing = !!t.type_id;
+  var pre = t.preconditions || {}, am = t.apply_method || {};
+  var rm = t.rollback_method || {}, probe = t.self_accept_probe || {};
+  var rng = t.allowed_strategy_range || {};
+  var sug = sch.suggest || {}, sd = sch.strategy_defaults || {};
+  var ents = sch.entrypoints || [];
+  // 新建默认七个入口全勾：真实工程里它们是配套的（缺 apply_update 只会在
+  // 执行到 apply 阶段才炸）。必需项由后端标的 required 决定，不在这里猜。
+  var curEnt = (t.script_entrypoints && t.script_entrypoints.length)
+    ? t.script_entrypoints : ents.map(function (e) { return e.name; });
+  var hw = pre.hardware_models || [], kv = pre.kernel_versions || [];
+  var du = pre.dependency_units || [];
+
+  var h = '<div class="form-sec"><h3>基本声明</h3>' +
+    "<p>type_id 同时是文件名（types/&lt;type_id&gt;.yaml），也是实例与版本档的引用键，" +
+    "建好后不建议改。</p><div class=\"form-grid\">";
+  h += '<div class="field"><label>类型 ID</label><input class="input" id="t-id" value="' +
+    esc(t.type_id || "") + '"' + (editing ? " readonly" : "") +
+    ' placeholder="mcu_firmware"><div class="hint">' +
+    (editing ? "文件名即类型 ID，改名等于新建一种类型" : "小写字母开头，只含小写字母、数字、下划线") +
+    "</div></div>";
+  h += '<div class="field"><label>基于规则版本</label><select class="select" id="t-rv">' +
+    (sch.rule_versions || ["1.0.0"]).map(function (v) {
+      var on = t.based_on_rule_version ? t.based_on_rule_version === v : v === sch.rule_version;
+      return '<option value="' + esc(v) + '"' + (on ? " selected" : "") + ">" + esc(v) + "</option>";
+    }).join("") +
+    '</select><div class="hint">必须与元规则模板版本一致，否则校验不通过</div></div>';
+  h += '<div class="field"><label>工件格式</label>' +
+    freeField("t-af", t.artifact_format, sug.artifact_format, "ko_or_dtb") +
+    '<div class="hint">自由文本（框架不校验取值集合）；点是其它类型用过的值</div></div>';
+  h += '<div class="field"><label>哈希算法</label>' +
+    freeField("t-ha", t.hash_algorithm || "sha256", sug.hash_algorithm, "sha256") +
+    '<div class="hint">版本档清单哈希与脚本产物校验都用它</div></div>';
+  h += '<div class="field"><label>验签方式</label>' +
+    freeField("t-ver", (t.verification || {}).method || "hash", sug.verification, "hash") +
+    '<div class="hint">留 hash 表示只比哈希；签名字段由脚本自行校验</div></div></div>';
+
+  h += '<div class="form-sec"><h3>前置条件</h3>' +
+    "<p>这里写的是<strong>声明</strong>：真正拒绝不匹配机型的是 precheck 入口。" +
+    "填了不生效，等于让人以为配上了。</p><div class=\"form-grid\">";
+  h += '<div class="field full"><label>适用硬件型号</label>' +
+    pickList("t-hw", unionPick(sug.hardware_models, hw), hw) +
+    '<input class="input" id="t-hw-x" style="margin-top:7px" placeholder="其它型号，逗号分隔（可选）">' +
+    '<div class="hint">来自现有模板 + 手工追加；precheck 按 hw_model 比对的就是这张表</div></div>';
+  h += '<div class="field"><label>内核版本</label>' +
+    pickList("t-kv", unionPick(sug.kernel_versions, kv), kv) +
+    '<input class="input" id="t-kv-x" style="margin-top:7px" placeholder="其它版本，逗号分隔"></div>';
+  h += '<div class="field"><label>依赖单元</label>' +
+    pickList("t-du", unionPick(sug.dependency_units, du), du) +
+    '<input class="input" id="t-du-x" style="margin-top:7px" placeholder="其它单元，逗号分隔"></div>';
+  h += '<div class="field"><label>最低当前版本</label><input class="input" id="t-minver" value="' +
+    esc(pre.min_current_version || "") + '" placeholder="1.0.0"><div class="hint">留空表示不限制起点</div></div>';
+  h += '<div class="field"><label class="check"><input type="checkbox" id="t-mono"' +
+    (pre.monotonic_version_required ? " checked" : "") +
+    "> 要求版本单调递增</label></div></div></div>";
+
+  h += '<div class="form-sec"><h3>应用与回退</h3>' +
+    "<p>回退方式是<b>承诺</b>而不是保证：选 best_effort 就必须接受回退本身可能失败，" +
+    "失败后走人工确认。</p><div class=\"form-grid\">";
+  h += '<div class="field"><label>应用方式</label>' +
+    freeField("t-am", am.mode, sug.apply_mode, "install_module_and_update_initramfs") +
+    '<div class="hint">交给脚本的语义标签，框架不解释它</div></div>';
+  h += '<div class="field"><label>回退方式</label>' +
+    freeField("t-rm", rm.mode, sug.rollback_mode, "reinstall_previous_module") +
+    '<div class="hint">回退单执行时脚本据此选路径</div></div>';
+  h += '<div class="field"><label>原子性</label><label class="check"><input type="checkbox" id="t-atomic"' +
+    (am.atomic ? " checked" : "") +
+    "> 应用是原子的（失败不留半套）</label></div>";
+  h += '<div class="field"><label>回退保障</label><select class="select" id="t-rg">' +
+    ["best_effort", "guaranteed"].map(function (v) {
+      return '<option value="' + v + '"' + ((rm.guarantee || "best_effort") === v ? " selected" : "") +
+        ">" + (v === "guaranteed" ? "guaranteed（保证可回退）" : "best_effort（尽力而为）") + "</option>";
+    }).join("") + "</select></div></div></div>";
+
+  h += '<div class="form-sec"><h3>自验收探针</h3>' +
+    "<p>脚本报成功不算成功：探针必须能独立回答「这台设备真的跑起来了吗」。</p>" +
+    '<div class="form-grid">';
+  h += '<div class="field"><label>探针类型</label>' +
+    freeField("t-pt", probe.type, sug.probe_type, "device_probe_and_dmesg") +
+    '<div class="hint">self_accept 入口按它判断"设备真的好了"</div></div>';
+  h += '<div class="field"><label>探针超时（秒）</label><input class="input" id="t-pto" type="number" min="1" value="' +
+    esc(probe.timeout_sec || 60) + '"><div class="hint">设备重启类操作要留够时间</div></div></div></div>';
+
+  h += '<div class="form-sec"><h3>允许的策略范围</h3>' +
+    "<p>实例上的超时/重试/并发只能落在这个区间内，<b>默认值必须落在区间里</b>。</p>";
+  h += '<div class="rng">';
+  RANGE_KEYS.forEach(function (pair) {
+    var k = pair[0], cur = rng[k] || sd[k] || { min: 0, max: 0, default: 0 };
+    h += '<div class="field"><label>' + esc(pair[1]) + ' · 最小</label>' +
+      '<input class="input" id="t-r-' + k + '-min" type="number" min="0" value="' + esc(cur.min) + '"></div>';
+    h += '<div class="field"><label>最大</label>' +
+      '<input class="input" id="t-r-' + k + '-max" type="number" min="0" value="' + esc(cur.max) + '"></div>';
+    h += '<div class="field"><label>默认</label>' +
+      '<input class="input" id="t-r-' + k + '-default" type="number" min="0" value="' + esc(cur.default) + '"></div>';
+  });
+  h += "</div></div>";
+
+  h += '<div class="form-sec"><h3>脚本入口</h3>' +
+    "<p>执行器按阶段顺序调用。没勾的入口不会出现在这条链路上，" +
+    "但脚本集本身仍必须能通过整目录契约校验。</p>" +
+    pickList("t-ent", ents.map(function (e) {
+      return {
+        value: e.name,
+        label: e.name + (e.required ? " *" : ""),
+        note: "阶段 " + (e.stage || "—") + " · 第 " + e.order + " 位 · " + (e.flow || "")
+      };
+    }), curEnt) +
+    '<div class="hint" style="margin-top:6px">带 * 的是元规则模板强制的入口（缺了校验直接失败）</div></div>';
+
+  return h;
+}
+
+async function typeTemplateModal(typeId) {
+  var sch;
+  try { sch = await templateSchema(); } catch (e) {
+    toast("err", "读取模板选项失败", e.message); return;
+  }
+  var t = null;
+  if (typeId) {
+    t = (S.types || []).filter(function (x) { return x.type_id === typeId; })[0];
+    if (!t) { toast("err", "找不到类型模板", typeId); return; }
+  }
+  var body = typeTemplateForm(t, sch) +
+    '<div id="t-msg" class="code-block" style="margin-top:12px;display:none;white-space:pre-wrap"></div>';
+  openModal({
+    title: t ? "编辑类型模板 · " + t.type_id : "新建类型模板",
+    wide: true, body: body,
+    foot: '<button class="btn" data-close="1">取消</button>' +
+      '<button class="btn btn-primary" id="t-save">' + (t ? "保存并校验" : "创建并校验") + "</button>",
+    onOpen: function () {
+      $("modal-foot").querySelector("[data-close]").addEventListener("click", closeModal);
+      bindSugChips();
+    }
+  });
+  $("t-save").addEventListener("click", function () { saveTypeTemplate(!!t); });
+}
+
+async function saveTypeTemplate(editing) {
+  var btn = $("t-save");
+  var f = {
+    type_id: $("t-id").value.trim(),
+    based_on_rule_version: $("t-rv").value,
+    artifact_format: $("t-af").value.trim(),
+    hash_algorithm: $("t-ha").value.trim(),
+    verification: $("t-ver").value.trim(),
+    hardware_models: pickValues("t-hw").concat(splitList($("t-hw-x").value)),
+    kernel_versions: pickValues("t-kv").concat(splitList($("t-kv-x").value)),
+    dependency_units: pickValues("t-du").concat(splitList($("t-du-x").value)),
+    min_current_version: $("t-minver").value.trim(),
+    monotonic_version_required: $("t-mono").checked,
+    apply_mode: $("t-am").value.trim(),
+    apply_atomic: $("t-atomic").checked,
+    rollback_mode: $("t-rm").value.trim(),
+    rollback_guarantee: $("t-rg").value,
+    probe_type: $("t-pt").value.trim(),
+    probe_timeout_sec: $("t-pto").value,
+    script_entrypoints: pickValues("t-ent")
+  };
+  RANGE_KEYS.forEach(function (pair) {
+    var k = pair[0];
+    f["range_" + k + "_min"] = $("t-r-" + k + "-min").value;
+    f["range_" + k + "_max"] = $("t-r-" + k + "-max").value;
+    f["range_" + k + "_default"] = $("t-r-" + k + "-default").value;
+  });
+  btn.disabled = true;
+  btn.textContent = "校验中…";
+  try {
+    var r = await api("config/template", {
+      kind: "type", name: f.type_id, fields: f, operator: operator()
+    });
+    closeModal();
+    toast("ok", editing ? "类型模板已保存" : "类型模板已创建", r.path);
+    (r.warnings || []).forEach(function (w) { toast("warn", "提示", w, 9000); });
+    await loadConfig(true);
+    refresh({ silent: true });
+  } catch (e) {
+    // 校验错误留在面板里：关掉弹窗再让人重新打开一遍填过的表单，
+    // 是最容易让人放弃的情况（尤其策略范围这种三列数字）。
+    formMsg("t-msg", "拒绝写入：" + e.message);
+    toast("err", "保存失败", e.message);
+    btn.disabled = false;
+    btn.textContent = editing ? "保存并校验" : "创建并校验";
+  }
+}
+
+/* ---------- 元规则模板 ----------
+   规则文件不是"随便配的策略"：状态机、回传字段、终态、建单校验都与引擎实现
+   逐条比对（validate_contract）。所以这里分成两半——
+     可改：版本号、强制入口、类型声明要求、实例/回传必填字段、关闭语义
+     锁定：状态集合、终态、回传状态、成功条件、视图状态、建单校验
+   锁定项照样显示，并标出"当前文件是否与引擎一致"。能看不能改，比"能改但改了
+   整个框架起不来"诚实得多。
+*/
+var RULE_PASS = {};
+
+function ruleTemplateForm(r, sch) {
+  var sm = r.task_state_machine || {};
+  var rs = r.script_result_schema || {};
+  var lc = r.run_lifecycle || {};
+  var tts = r.type_template_schema || {};
+  var eng = sch.engine || {};
+  var declLabels = {
+    artifact_format: "工件格式", hash_algorithm: "哈希算法", preconditions: "前置条件",
+    apply_method: "应用方式", rollback_method: "回退方式",
+    self_accept_probe: "自验收探针", allowed_strategy_range: "策略范围",
+    script_entrypoints: "脚本入口"
+  };
+  var entNames = (sch.entrypoints || []).map(function (e) { return e.name; });
+
+  var h = '<div class="form-sec"><h3>可改项</h3>' +
+    "<p>这些只是<b>声明与要求</b>，改它们不会改引擎行为，但会改变" +
+    "「哪些配置算合法」。</p><div class=\"form-grid\">";
+  h += '<div class="field"><label>规则版本</label><input class="input" id="r-ver" value="' +
+    esc(r.rule_version || "1.0.0") + '"><div class="hint">类型模板的 based_on_rule_version 必须等于它</div></div>';
+  h += '<div class="field"><label>关闭条件 / 成功动作</label><div class="rng" style="grid-template-columns:1fr 1fr">' +
+    '<input class="input" id="r-close" value="' + esc(lc.close_when || "all_tasks_terminal") + '">' +
+    '<input class="input" id="r-onsuccess" value="' + esc(lc.on_success_close || "advance_target_pointer") + '"></div>' +
+    '<div class="hint">左：何时算关闭；右：关闭后做什么</div></div>';
+  h += '<div class="field full"><label>脚本集强制入口</label>' +
+    pickList("r-ent", entNames, r.required_script_entrypoints || []) +
+    '<div class="hint">脚本集缺这些入口即校验失败（precheck 是所有类型的最小要求）</div></div>';
+  h += '<div class="field full"><label>类型模板必须声明的项</label>' +
+    pickList("r-decl", (sch.declarations || []).map(function (k) {
+      return { value: k, label: declLabels[k] || k };
+    }), tts.required_declarations || []) +
+    '<div class="hint">勾了又不填某项，新建的类型模板会校验失败</div></div>';
+  h += '<div class="field full"><label>类型模板强制入口</label>' +
+    pickList("r-tent", entNames, tts.required_script_entrypoints || []) +
+    '<div class="hint">与上面的「脚本集强制入口」不是一回事：那个管脚本集，这个管类型</div></div>';
+  h += '<div class="field full"><label>实例必填字段</label><input class="input" id="r-inst" value="' +
+    esc((r.instance_schema || {}).required_fields ? (r.instance_schema.required_fields || []).join(", ") : "") +
+    '"><div class="hint">逗号分隔。少一项，建单前的校验就少一道</div></div>';
+  h += '<div class="field full"><label>回传必填字段</label><input class="input" id="r-res" value="' +
+    esc((rs.required_fields || []).join(", ")) +
+    '"><div class="hint">脚本输出必须含这些键，否则整帧被拒</div></div>';
+  h += "</div></div>";
+
+  h += '<div class="form-sec"><h3>引擎锁定项</h3>' +
+    "<p>这些是<b>实现事实</b>，不是配置项：写错/漏写会让框架起不来或任务永远关不掉。" +
+    "这里只显示与核对，保存时按当前值原样提交。</p>";
+  var tr = eng.transitions || {};
+  // 渲染顺序按 sch.states（来自规则文件，PENDING 打头），不按对象的键序：
+  // 键序取决于序列化实现，状态迁移表的顺序是业务语义 —— 起点排第一行，
+  // 否则读的人得自己在字母序里找 PENDING。
+  var order = (sch.states || []).slice();
+  Object.keys(tr).forEach(function (k) { if (order.indexOf(k) < 0) order.push(k); });
+  h += '<div class="locked-box"><div><span class="mono">任务状态迁移</span>' +
+    '<span style="margin-left:8px;color:var(--text-3);font-size:10.5px">' +
+    "左为当前状态，右为允许迁移到的状态</span></div>" +
+    order.filter(function (k) { return k in tr; }).map(function (k) {
+      return '<div style="margin-left:10px"><span class="mono">' + esc(k) + "</span> → " +
+        esc((tr[k] || []).join(" / ") || "（终态，不可再迁移）") + "</div>";
+    }).join("") + "</div>";
+  h += '<div class="locked-box" style="margin-top:8px">' +
+    lockRow("状态集合", sm.states || [],
+            eng.transitions ? Object.keys(eng.transitions) : []) +
+    lockRow("终态", sm.terminal || [], eng.terminal) +
+    lockRow("回传状态枚举", rs.status_enum || [], eng.result_statuses) +
+    lockRow("成功条件", rs.success_requires || [], eng.success_requires) +
+    lockRow("视图状态", lc.view_status || [], eng.run_statuses) +
+    lockRow("建单前置校验", lc.create_requires || [], eng.create_requires) +
+    "</div>";
+  h += '<div class="form-sec"><h3>表单未覆盖的契约</h3>' +
+    "<p>哈希链（audit_event_schema）与清单语义（manifest_semantics）不在表单上，" +
+    "保存时<b>原样保留</b>；要改请用手改 YAML 入口。</p></div>";
+  return h;
+}
+
+async function ruleTemplateModal() {
+  var sch;
+  try { sch = await templateSchema(); } catch (e) {
+    toast("err", "读取模板选项失败", e.message); return;
+  }
+  var r = S.rules || {};
+  var sm = r.task_state_machine || {}, rs = r.script_result_schema || {};
+  var lc = r.run_lifecycle || {};
+  // 不渲染但必须原样提交：留空会被后端按空列表写回，等于把状态机清空。
+  RULE_PASS = {
+    states: sm.states || [],
+    terminal: sm.terminal || [],
+    status_enum: rs.status_enum || [],
+    success_requires: rs.success_requires || [],
+    view_status: lc.view_status || [],
+    create_requires: lc.create_requires || [],
+    timestamp_monotonic: rs.timestamp_monotonic !== false
+  };
+  var marks = [
+    ["状态集合", RULE_PASS.states, (sch.engine || {}).transitions ? Object.keys(sch.engine.transitions) : []],
+    ["终态", RULE_PASS.terminal, (sch.engine || {}).terminal],
+    ["回传状态枚举", RULE_PASS.status_enum, (sch.engine || {}).result_statuses],
+    ["成功条件", RULE_PASS.success_requires, (sch.engine || {}).success_requires],
+    ["视图状态", RULE_PASS.view_status, (sch.engine || {}).run_statuses],
+    ["建单前置校验", RULE_PASS.create_requires, (sch.engine || {}).create_requires]
+  ].filter(function (x) { return !sameSet(x[1], x[2]); });
+  var body = ruleTemplateForm(r, sch) +
+    '<div id="r-msg" class="code-block" style="margin-top:12px;display:none;white-space:pre-wrap"></div>';
+  openModal({
+    title: "编辑元规则模板", wide: true, body: body,
+    foot: '<button class="btn" data-close="1">取消</button>' +
+      '<button class="btn btn-primary" id="r-save">保存并校验</button>',
+    onOpen: function () {
+      $("modal-foot").querySelector("[data-close]").addEventListener("click", closeModal);
+      if (marks.length) {
+        formMsg("r-msg", "注意：当前文件与引擎实现已有 " + marks.length +
+          " 处不一致（" + marks.map(function (x) { return x[0]; }).join("、") +
+          "），保存不会自动修好它，配置校验页会继续报契约错误。", "warn");
+      }
+    }
+  });
+  $("r-save").addEventListener("click", saveRuleTemplate);
+}
+
+async function saveRuleTemplate() {
+  var btn = $("r-save");
+  var f = {
+    rule_version: $("r-ver").value.trim(),
+    close_when: $("r-close").value.trim(),
+    on_success_close: $("r-onsuccess").value.trim(),
+    required_script_entrypoints: pickValues("r-ent"),
+    required_declarations: pickValues("r-decl"),
+    type_required_script_entrypoints: pickValues("r-tent"),
+    instance_required_fields: splitList($("r-inst").value),
+    result_required_fields: splitList($("r-res").value),
+    states: RULE_PASS.states,
+    terminal: RULE_PASS.terminal,
+    status_enum: RULE_PASS.status_enum,
+    success_requires: RULE_PASS.success_requires,
+    view_status: RULE_PASS.view_status,
+    create_requires: RULE_PASS.create_requires,
+    timestamp_monotonic: RULE_PASS.timestamp_monotonic
+  };
+  btn.disabled = true;
+  btn.textContent = "校验中…";
+  try {
+    var r = await api("config/template", {
+      kind: "rules", name: "rules", fields: f, operator: operator()
+    });
+    closeModal();
+    toast("ok", "规则模板已保存", r.path);
+    (r.warnings || []).forEach(function (w) { toast("warn", "提示", w, 9000); });
+    await loadConfig(true);
+    refresh({ silent: true });
+  } catch (e) {
+    formMsg("r-msg", "拒绝写入：" + e.message);
+    toast("err", "保存失败", e.message);
+    btn.disabled = false;
+    btn.textContent = "保存并校验";
+  }
+}
+
+/* ---------- 脚本集：多选文件导入 ----------
+   "选脚本导入"是主推方式：现场手里就是一目录脚本文件，先打包成 zip 再上传
+   是多出来的一步。落盘前做两件事（与后端一致，后端仍会重判一遍）：
+     1. 入口名规范化 —— 框架的契约名是无扩展名的 precheck，工程里几乎都叫
+        precheck.py。直接照原名落盘，导入完就报"缺七个入口"。
+     2. 缺哪个入口当场列出来，而不是等保存后再看校验结果。
+------------------------------------------------------------------------- */
+var IMPORT_ENTRIES = [];
+
+function importScriptsModal() {
+  var sch = S.schema;
+  var go = function (schema) {
+    IMPORT_ENTRIES = (schema.entrypoints || []).map(function (e) { return e.name; });
+    var body = '<div class="form-sec"><h3>目标脚本集</h3>' +
+      "<p>目录 scripts/&lt;脚本集 ID&gt;/&lt;版本&gt;/ 。已存在的同名文件默认不覆盖。</p>" +
+      '<div class="form-grid">' +
+      '<div class="field"><label>脚本集 ID</label><input class="input" id="im-set" placeholder="mcu-v3"></div>' +
+      '<div class="field"><label>版本</label><input class="input" id="im-ver" value="1.0.0"></div>' +
+      "</div></div>" +
+      '<div class="form-sec"><h3>选择脚本文件</h3>' +
+      "<p>一次多选（可在对话框里按 Ctrl+A 全选整个目录）。只取文件名，不按目录结构落盘。" +
+      "入口名会自动规范化：<span class=\"mono\">precheck.py → precheck</span>，缺 shebang 的行首补一行。</p>" +
+      '<input class="input" type="file" id="im-files" multiple>' +
+      '<label class="check" style="margin-top:9px"><input type="checkbox" id="im-ow"> 覆盖已存在的同名文件</label>' +
+      "</div><div id=\"im-prev\"></div>" +
+      '<div id="im-msg" class="code-block" style="margin-top:10px;display:none;white-space:pre-wrap"></div>';
+    openModal({
+      title: "导入脚本文件", wide: true, body: body,
+      foot: '<button class="btn" data-close="1">取消</button>' +
+        '<button class="btn btn-primary" id="im-go">导入</button>',
+      onOpen: function () {
+        $("modal-foot").querySelector("[data-close]").addEventListener("click", closeModal);
+        $("im-files").addEventListener("change", function () { renderImportPreview(); });
+      }
+    });
+    $("im-go").addEventListener("click", doImportScripts);
+  };
+  if (sch) { go(sch); return; }
+  templateSchema().then(go).catch(function (e) {
+    toast("err", "读取入口清单失败", e.message);
+  });
+}
+
+// 预览是"帮忙判断"，不是最终裁决：后端仍按 script_file_ok 与七入口重判一遍，
+// 差异会在导入结果的 renamed / rejected / skipped 里如实出现。
+async function renderImportPreview() {
+  var box = $("im-prev");
+  var files = Array.prototype.slice.call(($("im-files").files || []));
+  if (!files.length) { box.innerHTML = ""; return; }
+  var rows = [], covered = {}, rejected = 0;
+  for (var i = 0; i < files.length; i++) {
+    var f = files[i], name = f.name;
+    var m = /\.(py|sh)$/i.exec(name);
+    var stem = m ? name.slice(0, name.length - m[0].length) : name;
+    var text = "";
+    try { text = await f.text(); } catch (e) { text = ""; }
+    var body = text.replace(/^\ufeff/, "");
+    var isEntry = IMPORT_ENTRIES.indexOf(name) >= 0 || (m && IMPORT_ENTRIES.indexOf(stem) >= 0);
+    var target = name, note = "", okFile = true;
+    if (isEntry) {
+      target = IMPORT_ENTRIES.indexOf(name) >= 0 ? name : stem;
+      covered[target] = 1;
+      var hasHash = /^\s*#!/.test(body);
+      note = "入口 · " + (m ? (hasHash ? "已带 shebang" : "将补 shebang") : "原样");
+    } else if (name === "script.yaml" || name === "simulation.yaml") {
+      note = "元数据";
+    } else if (m) {
+      note = "辅助模块（不调用，可被脚本 import）";
+    } else {
+      note = "将被拒绝（不是入口也不是 .py/.sh）";
+      okFile = false;
+      rejected++;
+    }
+    rows.push('<tr><td class="imp-name">' + esc(name) + "</td>" +
+      '<td><span class="imp-arrow">→</span></td>' +
+      '<td class="imp-name">' + esc(target) + "</td>" +
+      "<td>" + (okFile ? "" : '<span class="badge err">拒</span> ') + esc(note) + "</td></tr>");
+  }
+  var missing = IMPORT_ENTRIES.filter(function (e) { return !covered[e]; });
+  box.innerHTML = '<div class="form-sec"><h3>落盘预览</h3>' +
+    '<div class="table-wrap"><table class="imp-table"><tbody>' + rows.join("") + "</tbody></table></div>" +
+    "<p style=\"margin-top:8px\">" +
+    (missing.length
+      ? '<span class="badge warn">缺 ' + missing.length + " 个入口</span> " + esc(missing.join(", "))
+      : '<span class="badge ok">七入口齐全</span>') +
+    (rejected ? ' <span class="badge err">' + rejected + " 个将被拒</span>" : "") +
+    "</p></div>";
+}
+
+async function doImportScripts() {
+  var btn = $("im-go");
+  var files = Array.prototype.slice.call(($("im-files").files || []));
+  if (!files.length) { toast("err", "没有选择文件", "请选择脚本文件"); return; }
+  var sid = $("im-set").value.trim(), ver = $("im-ver").value.trim();
+  if (!sid || !ver) { toast("err", "缺少目标", "脚本集 ID 与版本都要填"); return; }
+  btn.disabled = true;
+  btn.textContent = "读取中…";
+  try {
+    var payload = [];
+    for (var i = 0; i < files.length; i++) {
+      payload.push({ name: files[i].name, content: await files[i].text() });
+    }
+    btn.textContent = "导入中…";
+    var r = await api("scripts/import-files", {
+      set_id: sid, version: ver, files: payload,
+      overwrite: $("im-ow").checked, operator: operator()
+    });
+    closeModal();
+    toast((r.missing || []).length ? "warn" : "ok",
+      "已写入 " + (r.written || []).length + " 个文件",
+      (r.missing || []).length ? "仍缺入口：" + r.missing.join(", ") : "七入口齐全");
+    if ((r.renamed || []).length) {
+      toast("warn", "入口名已规范化", r.renamed.join("; "), 9000);
+    }
+    if ((r.rejected || []).length) {
+      toast("err", "被拒绝", r.rejected.join("; "), 9000);
+    }
+    await loadConfig(true);
+    openScriptSet(r.set_id, r.version);
+  } catch (e) {
+    formMsg("im-msg", "导入失败：" + e.message);
+    toast("err", "导入失败", e.message);
+    btn.disabled = false;
+    btn.textContent = "导入";
+  }
 }
 
 /* ---------- 脚本集 ---------- */
@@ -3039,6 +3696,9 @@ function handleAction(action, el) {
     case "edit-config": editConfig(el.getAttribute("data-kind"), el.getAttribute("data-name")); break;
     case "delete-config": deleteConfig(el.getAttribute("data-kind"), el.getAttribute("data-name")); break;
     case "new-config-file": newConfigFileModal(); break;
+    case "type-form": typeTemplateModal(el.getAttribute("data-name") || ""); break;
+    case "rule-form": ruleTemplateModal(); break;
+    case "import-scripts": importScriptsModal(); break;
     case "open-script-set": openScriptSet(el.getAttribute("data-set"), el.getAttribute("data-version")); break;
     case "edit-script":
       editScript(el.getAttribute("data-set"), el.getAttribute("data-version"), el.getAttribute("data-file"));

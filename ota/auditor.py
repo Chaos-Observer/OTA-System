@@ -225,7 +225,23 @@ def _write_all(path: str, data: bytes, durable: bool = True) -> None:
     所以性能瓶颈完全在 fsync，而它换来的是断电/强杀后审计事件不丢。默认开启；
     高频审计场景可关闭（见 `AuditLog(durable=False)` 与 OTA_AUDIT_FSYNC）。
     """
-    fd = os.open(path, os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o644)
+    # Windows 上没有"打开失败就等一会儿"的语义，而轮转是"改名 → 建新段"两步，
+    # 别的进程正好在这两步之间持有句柄时，os.open 会抛 PermissionError；
+    # 改名恰在此刻完成时则是 FileNotFoundError。两者都是瞬态，重试即可。
+    #
+    # 实测（6 进程 × 30 条、max_events=2 的极限轮转压测）：不重试时 10 轮里有
+    # 4 轮各崩 1~2 个进程，链本身没坏（criteria: verify_segments ok），但那些
+    # 进程的 30 条业务事件全丢了 —— 客户端看到的是"写审计时崩了"。
+    last = None
+    for attempt in range(40):
+        try:
+            fd = os.open(path, os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o644)
+            break
+        except OSError as e:
+            last = e
+            time.sleep(0.005 * (1 + attempt // 8))
+    else:
+        raise last
     try:
         view = memoryview(data)
         while view:
@@ -367,6 +383,31 @@ def _scan_records(path: str) -> Tuple[List[AuditEvent], int]:
         except (ValueError, KeyError, TypeError, UnicodeDecodeError):
             bad += 1
     return events, bad
+
+
+def _first_event(path: str) -> Optional[AuditEvent]:
+    """取一个段文件的首条可解析事件（只读头部，不全量扫描）。
+
+    `_on_shrink` 靠它区分"活动段被轮转换掉了"与"活动段被外部截断"——
+    这两件事后果完全相反：前者要接上封存段继续写，后者是证据损坏。
+    判据必须是链上的事实（首条的 prev_hash），而不是任何进程内计数。
+    """
+    try:
+        with open(path, "rb") as f:
+            for _ in range(64):            # 首条一般就是第一行；坏行往后让几步
+                raw = f.readline()
+                if not raw:
+                    return None
+                line = raw.strip()
+                if not line:
+                    continue
+                try:
+                    return _event_from(json.loads(line.decode("utf-8")))
+                except (ValueError, KeyError, TypeError, UnicodeDecodeError):
+                    continue
+    except OSError:
+        return None
+    return None
 
 
 def _last_event(path: str) -> Optional[AuditEvent]:
@@ -535,6 +576,20 @@ class AuditLog:
         self._seg_counts: Dict[int, Tuple[int, int]] = {}
         self._load()
 
+    def _bump_seq(self, seq: Optional[int]) -> None:
+        """抬高全局事件序号，**只增不减**。
+
+        为什么需要这道约束：`_last_seq` 决定下一个 event_id。多处赋值点原先都是
+        `if seq: self._last_seq = seq`，只要某次从**落后的视图**里读到一条旧事件
+        （比如活动段已被轮转换掉、本地 offset 还指着它），序号就会往回跳，
+        接下来的接链事件写成 E3 —— 实测抓到过（压测 7/10 复现：段 149 末条 E298、
+        段 150 首条 E3）。
+
+        事件序号是"跨段单调"的，实现上就必须真的单调。
+        """
+        if seq and seq > self._last_seq:
+            self._last_seq = seq
+
     # ---- 读取 ----
     def _load(self) -> None:
         with self._lock:
@@ -550,7 +605,23 @@ class AuditLog:
         """增量读取 WAL 中尚未载入的完整行，返回新增事件数。"""
         if not os.path.exists(self.wal_path):
             return 0
-        with open(self.wal_path, "rb") as f:
+        # exists 与 open 之间仍有窗口：轮转方正好在这两步之间把活动段改名走
+        # （FileNotFoundError），或 Windows 上文件句柄尚未释放（PermissionError）。
+        # 实测（6 进程极限轮转）：不处理时 10 轮里 2 轮有进程在 __init__ 就崩。
+        # 返回 0 是安全的 —— 视图落后由 _adopt_segments / _ensure_active 兜住，
+        # 而 append 每次都会再读一次。
+        f = None
+        for attempt in range(40):
+            try:
+                f = open(self.wal_path, "rb")
+                break
+            except FileNotFoundError:
+                return 0
+            except OSError:
+                time.sleep(0.005 * (1 + attempt // 8))
+        if f is None:
+            return 0
+        with f:
             # 用句柄 tell() 取真实末尾：os.path.getsize 走目录项元数据，
             # 并发追加期间可能返回陈旧值，导致漏读或误判截断。
             f.seek(0, os.SEEK_END)
@@ -577,9 +648,8 @@ class AuditLog:
         self._offset += len(data) - len(tail)
         self._active_events += added
         if self._events:
-            seq = _seq_of(self._events[-1].event_id)
-            if seq:
-                self._last_seq = seq
+            # 不能直接赋：落后视图里的旧事件会把序号往回拉（见 _bump_seq）
+            self._bump_seq(_seq_of(self._events[-1].event_id))
         return added
 
     # ---- 分段轮转 ----
@@ -591,29 +661,72 @@ class AuditLog:
           - 截断：证据被破坏。这里置 `_truncated` 让 chain_valid() 报假，而不是
             像旧实现那样静默从 GENESIS 重新起链 —— 后者会让"被删掉一段"看起来
             和正常文件一模一样，这是审计日志最不该有的行为。
+
+        判据必须是**链上的事实**，不能是进程内的 `_segment` 计数。
+        实测（6 进程 × 30 条、max_events=2 压测，10 次里 50% 复现）：
+        多方同时轮转时 `_segment` 是"我上次看到的最大段号"，与"我此刻落后多少"
+        不是一回事。原判据 `n + 1 <= self._segment` 会命中，把轮转误判成截断，
+        于是视图 reset 到 GENESIS，接下来写的接链事件 prev_hash 落到前段之外、
+        event_id 从 E1 重新编号（现场抓到的证据：段 59 末条 E118、段 60 首条 E3）。
+        链从此永久断裂，而且每一段自己看都连续 —— 最难排查的那种损坏。
+
+        现在的分类：
+        判据（只看磁盘事实，不看任何进程内计数）：**是否读到了比我已知序号
+        更大的事件**。轮转后新段的接链事件一定是新的全局序号；文件被截短时不
+        可能凭空多出更大的序号。两处都要看，因为它们分别覆盖不同情形：
+
+          * 封存段末条序号更大 —— 别人封存了包含我尚未见到的事件的新段；
+          * 活动段首条序号更大 —— 别人封存了**恰好只含我写过的事件**的那个段，
+            此时封存段末条序号与我相等，只看上一处会漏判，进而把轮转误判成
+            截断（实测：slow 写 3 条、fast 用 max_events=3 轮转，正好命中）。
         """
-        if self._adopt_segments():
+        newer = False
+        seals = list_segments(self.wal_path)
+        if seals:
+            last = _last_event(seals[-1][1])
+            if last is not None and (_seq_of(last.event_id) or 0) > self._last_seq:
+                newer = True
+        if not newer:
+            first = _first_event(self.wal_path)
+            if first is not None and (_seq_of(first.event_id) or 0) > self._last_seq:
+                newer = True
+        if newer and self._adopt_segments(force=True):
             return
+        # 没有更新的封存段可接
         self._events = []
         self._offset = 0
         self._active_events = 0
         self.corrupted = []
-        self._base_hash = "GENESIS"
-        self._last_seq = 0
+        # 不把 _base_hash 打回 GENESIS：即使真被截断，后续事件也要从**已知的
+        # 上一条哈希**往后接。打回 GENESIS 等于自己动手把链接改坏一次，
+        # 而 _truncated 已经足够让 chain_valid() 报假了。
+        self._truncated = True
+        return
+        # 活动段不是我的延续、也没有更新的封存段可接：同样不 reset 到 GENESIS，
+        # 保持 _base_hash 与 _last_seq，让链从这里继续（宁可留一个空洞，也不制造
+        # 倒序的 event_id）。
+        self._events = []
+        self._offset = 0
+        self._active_events = 0
+        self.corrupted = []
         self._truncated = True
 
-    def _adopt_segments(self) -> bool:
+    def _adopt_segments(self, force: bool = False) -> bool:
         """发现比本地视图更新的封存段时，把视图切到最新段。返回是否切换过。
 
         判据是"封存段编号 + 1 是否超过本进程认的活动段序号"，不是"文件大小变了"：
         后者区分不了轮转与截断。段序号只增不减，所以这个判断对多次轮转、以及对
         "进程在轮转之后很久才启动"都成立。
+
+        `force=True` 供 `_on_shrink` 使用：那里已经用链上事实确认了"活动段被换
+        掉了"，此时 `_segment` 计数可能恰好等于 n+1（多方轮转下常有的情形），
+        再按它拦一次就会退回 GENESIS。
         """
         seals = list_segments(self.wal_path)
         if not seals:
             return False
         n, path = seals[-1]
-        if n + 1 <= self._segment:
+        if not force and n + 1 <= self._segment:
             return False
         last = _last_event(path)
         if last is None:
@@ -624,9 +737,7 @@ class AuditLog:
         self._active_events = 0
         self.corrupted = []
         self._base_hash = last.hash
-        seq = _seq_of(last.event_id)
-        if seq:
-            self._last_seq = seq
+        self._bump_seq(_seq_of(last.event_id))
         self._segment = n + 1
         self._truncated = False
         return True
@@ -659,8 +770,7 @@ class AuditLog:
             self._active_events = 0
             self.corrupted = []
             self._base_hash = last.hash
-            seq = _seq_of(last.event_id)
-            self._last_seq = seq or self._last_seq
+            self._bump_seq(_seq_of(last.event_id))
             self._segment = n + 1
             self._truncated = False
             self._write_segment_start(n + 1, os.path.basename(path),
@@ -737,7 +847,16 @@ class AuditLog:
             self.last_rotate_reason = ("活动段正被其他进程占用（Windows 文件锁），"
                                        "稍后重试即可")
             return False
-        prev_hash = self._events[-1].hash if self._events else "GENESIS"
+        # 接链基准取自**刚封存的那个文件**，不取内存视图。
+        # 内存视图可能落后于本段实际内容（别的进程写过、我们没读到），
+        # 那会让新段首条指向一条早就不在段尾的事件 —— 链在文件边界上断掉，
+        # 而两段各自看都连续，这种损坏最难发现。磁盘末条才是事实。
+        tail = _last_event(target)
+        if tail is not None:
+            prev_hash = tail.hash
+            self._bump_seq(_seq_of(tail.event_id))
+        else:
+            prev_hash = self._events[-1].hash if self._events else "GENESIS"
         e, nbytes = self._write_segment_start(
             n, os.path.basename(target), prev_hash, self._last_seq,
             self._active_events)
@@ -745,9 +864,7 @@ class AuditLog:
         self._events.append(e)
         self._active_events = 1
         self._offset = nbytes
-        seq = _seq_of(e.event_id)
-        if seq:
-            self._last_seq = seq
+        self._bump_seq(_seq_of(e.event_id))
         self.rotations += 1
         self.last_rotate_reason = ""
         return True

@@ -57,6 +57,10 @@ CHROME_CANDIDATES = [
 
 
 def check(cond, name, detail=""):
+    # 证据字符串化：调用点传数字/布尔（行数、勾选项个数）是很自然的写法，
+    # 让 helper 兜住，而不是每处都写 str() —— 漏一处就整条检查崩掉，
+    # 崩溃还会盖住后面所有检查项。
+    detail = "" if detail is None else str(detail)
     if cond:
         PASS.append(name)
         print("  PASS  %s%s" % (name, ("  " + detail) if detail else ""))
@@ -137,8 +141,11 @@ class Browser(object):
             elif m == "Log.entryAdded":
                 e = msg["params"]["entry"]
                 if e.get("level") in ("error", "warning"):
-                    self.errors.append("[%s] %s %s" % (e["level"], e.get("source"),
-                                                       e.get("text")))
+                    # 带上 URL：只有"Failed to load resource"的记录等于没有信息，
+                    # 排查时还得猜是哪个请求（实测踩过，最后靠 network 面板才发现）。
+                    self.errors.append("[%s] %s %s%s" % (
+                        e["level"], e.get("source"), e.get("text"),
+                        ("  → " + e["url"]) if e.get("url") else ""))
             elif msg.get("id") == mid:
                 return msg
 
@@ -172,9 +179,28 @@ class Browser(object):
         self.js("location.hash='#/%s'" % view)
         time.sleep(wait)
 
-    def shot(self, name):
-        data = self.send("Page.captureScreenshot", format="png",
-                         captureBeyondViewport=True).get("result", {}).get("data")
+    def shot(self, name, selector=None):
+        """截屏。给了 selector 就只拍那个元素的范围。
+
+        为什么需要这个：弹窗在页面顶部，`captureBeyondViewport=True` 会连下面
+        整页背景一起拍进来，弹窗只占图高的三分之一，锁定项那几行小字在图上
+        不到 10 像素高 —— 图存在，但读不出"状态迁移从哪个状态开始"。给人看的
+        证据必须能看清它想证明的东西。
+
+        clip 用页面坐标（rect + scroll 偏移），不受当前滚动位置影响；弹窗内部
+        滚动时只拍到当前可见的那部分，这正是需要的。
+        """
+        params = {"format": "png", "captureBeyondViewport": True}
+        if selector:
+            rect = self.js("""(function(){var e=document.querySelector(%s);
+              if(!e) return null; var r=e.getBoundingClientRect();
+              return {x:r.left+window.scrollX, y:r.top+window.scrollY,
+                      width:r.width, height:r.height};})()""" % json.dumps(selector))
+            if rect and rect.get("width") and rect.get("height"):
+                params["clip"] = {"x": rect["x"], "y": rect["y"],
+                                  "width": rect["width"], "height": rect["height"],
+                                  "scale": 1}
+        data = self.send("Page.captureScreenshot", **params).get("result", {}).get("data")
         if data:
             path = os.path.abspath(os.path.join(self.out, name))
             with open(path, "wb") as f:
@@ -272,8 +298,15 @@ def check_audit_scope(b):
       var m=t.match(/第\\s*(\\d+)\\s*[–-]\\s*(\\d+)\\s*条\\s*\\/\\s*共\\s*(\\d+)\\s*条/);
       return m?parseInt(m[3],10):null;})()""")
     if rows_all is not None:
-        check(rows_all == rows_after, "分页「共 N 条」= 表格行数",
-              "共 %s 条 / %s 行" % (rows_all, rows_after))
+        # 「每页 N」在范围文字里，不在表格容器里 —— 照 #audit-rows 找必然拿不到。
+        per_page = b.js("""(function(){var e=document.getElementById('audit-scope-text');
+          if(!e) return 0; var m=(e.textContent||'').match(/每页\\s*(\\d+)/);
+          return m?parseInt(m[1],10):0;})()""") or 0
+        # 总数超过一页时，行数等于每页条数 —— 只断言"共 N 条 = 行数"会在
+        # 事件数一过 50 就误报（这不是缺陷，是断言写死了不分页的前提）。
+        want = min(rows_all, per_page) if per_page else rows_all
+        check(rows_after == want, "分页「共 N 条」与表格行数一致",
+              "共 %s 条 / 每页 %s / %s 行" % (rows_all, per_page, rows_after))
     else:
         skip("分页总数与行数一致", "页面上没有分页条（数据不足一页）")
     # 截图必须在这个**还勾着**的时刻拍。原来这张图放在 check_event_labels 之后，
@@ -461,6 +494,132 @@ def check_selftest(b):
     time.sleep(0.5)
 
 
+def check_template_forms(b):
+    """表单能不能真的建出模板：新建类型 → 落盘 → 出现在列表里。
+
+    为什么要在真浏览器里查而不是只查接口：表单的价值全在"选项齐不齐、
+    保存后有没有反馈"。接口 200 但界面把 7 个入口渲染成 1 个、或者保存
+    后不刷新列表，用户看到的就是"点了没反应"。
+    """
+    b.hash_("config", 1.8)
+    opened = b.js("""(function(){
+      var btn=document.querySelector('[data-action=type-form]');
+      if(!btn) return 'no-button';
+      if(btn.disabled) return 'disabled';
+      btn.click(); return 'ok';})()""")
+    if opened != "ok":
+        skip("类型模板表单能打开并落盘", "新建按钮不可用（%s）" % opened)
+        return
+    if not b.wait_for("!document.getElementById('modal').hidden && "
+                      "!!document.getElementById('t-save')", 6):
+        check(False, "类型模板表单能打开", "弹窗没出现")
+        return
+    info = b.js("""(function(){
+      var m=document.getElementById('modal');
+      return {title:(document.getElementById('modal-title')||{}).textContent||'',
+              secs:Array.prototype.map.call(m.querySelectorAll('.form-sec h3'),
+                     function(x){return x.textContent}),
+              ents:m.querySelectorAll('#t-ent input[type=checkbox]').length,
+              needed:(document.getElementById('modal-body')||{}).innerText||''};})()""")
+    check("类型模板" in info["title"], "标题说明在建什么", info["title"])
+    for sec in ("基本声明", "前置条件", "应用与回退", "自验收探针",
+                "允许的策略范围", "脚本入口"):
+        check(sec in info["secs"], "表单分段：%s" % sec, "、".join(info["secs"] or []))
+    # 七个入口必须全部渲染出来：少一个就等于界面在撒谎
+    check(info["ents"] == 7, "七个脚本入口都渲染成勾选项", str(info["ents"]))
+    check("shebang" in info["needed"] or "执行阶段" in info["needed"] or
+          "阶段" in info["needed"], "入口勾选项带执行阶段说明", "")
+
+    # 截图必须在**表单还开着且已填**的时候拍：等它关掉再拍，图里只剩卡片，
+    # 看截图的人无法判断分段与勾选项是否真的渲染出来了。
+    b.shot("05b-type-form.png")
+    # 再拍一张弹窗特写：全页图里表单只占上面一小半，勾选项与建议值 chip
+    # 在缩略图尺度上看不清，而这正是这条检查最想留证的地方。
+    b.shot("05b-type-form-modal.png", selector="#modal .modal-card")
+
+    tid = "ui_check_type"
+    b.js("""(function(){
+      document.getElementById('t-id').value='%s';
+      document.getElementById('t-af').value='signed_bin';
+      document.getElementById('t-am').value='apply_signed_bin';
+      document.getElementById('t-rm').value='restore_previous_bin';
+      document.getElementById('t-pt').value='boot_and_heartbeat';
+      document.getElementById('t-hw-x').value='ui-board-a';
+      document.getElementById('t-save').click();})()""" % tid)
+    ok = b.wait_for("document.getElementById('modal').hidden", 12)
+    check(ok, "保存后弹窗关闭（说明没被校验拦下）",
+          "" if ok else b.js("(document.getElementById('t-msg')||{}).textContent||''"))
+    listed = b.wait_for("""(function(){
+      var t=document.querySelector('#v-config').innerText||'';
+      return t.indexOf('%s')>=0;})()""" % tid, 8)
+    check(listed, "新建的类型出现在类型模板列表里（保存后自动刷新）", tid)
+
+    # ---- 元规则表单：锁定项要能看见，但不能改 ----
+    b.js("document.querySelector('[data-action=rule-form]').click()")
+    if not b.wait_for("!document.getElementById('modal').hidden && "
+                      "!!document.getElementById('r-save')", 6):
+        check(False, "元规则表单能打开", "弹窗没出现")
+        return
+    r = b.js("""(function(){
+      var m=document.getElementById('modal');
+      var txt=m.innerText||'';
+      return {txt:txt,
+              locked:m.querySelectorAll('.locked-box').length,
+              tags:m.querySelectorAll('.tag-ok,.tag-bad').length,
+              stateInput:!!document.getElementById('r-state')};})()""")
+    check("引擎锁定项" in r["txt"], "规则表单把引擎锁定项单列出来", "")
+    check(r["locked"] >= 2, "锁定块渲染出状态迁移与一致性核对", str(r["locked"]))
+    check(r["tags"] >= 2, "每一项都标了与引擎是否一致", str(r["tags"]))
+    check(not r["stateInput"], "状态集合没有做成可编辑输入（改了框架起不来）", "")
+    check("原样保留" in r["txt"], "说明表单未覆盖的契约会原样保留", "")
+
+    # 迁移表第一行必须是起点。曾经响应层用 sort_keys=True，把 transitions 按字母
+    # 排成 CANCELLED 打头，规则表单照这个顺序渲染 —— 整张表既没有起点也没有流向，
+    # 而所有接口断言都是绿的（它们只比对键值，不看顺序）。
+    first_line = b.js("""(function(){var b=document.querySelector('#modal .locked-box');
+      if(!b) return ''; var rows=b.querySelectorAll('div[style*=\"margin-left\"]');
+      return rows.length?rows[0].innerText:'';
+    })()""") or ""
+    check(first_line.strip().startswith("PENDING"),
+          "状态迁移从起点 PENDING 开始（不是字母序）", repr(first_line[:40]))
+
+    # 一致性核对不能只标"一致"不给值：看不见结论的依据，等于让人相信一句话。
+    vals = b.js("""(function(){var b=document.querySelectorAll('#modal .locked-box')[1];
+      if(!b) return 0; return b.querySelectorAll('.mono').length;})()""") or 0
+    check(vals >= 6, "六项核对都写出了实际取值", str(vals))
+
+    b.shot("05c-rule-form.png")
+    # 锁定块在弹窗下半部，整页图里只占几十像素 —— 单独滚到它，并只拍弹窗范围，
+    # 否则"顺序对不对、值有没有写出来"在唯一的证据里看不清。
+    # 滚到**第二个** locked-box（六项一致性核对那一块）：第一个是状态迁移表，
+    # 滚到它时下面六项取值刚好被挡在滚动区外，图里只能看到一半证据。
+    b.js("""(function(){var b=document.querySelectorAll('#modal .locked-box')[1];
+      if(b) b.scrollIntoView({block:'center'});})()""")
+    # 等上一步"类型模板已创建"的 toast 自己消失，否则它会盖住弹窗底部按钮，
+    # 看图的人会以为保存按钮被什么问题挡住了。
+    b.wait_for("!document.querySelector('.toast')", 6)
+    b.shot("05c-rule-lock.png", selector="#modal .modal-card")
+    b.js("var c=document.querySelector('#modal-foot [data-close]');if(c)c.click()")
+    time.sleep(0.4)
+
+    # ---- 脚本导入：多选入口存在 ----
+    b.js("document.querySelector('[data-action=import-scripts]').click()")
+    if b.wait_for("!document.getElementById('modal').hidden && "
+                  "!!document.getElementById('im-files')", 6):
+        multi = b.js("document.getElementById('im-files').multiple")
+        check(multi is True, "脚本导入支持一次多选文件", multi)
+        b.js("var c=document.querySelector('#modal-foot [data-close]');if(c)c.click()")
+        time.sleep(0.3)
+    else:
+        check(False, "脚本导入面板能打开", "弹窗没出现")
+
+    # 清掉这次检查建出来的类型，避免演示数据越跑越脏
+    b.js("""fetch('/api/config/file/delete',{method:'POST',
+      headers:{'Content-Type':'application/json'},
+      body:JSON.stringify({kind:'type',name:'%s',operator:'browser-check'})})""" % tid)
+    time.sleep(0.6)
+
+
 def check_understandability(b):
     """可理解性三件事：术语有解释、枚举全中文、每页有引导条。
 
@@ -598,6 +757,9 @@ def main(argv=None):
             print("[5] 自检弹窗的契约/业务状态分列")
             check_selftest(b)
             b.shot("05-selftest.png")
+
+        print("[5b] 表单建模板：类型 / 元规则 / 脚本导入")
+        check_template_forms(b)
 
         print("[6] 控制台")
         check_console(b)

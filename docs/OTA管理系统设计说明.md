@@ -2945,3 +2945,436 @@ b.shot("03-audit-all.png")
 - **只扫当前页等于没扫。** 断言必须在一个必然包含样本的集合上跑（这里：十个视图）。
 - **数字必须带语义。** `1`、`0s`、`12`、`2` 这些值单独看会读出相反的意思；"失败率不
   中止"比 `1` 准确得多。
+
+## 41. v2.12.8 让用户自己造：类型模板、规则模板、脚本集的界面化创建
+
+这一轮的起点是一句话：
+
+> 我要能在 web 上创建自己的类型，自己的规则模板，自己的脚本集(选脚本导入）。
+> 都要求简单明了的界面化操作。倒推需要优化的地方做更新。
+
+"倒推"是这句需求里最硬的部分。它要求先想清楚**一个人在界面上造这三样东西，每一步
+会卡在哪里**，再回头补后端缺的东西。结果是：四个界面功能，牵出七处后端缺口，和三个
+审计轮转的竞态缺陷。
+
+### 41.1 倒推出来的四张操作清单
+
+| 用户想做的事 | 界面上必须有的 | 后端原来缺的 |
+|---|---|---|
+| 造一个型号的类型模板 | 勾"需要哪些前置条件""允许哪些策略值" | 选项没有来源，只能前端手抄 |
+| 造一套规则模板 | 看见状态机、改几个开关 | 引擎常量没出口，前端只能瞎猜 |
+| 导入一套脚本 | 选文件、当场知道缺哪个入口 | 入口名匹配不上（`precheck.py` vs `precheck`） |
+| 改完保存 | 写盘、校验、留痕 | 表单结构覆盖式写盘会删掉契约字段 |
+
+四条都指向同一个判断：**界面不是画出来的，是接口撑起来的。** 下面按"缺什么 → 怎么补
+→ 怎么证明补对了"展开。
+
+### 41.2 表单的候选值只能由后端给
+
+第一版想得很简单：类型模板里 `preconditions` 是列表，那就渲染成一组勾选框。问题是
+**勾哪些**。前端手写一份 `["archive_published", "hash_matches"]`，就产生了第二个真相
+源 —— 后端改了常量，界面还在给旧选项，用户勾了一个框架不认的值，保存成功、运行时
+静默无效。
+
+现在候选值只有两个合法来源：
+
+1. **代码常量**（框架真有的东西）：七个脚本入口、执行阶段、状态机状态、终态、
+   成功条件、建单校验项。
+2. **磁盘上已存在模板里出现过的取值**（用户自己造过的东西）：比如
+   `artifact_format: ko_or_dtb` 是自由文本，框架不校验取值集合，那界面就不能编一张
+   "合法取值表"——**编出来的表示会让界面撒谎**，用户输入 `app_only` 却被红框拦住。
+
+于是 `GET config/template-schema` 多了两块：
+
+```python
+"engine": {
+    "transitions": {k: list(v) for k, v in ENGINE_TASK_TRANSITIONS.items()},
+    "terminal": list(ENGINE_TERMINAL),
+    "result_statuses": list(ENGINE_RESULT_STATUSES),
+    "success_requires": list(ENGINE_SUCCESS_REQUIRES),
+    "run_statuses": list(ENGINE_RUN_STATUSES),
+    "create_requires": list(ENGINE_CREATE_REQUIRES),
+},
+"declarations": list(TYPE_DECLARATION_KEYS),
+```
+
+`engine` 这段的注释写明了它的性质：
+
+```python
+# 这不是"可配置项"，是实现事实 —— 规则模板只能与之一致（validate_contract
+# 会逐条比对）。但界面必须把它们**显示出来**：用户改的是"与实现一致的
+# 规格说明"，看不见规格就没法判断自己改了什么。所以由后端给，前端不抄。
+```
+
+八个类型声明项也一样，从 `rules.TYPE_DECLARATION_KEYS` 出：
+
+```python
+TYPE_DECLARATION_KEYS = [
+    "artifact_format", "hash_algorithm", "preconditions", "apply_method",
+    "rollback_method", "self_accept_probe", "allowed_strategy_range",
+    "script_entrypoints",
+]
+```
+
+元规则模板里的 `required_declarations` 只能从这八项里选，界面的勾选框也来自同一个
+列表。**"哪些东西算合法"只有一个定义处。**
+
+### 41.3 表单重写会静默删掉契约
+
+这是本轮最危险的一处，且它在这个功能第一次跑通时就发生了。
+
+规则模板文件里有九个顶层键，其中三块 `create_requires` / `audit_event_schema` /
+`manifest_semantics` **没有对应的界面控件**。第一版保存逻辑是"表单 → 文档 → 写盘"，
+写盘内容就是表单上那些字段 —— 三块契约字段凭空消失，而且 `validate_contract` **不报
+错**（它没声明这几项为必需）。
+
+用户看到的是"保存成功"，实际后果是：审计事件 schema 没了、清单语义说明没了、建单
+校验声明没了。这类损坏比报错坏得多，因为它要等到下一次跨版本升级、有人拿规则文件当
+文档看的时候才暴露。
+
+修法是把"覆盖"改成"保留式合并"，磁盘是基底：
+
+```python
+def _deep_merge(existing, doc):
+    """把表单改动合并进磁盘上的原文档：**没在表单上出现的键一律保留**。
+
+    覆盖式写盘的代价实测过：规则模板三块契约字段（create_requires /
+    audit_event_schema / manifest_semantics）不在任何控件上，保存一次就被
+    静默删掉，且 validate_contract 不报错 —— 用户看到"保存成功"。
+    """
+```
+
+`ota/web_e2e.py` 的 S19 现在断言这三块原样保留。断言方式是**直接读回磁盘 YAML 做
+键级比对**，不信任何 API 自述。
+
+### 41.4 两个"必须原样回传"的坑
+
+保留式合并之后，还有一类字段会被表单"合法地"改坏：**引擎锁定项**。
+
+状态机的 `states`/`terminal`、回传状态 `status_enum`、成功条件
+`success_requires`、视图状态 `view_status`、建单校验 `create_requires` —— 这六项在规则
+文件里必须存在，但**不该让用户改**（改了就是与实现漂移，`validate_contract` 会报红）。
+界面把它们渲染成只读块：
+
+```
+状态迁移            [与引擎一致]
+  PENDING → RUNNING → SUCCESS
+  PENDING → ABORTED
+```
+
+第一版只标了"与引擎一致"，没显示实际取值。看图才发现问题：**只标一致的锁定块等于
+什么也没说** —— 用户不知道它一致的内容是什么，也无法判断这条规则文件是不是他要的。
+后来加了 `lockRow(label, cur, eng)`：标题 + 标记 + `mono` 实际取值。
+
+但只读渲染有个反向陷阱：**不渲染成输入框，提交时就没有值**。而 `_deep_merge` 只保
+留"表单没出现的键"，一旦表单把空列表当成值提交上来，它会认为"用户把状态机清空了"。
+所以 `ruleTemplateModal()` 用一个独立对象携带这六项，原样回传：
+
+```javascript
+RULE_PASS = { states: sm.states || [], terminal: sm.terminal || [],
+  status_enum: rs.status_enum || [], success_requires: rs.success_requires || [],
+  view_status: lc.view_status || [], create_requires: lc.create_requires || [],
+  timestamp_monotonic: rs.timestamp_monotonic !== false };
+```
+
+第二个坑更隐蔽：**两个入口清单被同一个表单键绑死**。
+
+规则文件里有两处 `required_script_entrypoints`：
+
+| 位置 | 语义 | 不满足的后果 |
+|---|---|---|
+| 顶层 | 脚本集必须含哪些入口 | 导入脚本时拒收 |
+| `type_template_schema` 下 | 类型模板必须声明哪些入口 | 建类型模板时拒收 |
+
+第一版两个都读 `required_script_entrypoints` 这个表单键，于是界面上**无法表达差异**，
+改一个另一个跟着变。这类静默耦合不会报错，只会让"我想让类型模板必须声明 apply，但
+脚本集不必强制含 apply"这种合理需求变成做不到。
+
+修法是拆成两个键，且**表单没给就不进文档**：
+
+```python
+"type_template_schema": dict(
+    {"required_declarations": list_("required_declarations")},
+    # 与顶层 required_script_entrypoints **不是**一回事：顶层管
+    # "脚本集必须含哪些入口"，这里管"类型模板必须声明哪些入口"。
+    # 表单没给这个键时**不进 doc**，让 _deep_merge 保留磁盘上的原值，
+    # 而不是用空列表覆盖掉。
+    **({"required_script_entrypoints":
+        list_("type_required_script_entrypoints")}
+       if "type_required_script_entrypoints" in f else {})),
+```
+
+S19 用 `(['precheck'], ['precheck','apply_update'])` 这组值验证互不覆盖 —— 两个值不
+相等，覆盖就会立刻被断言抓住。
+
+### 41.5 `create_requires` 从"声明了没人读"变成断言
+
+盘核心链路时发现一处比缺失更糟的东西：规则模板声明了 `create_requires` 四项，但建单
+校验**硬编码在 `_create_run_in_tx` 里**，规则文件写什么都一样。
+
+这类字段比没有更糟 —— 运维改完以为改了行为，实际什么也没变。**声明与实现脱钩，就
+是文档在骗人，而骗人的文档有签名。**
+
+改法不是让它真的生效（那会让既有规则文件的行为在升级后突然变化），而是把它变成
+**断言**：
+
+```python
+# create_requires 曾经是"声明了但没人读"：四项建单校验硬编码在引擎里，
+# 规则文件写什么都一样。现在它是**断言**：声明必须与实现一致，漂移就在这里
+# 报出来。
+got = lifecycle.get("create_requires", [])
+if got and sorted(got) != sorted(ENGINE_CREATE_REQUIRES):
+    errors.append("建单前置校验声明与引擎不一致: 声明=%s 引擎=%s" % ...)
+```
+
+同一批还加了两条"名字必须真的存在"的校验：
+
+```python
+# 声明的名字必须真的存在。否则拼错的项在 validate_type_template 里
+# 走 `if key in fields` 分支被静默跳过 —— 用户以为加了一道要求，实际没有。
+declared = list((rules.type_template_schema or {}).get("required_declarations") or [])
+unknown = [k for k in declared if k not in TYPE_DECLARATION_KEYS]
+if unknown:
+    errors.append("未知的类型声明项（拼写错误？）: " + "、".join(unknown))
+```
+
+入口名同理：`required_script_entrypoints` 里写一个不存在的入口，类型模板就**永远无法
+满足它**，而错误会以"类型模板缺少必需脚本入口"的形式出现在千里之外。
+
+### 41.6 选脚本导入：入口名是"无扩展名文件名"
+
+"选脚本导入"听起来是最简单的一项，实际上是这轮返工最多的一处。
+
+第一版把七个 `precheck.py` / `apply_update.py` 一起导进去，结果 `missing` 七项全中。
+原因是框架的入口约定是**无扩展名文件名**：
+
+```python
+ENTRYPOINTS = ["precheck", "apply_update", ...]
+```
+
+框架拿 `precheck` 去目录里找同名文件，而工程里的脚本叫 `precheck.py`。**直接导入全
+部落空。**
+
+第二个坑是启动方式。Windows 没有 `chmod +x`，框架靠 **shebang** 判断怎么启动
+（`_launch_declared`），而 IDE 存出来的 `.py` 通常没有 shebang。
+
+修法两步：`_canonical_entry()` 把 `precheck.py` 规范成 `precheck`，并在缺 shebang 时
+补上。S19 断言 `renamed: 7`、`missing: []`、`precheck` 首行是 shebang。
+
+界面上，"选文件"只是输入方式，**真正的价值是当场告诉人缺什么**。预览表：
+
+```
+precheck.py        →  precheck         ✅ 入口 1/7
+apply_update.py    →  apply_update     ✅ 入口 2/7
+common.py          →  common           ⚠ 非入口文件，一并归档
+```
+
+注释写明了预览的定位：
+
+```javascript
+// 预览是"帮忙判断"，不是最终裁决：后端仍按 script_file_ok 与七入口重判一遍，
+// 差异会在导入结果的 renamed / rejected / skipped 里如实出现。
+```
+
+前端预览与后端判定**刻意不共用代码**：前端给的是"我现在看到什么"，后端给的是"我实
+际写了什么"，两者不一致本身就是一条信息（说明预览逻辑有偏差）。共用一份逻辑会让不
+一致永远消失 —— 也就永远发现不了。
+
+### 41.7 三处看不出原因、只能实测的界面缺陷
+
+**① 勾选框排版错乱。** 截图里方框占一行、文字掉到第二行，文字颜色也偏灰。用 CDP 读
+`getComputedStyle` 才确认 `display` 是 `block`（预期 `flex`），根因是 CSS 特异性：
+`.field label` 是 (0,1,1)，`.pick-item` 是 (0,1,0)，前者压过后者。
+
+```css
+/* 选择器必须带 `.field label` 前缀：`.field label` 特异性是 (0,1,1)，比单独的
+   `.pick-item`(0,1,0) 高，会把这里的 display:flex 覆盖成 block —— 实测表现是
+   勾选框占一行、文字掉到第二行，且文字颜色被换成 .field label 的 --text-3。 */
+.pick-item, .field label.pick-item { display: flex; ... }
+```
+
+**② 状态迁移表没有起点也没有流向。** 规则表单里状态迁移表的第一行是 `CANCELLED`。
+根因在响应层：`_send()` 用了 `sort_keys=True`，把
+`task_state_machine.transitions` 按字母序排了。
+
+**映射的顺序本身是业务语义。** 全局排序键把"PENDING 是起点"这条信息删掉了，规则表单
+照这个顺序渲染，读起来就是一堆无向的箭头。修法是响应层不排序，审计摘要的稳定性在
+`auditor` 内部单独 `sort_keys` 保证——那处保留。前端再加一道：按 `sch.states` 定序，
+不信对象键序。
+
+**③ 五个自由文本字段全空白，看起来像功能没做完。** 新建类型表单上
+`artifact_format` / `hash_algorithm` 等字段用 `datalist` 给建议值，但 datalist 的候
+选**必须聚焦并输入才展开**，静态截图里一个都看不见。改法是把建议值摊成可点 chip：
+
+```javascript
+h += '<div class="field"><label>工件格式</label>' +
+  freeField("t-af", t.artifact_format, sug.artifact_format, "ko_or_dtb") +
+  '<div class="hint">自由文本（框架不校验取值集合）；点是其它类型用过的值</div></div>';
+```
+
+实测点第一个 chip，`t-af` 从 `""` 变 `"deb_or_rpm"`。**建议值要看得见才叫建议值**，
+藏在交互后面等于没有。
+
+### 41.8 顺带压出来的审计轮转三个竞态
+
+写 S19 需要用多进程并发造审计事件，就顺手做了一轮极限压测：6 进程 × 30 条、
+`max_events=2`（几乎每条都触发轮转）。**10 轮里 7 轮链断裂**，断点特征是
+`event_id` 从 **E298 跳回 E3**。
+
+链条断在文件边界，而两段各自看都连续 —— 这是最难排查的损坏形态。查出三个独立缺陷：
+
+**① 事件序号会回退。** `_last_seq` 有四处 `if seq: self._last_seq = seq`。只要某次
+从**落后的视图**里读到一条旧事件（活动段已被别人轮转换掉、本地 offset 还指着它），
+序号就回退，接下来的接链事件写成 E3。事件序号是"跨段单调"的，实现上就必须真的单调：
+
+```python
+def _bump_seq(self, seq):
+    """抬高全局事件序号，**只增不减**。"""
+    if seq and seq > self._last_seq:
+        self._last_seq = seq
+```
+
+**② 接链基准取的是内存视图，不是磁盘末条。** 内存视图可能落后于本段实际内容（别人
+写过、我们没读到），那新段首条就指向一条早不在段尾的事件：
+
+```python
+# 接链基准取自**刚封存的那个文件**，不取内存视图。
+# 磁盘末条才是事实。
+tail = _last_event(target)
+if tail is not None:
+    prev_hash = tail.hash
+    self._bump_seq(_seq_of(tail.event_id))
+```
+
+**③ 轮转被误判成截断。** `_on_shrink` 原来的判据是进程内 `_segment` 计数，别人轮转
+后计数不变，于是判定"文件被截短了"——后果是把 `_base_hash` 打回 `GENESIS`，自己动
+手把链接改坏一次。
+
+新判据只看磁盘事实：**是否读到了比我已知序号更大的事件**。两处都要看：
+
+- 封存段末条序号更大 —— 别人封存了包含我未见到事件的新段；
+- 活动段首条序号更大 —— 别人封存了**恰好只含我写过的事件**的那个段，此时封存段末条
+  序号与我相等，只看上一处会漏判（实测：slow 写 3 条、fast 用 `max_events=3` 轮转，
+  正好命中）。
+
+且不再把 `_base_hash` 打回 `GENESIS`：即使真被截断，后续事件也要从**已知的上一条
+哈希**往后接，`_truncated` 已经足够让 `chain_valid()` 报假。
+
+修完后还剩下进程崩溃：10 轮里 4 轮各崩 1~2 个进程，链没坏，但那些进程的 30 条业务事
+件全丢了 —— 客户端看到的是"写审计时崩了"。原因是轮转是"改名 → 建新段"两步，
+`os.open` 撞上 `PermissionError`（别的进程正持有句柄）或 `FileNotFoundError`（改名恰
+在此刻完成）。两者都是瞬态：
+
+```python
+# 实测（6 进程 × 30 条、max_events=2 的极限轮转压测）：不重试时 10 轮里有
+# 4 轮各崩 1~2 个进程，链本身没坏，但那些进程的 30 条业务事件全丢了。
+for attempt in range(40):
+    try:
+        fd = os.open(path, os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o644)
+        break
+    except OSError as e:
+        last = e
+        time.sleep(0.005 * (1 + attempt // 8))
+```
+
+修复后同一压测：**12 轮 × 6 进程 × 30 条，链断裂 0/12、进程崩溃 0/12**，每轮
+`events=358`、`segments=179`。
+
+三个缺陷各配一条回归断言（`tests/test_audit_rotation.py`）。第二条的注释写明了它防的
+是什么：
+
+> 直接读文件断言，不信任何 API 自述。取内存视图时，只要视图比段实际内容落后一条，
+> 新段首条就指向一条早不在段尾的事件 —— 链在文件边界断掉，而两段各自看都连续。
+
+读文件时**刻意不转成 `AuditEvent`**：这条用例验证的是"落盘字节里写了什么"，走
+`_event_from` 会把被测的解析层也拉进断言链路，解析层的偏差反而被掩盖。
+
+### 41.9 这一轮的验证
+
+| 项 | 数量 | 变化 |
+|---|---|---|
+| 单元测试 | 143 | +2（序号单调、每段接链指向磁盘末条） |
+| `verify/web_e2e.py` | 276 项全通过 | 新增 S19（9 组断言） |
+| `verify/web_browser_check.py` | 42 项全通过 | 新增 5b（表单渲染 15 项） |
+| 审计轮转压测 | 12/12 | 链断裂 0、进程崩溃 0 |
+| 浏览器截图 | +3 张 | `05b-type-form.png` / `05b-type-form-modal.png` / `05c-rule-form.png` / `05c-rule-lock.png` |
+
+S19 覆盖九组：模板选项接口（入口/阶段/六类引擎常量/八项声明/建议取值）、表单建类型、
+五类字段级错误、表单改规则（含三块未覆盖契约保留）、两个入口清单互不覆盖、多选导入
+（含 shebang 与规范化）、覆盖保护、路径穿越、审计留痕。
+
+这一轮还修了截图本身的两处问题。一是弹窗在页面顶部、整页图里只占三分之一高度，
+锁定项那几行小字在图上不到 10 像素高 —— 图存在，却读不出"状态迁移从哪个状态开始"。
+给 `shot()` 加了 `selector` 参数，用 CDP 的 `clip` 只拍 `.modal-card` 的范围：
+
+```python
+# 为什么需要这个：图存在，但读不出"状态迁移从哪个状态开始"。给人看的证据
+# 必须能看清它想证明的东西。
+if rect and rect.get("width") and rect.get("height"):
+    params["clip"] = {"x": rect["x"], "y": rect["y"],
+                      "width": rect["width"], "height": rect["height"], "scale": 1}
+```
+
+二是第一次拍锁定块时滚到了**第一个** `locked-box`（状态迁移表），下面六项核对刚好
+被挡在滚动区外，图里只有一半证据；而且上一步"类型模板已创建"的 toast 还盖在弹窗底
+部按钮上，看起来像保存按钮被什么挡住了。改成滚到第二块、并 `wait_for` toast 消失。
+
+`web_browser_check.py` 的 5b 有一项值得单说：**断言"状态集合没做成可编辑输入"**。
+这是反向断言 —— 不是检查某个东西存在，而是检查某个东西**不存在**。锁定项一旦被误
+做成输入框，`validate_contract` 会在保存时报红，但那时用户已经填了半小时表单。
+
+### 41.10 收尾时踩到的一次偶发失败：系统临时端口池
+
+全量回归时 `web_e2e.py` 报了一次：
+
+```
+RuntimeError: 端口 54598 已被占用，无法启动 paritystate。
+```
+
+单跑永远绿，连跑偶尔红。查下去发现是脚本自己造的竞态：六处取端口都写成
+`sock.bind(("127.0.0.1", 0)); port = sock.getsockname()[1]; sock.close()`。
+
+`bind(0)` 让**内核**在临时端口池（Windows 是 49152–65535）里挑一个，`close()` 之后
+那个端口立刻回到池子里。从 close 到子进程真正 bind 之间的几百毫秒里，任何一条出站
+连接都可能被内核分到同一个端口 —— 子进程于是 bind 失败。54598 正好在池里。
+
+这条链上原本有一道防线：`start()` 会先 `_port_free()` 探一次，不通就报错，
+而不是假定启动成功了。那道防线是对的（不然会连上别人的服务，断言全跑在别人的数据
+上），但它只能把「静默跑错」变成「明确报错」，消除不了竞态。真正的修法是**不去池里
+挑**：
+
+```python
+def _free_port(tries=200):
+    """取一个大概率能用的本地端口，**刻意避开系统临时端口池**。"""
+    for _ in range(tries):
+        pt = random.randint(24000, 32000)
+        if _port_free(pt):
+            return pt
+```
+
+24000–32000 在系统临时端口池之外，内核不会把它发给普通连接。`_pick_port_base()`
+早就在用 18300–23000，属于同一个思路 —— 只是当初没把其余六处一起改掉。同样的写法在
+`multiprocess_e2e.py` / `review_v29.py` / `_probe_settings.py` 里各有一份，一并换掉了。
+改完连跑三次 `web_e2e.py`（276 项）+ 全量 20 个脚本，全绿。
+
+顺带说一句这类「偶发」该怎么对待：**偶发失败和真缺陷一样会吃掉可信度**。一次偶发之
+后，下一次真的失败就会被当成「又是偶发」重跑掉。所以要么修掉，要么把原因写进注释；
+留着不修等于给整套验证埋一个「会被忽略」的开关。
+
+### 41.11 七条教训
+
+- **倒推比正推有用。** 正推是"我有什么接口就做什么界面"，倒推是"用户要造东西，卡在
+  哪"。四个功能倒推出七处后端缺口 —— 缺的都不在界面上。
+- **表单是第二个真相源的天然温床。** 任何"前端手抄一份选项"的地方，都会在下次后端
+  变更时静默失效。选项必须由后端给，包括看起来像常量的东西。
+- **声明与实现脱钩比缺失更坏。** 缺失会被发现，骗人的声明有签名。要么让它生效，要么
+  让它变成断言 —— 不能让它自由飘着。
+- **只读字段不渲染，不等于不提交。** 该原样回传的东西必须显式携带，否则"保
+  留式合并"会把空列表当成用户的清空意图。
+- **顺序是业务语义。** `sort_keys=True` 这种"无害的稳定性优化"，会把状态机的起点和
+  流向一起删掉。
+- **能通过检查的缺陷最危险。** 覆盖式写盘通过了 `validate_contract`、`sort_keys`
+  通过了所有 JSON 断言、`datalist` 候选在所有截图里都"看不见"。三处都不是报错，而是
+  看起来正常。
+- **偶发失败也要修，不能重跑到绿。** 一次偶发之后，下一次真失败会被当成「又是偶发」
+  重跑掉 —— 留着不修等于给整套验证埋一个会被忽略的开关。

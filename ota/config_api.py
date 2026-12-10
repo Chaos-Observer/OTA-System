@@ -733,6 +733,146 @@ def _script_refs(config_root: str, set_id: str, version: str) -> List[str]:
     return out
 
 
+_SHEBANG = {".py": "#!/usr/bin/env python3", ".sh": "#!/bin/sh"}
+
+
+def _canonical_entry(base: str, content: str) -> Tuple[str, str, str]:
+    """把「用户手里的文件名」规范成「框架契约名」。返回 (落盘名, 内容, 说明)。
+
+    为什么需要这一步
+    ----------------
+    框架的入口契约是**无扩展名**的文件名（`precheck`、`apply_update`），而
+    真实工程里这些脚本几乎都叫 `precheck.py`。实测验过：直接导入 `precheck.py`
+    会写进目录，但 `validate_script_dir` 逐个找 `precheck` 找不到，报"缺七个入口" ——
+    用户会认为"我明明都选了"。
+
+    第二道坎是可执行位。Windows 上没有 chmod +x 这回事，框架靠 **shebang**
+    判断怎么启动（`_launch_declared`）；而一块刚从 IDE 里存出来的 `.py` 通常
+    没有 shebang。所以按扩展名补一行。
+
+    只对"扩展名去掉后正好是契约入口名"的文件生效：
+      `precheck.py`  -> `precheck`（补 python shebang）
+      `apply_update.sh` -> `apply_update`（补 sh shebang）
+      `_helper.py`   -> 原样保留（辅助模块，不是入口）
+    已经叫 `precheck` 的不动 —— 它可能本来就是带 shebang 的脚本。
+    """
+    for ext, line in _SHEBANG.items():
+        if not base.endswith(ext):
+            continue
+        stem = base[:-len(ext)]
+        if stem not in ENTRYPOINTS:
+            return base, content, ""
+        body = content if content.endswith("\n") else content + "\n"
+        if body.lstrip("\ufeff").startswith("#!"):
+            return stem, body, "%s → %s（已带 shebang）" % (base, stem)
+        return stem, line + "\n" + body, "%s → %s（补了 %s）" % (base, stem, line)
+    return base, content, ""
+
+
+def import_script_files(config_root: str, set_id: str, version: str,
+                        files: List[Dict], state_root: str = "",
+                        overwrite: bool = False) -> Dict:
+    """从"用户选中的一批文件"导入脚本集（不必先打包成 zip）。
+
+    为什么需要这条路
+    ----------------
+    zip 上传要求用户先把七个入口打包 —— 在 Windows 资源管理器里做这件事是
+    "全选 → 右键 → 压缩"，而压缩工具常常多套一层目录、或把隐藏文件带进去，
+    于是"明明传了"却提示缺入口。用户的心智是"我有这几个脚本文件，选进来"，
+    界面就该接受这个形状。
+
+    与 zip 的关系
+    -------------
+    **走完全相同的白名单与落盘逻辑**（`script_file_ok` / 九个契约文件 /
+    .py/.sh 辅助模块 / 体积上限 / 覆盖检查）。两条入口如果各写一套判断，
+    就会出现"zip 能过、多选不能过"的荒谬差异 —— 本项目已经把"两份清单"
+    踩过好几次。
+
+    与 zip 的差别只有两处，都是"少了一层包装"带来的：
+      1. 没有目录结构，所以不存在 zip-slip：文件名直接校验，路径永远由
+         set_id/version + 合法文件名决定。
+      2. 每个文件自带原文，不需要解压，所以没有压缩炸弹。
+    """
+    known = set(ENTRYPOINTS) | {SCRIPT_META, SCRIPT_SIM}
+    if not isinstance(files, list) or not files:
+        raise ConfigApiError("没有选中任何文件")
+    if len(files) > MAX_SET_FILES:
+        raise ConfigApiError("文件过多（上限 %d 个）" % MAX_SET_FILES, 413)
+
+    d = _script_dir(config_root, set_id, version)
+    picked: Dict[str, str] = {}
+    skipped: List[str] = []
+    renamed: List[str] = []
+    total = 0
+    for item in files:
+        if not isinstance(item, dict):
+            raise ConfigApiError("files 的每一项必须是对象")
+        raw = str(item.get("name") or "").replace("\\", "/")
+        parts = [x for x in raw.split("/") if x not in ("", ".")]
+        # 浏览器给的 name 理论上是纯文件名，但拖拽目录上传时可能带相对路径。
+        # 带 `..` 的一律整条拒绝并报告，不"取 basename 后照收"。
+        if ".." in parts or raw.startswith("/") or (parts and ":" in parts[0]):
+            skipped.append(raw)
+            continue
+        base = parts[-1] if parts else ""
+        if not script_file_ok(base) or not (
+                base in known or base.endswith((".py", ".sh"))):
+            skipped.append(base or raw)
+            continue
+        content = item.get("content")
+        if not isinstance(content, str):
+            raise ConfigApiError("文件 %s 的内容不是文本" % base)
+        # 入口名规范化：`precheck.py` -> `precheck` 并补 shebang。
+        # 不做这一步，用户选了一堆脚本，框架却报"缺七个入口"。
+        base, content, note = _canonical_entry(base, content)
+        if note:
+            renamed.append(note)
+        size = len(content.encode("utf-8"))
+        if size > MAX_FILE_BYTES:
+            raise ConfigApiError("文件过大: " + base, 413)
+        total += size
+        if total > MAX_UNPACKED_BYTES:
+            raise ConfigApiError("总体积超限（上限 %d 字节）" % MAX_UNPACKED_BYTES, 413)
+        if base in picked:
+            # 同名两份内容不同时不能默默取后者：用户不知道哪个生效。
+            # 规范化之后更容易撞名（precheck 与 precheck.py 同时选中）。
+            raise ConfigApiError("选中的文件里有重名（规范化后）: " + base)
+        picked[base] = content
+
+    if not picked:
+        raise ConfigApiError("没有可识别的文件（需要七个入口或 "
+                             "script.yaml / simulation.yaml）")
+
+    existed = sorted(f for f in picked if os.path.isfile(os.path.join(d, f)))
+    if existed and not overwrite:
+        raise ConfigApiError("已存在同名文件（需显式覆盖）: " + ", ".join(existed), 409)
+
+    created_dir = not os.path.isdir(d)
+    os.makedirs(d, exist_ok=True)
+    written: List[str] = []
+    rejected: List[str] = []
+    for fname in sorted(picked):
+        try:
+            write_script_file(config_root, set_id, version, fname, picked[fname],
+                              state_root=state_root, allow_create=True)
+        except ConfigApiError as e:
+            rejected.append("%s: %s" % (fname, e.msg))
+            continue
+        written.append(fname)
+    if not written:
+        if created_dir:
+            shutil.rmtree(d, ignore_errors=True)
+        raise ConfigApiError("导入失败：" + "; ".join(rejected))
+
+    return {"set_id": set_id, "version": version,
+            "dir": os.path.relpath(d, config_root).replace("\\", "/"),
+            "written": written, "rejected": rejected, "skipped": skipped,
+            "renamed": renamed,
+            "missing": [e for e in ENTRYPOINTS
+                        if not os.path.isfile(os.path.join(d, e))],
+            "errors": validate_script_dir(d)}
+
+
 def import_script_zip(config_root: str, set_id: str, version: str, data: bytes,
                       state_root: str = "", overwrite: bool = False) -> Dict:
     """从 zip 内容导入一个脚本集目录。
