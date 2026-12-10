@@ -5,7 +5,7 @@
 var S = {
   meta: null, overview: null, instances: [], archives: [], runs: [], audit: null,
   auditRecent: null, auditPageData: null, bundleResult: null,
-  plan: null, files: [], cfgFiles: [], scripts: null, rules: null, types: [],
+  plan: null, files: [], cfgFiles: [], scripts: null, rules: null, types: [], bundles: [],
   manifests: [], ops: null,
   caps: null, catalog: [], current: null, view: "dash", auto: true, busy: false,
   filters: { inst: "", instState: "all", arch: "", run: "", runState: "all", runInstance: "",
@@ -65,17 +65,18 @@ var EVENT_LABEL = {
   notify_failed: "通知发送失败", retry_resumed: "重试恢复"
 };
 
-/* 状态枚举的中文名。界面是中文的，但排查时要能对回英文枚举 —— 所以中文放在
-   可见文字里，英文放 title，鼠标停一下就能看到。
-   UNKNOWN 在级联语义里是"还没有子节点上报"，不是"出错"，单独给准确说法。 */
-var STATUS_LABEL = {
-  SUCCESS: "成功", DEGRADED: "降级", ABORTED: "中止", FAILED: "失败",
-  RUNNING: "进行中", PENDING: "待执行", UNKNOWN: "未上报",
-  APPROVED: "已批准", REJECTED: "已拒绝", CANCELLED: "已取消",
-  WAIT_CONFIRM: "待确认", RETRYING: "重试中",
-  INFO: "提示", WARN: "警告", ERROR: "错误", CRITICAL: "严重"
-};
-function statusLabel(s) { return STATUS_LABEL[s] || s || "未上报"; }
+/* 状态枚举的中文名已全部挪到 text.js 的 ENUM（run_status / task_state /
+   approval_state / alert_level）。界面是中文的，但排查时要能对回英文枚举 ——
+   所以中文放可见文字，英文放 title（见 badge()），鼠标停一下就能看到。
+   UNKNOWN 在级联语义里是"还没有子节点上报"，不是"出错"，text.js 里单独给说法。 */
+/* 状态徽标的中文名。这张表原来在 app.js 里另写了一份（STATUS_LABEL），
+   和 text.js 的 ENUM 三处重叠：加一个状态要记着改两张表，漏一边界面就冒英文。
+   现在只保留 text.js 一处，这里只是转发 + 兜住空值。 */
+function statusLabel(s) {
+  if (!s) return "未上报";
+  if (T.statusLabel) return T.statusLabel(s);
+  return s;
+}
 
 var ICONS = {
   box: '<svg viewBox="0 0 24 24"><path d="M21 8l-9-5-9 5v8l9 5 9-5V8z"/><path d="M3 8l9 5 9-5"/><path d="M12 13v8"/></svg>',
@@ -104,6 +105,51 @@ function esc(v) {
   });
 }
 function icon(name) { return ICONS[name] || ""; }
+
+/* ---------- 文案与术语（数据在 text.js，逻辑在这里） ----------
+   术语用「词 + 虚线下划线 + ?」，鼠标停住有解释、聚焦也读得到。
+   为什么不做成点击弹窗：解释要"顺手看到"，点一下才能看的东西没人点。 */
+var T = (typeof window !== "undefined" && window.OTA_TEXT) || {};
+function enumT(group, v) {
+  if (!T.enumLabel) return String(v == null ? "" : v);
+  return T.enumLabel(group, v);
+}
+function statusHint(v) {
+  return (T.ENUM && T.ENUM.status_hint && T.ENUM.status_hint[v]) || "";
+}
+/* 要不要在状态旁边补一句"这意味着什么"。只有需要人动手的状态才补：
+   成功的单也补一句"已经完成，不用管"，表格会整体变高，反而更难扫。 */
+function needsLook(v) { return v === "DEGRADED" || v === "ABORTED" || v === "FAILED"; }
+/* 中止阈值是 0~1 的失败率上限，直接显示 `1` 没人看得懂。
+   1 表示"失败率超过 100% 才停"，也就是永不因失败率中止 —— 这句话必须说出来，
+   否则用户以为设了 1 就是"非常严格"。 */
+function abortText(v) {
+  var x = Number(v);
+  if (!isFinite(x) || x >= 1) return "失败率不中止";
+  if (x <= 0) return "一台失败就中止";
+  return "失败率超 " + Math.round(x * 100) + "% 就中止";
+}
+/* 术语：term("run") → <span class="term" title="…">切换单<sup>?</sup></span>
+   rel 那行也塞进 title，因为现场最常见的追问是"它跟谁有关"。 */
+function term(key, text) {
+  var t = (T.TERMS || {})[key];
+  if (!t) return esc(text || key);
+  var tip = t.name + "：" + t.what + "\n\n为什么要有它：" + t.why + "\n" + (t.rel || "");
+  return '<span class="term" tabindex="0" title="' + esc(tip) + '">' +
+    esc(text || t.name) + "<sup>?</sup></span>";
+}
+/* 一键把某个枚举值翻成中文，翻不出来时**带标记**显示原值。
+   带标记是为了让漏翻译在界面上看得见、也让测试抓得到 —— 静默显示原值
+   会让"界面里混英文"变成一种习惯。 */
+function enumBadge(group, v) {
+  if (v === undefined || v === null || v === "") return '<span class="faint">—</span>';
+  var known = T.hasEnum ? T.hasEnum(group, v) : true;
+  var label = enumT(group, v);
+  return known
+    ? '<span class="enum-ok">' + esc(label) + '</span>'
+    : '<span class="enum-raw" title="这个值还没有中文名，请在 text.js 的 ENUM 里补上">' +
+      esc(label) + "</span>";
+}
 function fmtTime(v) {
   if (!v) return "—";
   var d = new Date(v);
@@ -125,7 +171,12 @@ function relTime(v) {
 }
 function shortId(v) {
   v = String(v || "");
-  return v.length > 26 ? v.slice(0, 15) + "…" + v.slice(-6) : v;
+  // RUN-20261210164156-0004-T2 这种 ID 里，真正能区分的是**末段**（-T2 / -0004）：
+  // 前 15 个字符是所有同类 ID 共有的时间戳，截前面等于把区分度截掉了。
+  // 所以保留头部少量 + 末段完整，比等长截断有用。
+  if (v.length <= 26) return v;
+  var tail = v.slice(-8);
+  return v.slice(0, 12) + "…" + tail;
 }
 function shortHash(v) {
   v = String(v || "");
@@ -304,6 +355,32 @@ function go(view, skipHistory) {
   if (view === "config" && !S.plan) loadConfig();
 }
 
+/* 每页顶部的引导条。
+   用户的评价是「可理解性太差」，而"理解"的成本主要花在三件事上：
+     这页是干什么的 / 我该按什么顺序点 / 出了这个状态意味着什么。
+   引导条就回答前两件，第三件由状态徽标的 title 承担。
+
+   做成可折叠而不是常驻大段文字：老手看过一次就该能收起来，否则每页顶部
+   都压着一块说明，反而更难用。折叠状态记在 localStorage，按视图分别记。 */
+function introBar(view) {
+  var it = (T.VIEW_INTRO || {})[view];
+  if (!it) return "";
+  var collapsed = localStorage.getItem("ota.intro." + view) === "off";
+  var steps = (it.steps || []).map(function (x, i) {
+    return '<li><b>' + (i + 1) + "</b>" + esc(x) + "</li>";
+  }).join("");
+  return '<div class="view-intro' + (collapsed ? " collapsed" : "") + '" data-intro="' + view + '">' +
+    '<button class="intro-toggle" type="button" data-action="toggle-intro" data-view="' + view + '"' +
+    ' aria-expanded="' + (collapsed ? "false" : "true") + '"' +
+    ' title="' + (collapsed ? "展开本页说明" : "收起本页说明") + '">' +
+    (collapsed ? "?" : "×") + "</button>" +
+    '<p class="intro-what">' + esc(it.what) + "</p>" +
+    (steps ? '<ol class="intro-steps">' + steps + "</ol>" : "") +
+    (it.next ? '<p class="intro-next">下一步：' + esc(it.next) + "</p>" : "") +
+    (it.first ? '<p class="intro-first">' + esc(it.first) + "</p>" : "") +
+    "</div>";
+}
+
 function renderView(view) {
   if (view === "dash") renderDash();
   else if (view === "instances") renderInstances();
@@ -315,6 +392,13 @@ function renderView(view) {
   else if (view === "system") renderSystem();
   else if (view === "bundle") renderBundle();
   else if (view === "simulation") renderSimulation();
+  /* 引导条必须在渲染**之后**插入：各页的渲染函数都是直接给 section 赋 innerHTML，
+     先插再渲染会被整段覆盖掉（第一版就是这样，统计脚本里 hasIntro 全是 False）。
+     后续的局部重渲染（筛选、翻页）只动行容器，不会碰 section，所以只在切页时补齐。 */
+  var sec = $("v-" + view);
+  if (sec && !sec.querySelector(".view-intro") && (T.VIEW_INTRO || {})[view]) {
+    sec.insertAdjacentHTML("afterbegin", introBar(view));
+  }
 }
 
 function setTheme(theme) {
@@ -346,7 +430,10 @@ async function refresh(opts) {
     // config/list 与 scripts，配置页会在下一次刷新后突然变成"没有文件"。
     var cfgJobs = (S.view === "config" || !S.plan) ? [api("config/plan"), api("config/list"),
       api("config/rules"), api("config/types"), api("config/manifests"), api("scripts")] : [];
-    var res = await Promise.all(jobs.concat(cfgJobs));
+    // 迁移包页要列出已有的包：让用户手打文件名是这一页最不友好的地方，
+    // 而后端本来就有 bundle/list。只在迁移包页取，别的页面不多付一次请求。
+    var bJobs = S.view === "bundle" ? [api("bundle/list")] : [];
+    var res = await Promise.all(jobs.concat(cfgJobs).concat(bJobs));
     S.meta = res[0]; S.overview = res[1]; S.instances = res[2]; S.archives = res[3];
     S.runs = res[4]; S.audit = res[5]; S.auditRecent = res[5];
     S.ops = res[6]; S.caps = res[7]; S.catalog = res[8];
@@ -354,6 +441,7 @@ async function refresh(opts) {
       S.plan = res[9]; S.cfgFiles = res[10]; S.rules = res[11];
       S.types = res[12]; S.manifests = res[13]; S.scripts = res[14];
     }
+    if (bJobs.length) S.bundles = res[9 + cfgJobs.length] || [];
     syncChrome();
     if (!(opts.silent && isEditing())) renderView(S.view);
     if (drawerOpen() && S.current) openRun(S.current.run_id, true).catch(function () {});
@@ -397,9 +485,22 @@ function syncChrome() {
 }
 
 /* ---------- 仪表盘 ---------- */
-function kpi(label, value, foot, iconName, cls, text) {
-  return '<div class="kpi ' + (cls || "") + (text ? " text" : "") + '"><div class="kpi-label">' + icon(iconName) + esc(label) +
-    '</div><div class="kpi-value">' + esc(value) + '</div><div class="kpi-foot">' + esc(foot) + "</div></div>";
+/* KPI 卡可点下钻。
+   原来这四张卡只是数字 —— 用户看到「切换单 4」，想知道是哪 4 张，只能自己去
+   左边导航再找一遍。能点的数字比不能点的数字有用得多，代价只是多一个 tabindex。 */
+function kpi(label, value, foot, iconName, cls, text, goto) {
+  var tag = goto ? "button" : "div";
+  return "<" + tag + ' class="kpi ' + (cls || "") + (text ? " text" : "") +
+    (goto ? " clickable" : "") + '"' +
+    (goto ? ' type="button" data-action="go" data-tab="' + esc(goto) + '" title="查看详情"' : "") +
+    // label 可能是 term() 生成的 HTML（带术语角标），含标签时不再转义 ——
+    // 直接 esc() 会把 <span> 当文本显示出来。
+    '><div class="kpi-label">' + icon(iconName) +
+    (label.indexOf("<") >= 0 ? label : esc(label)) +
+    // foot 同理：需要把"待审批 1""降级 2"这类要人动手的数字标红，
+    // 所以含标签时按 HTML 透传，纯文本仍然转义。
+    '</div><div class="kpi-value">' + esc(value) + '</div><div class="kpi-foot">' +
+    (foot.indexOf("<") >= 0 ? foot : esc(foot)) + "</div></" + tag + ">";
 }
 
 function renderDash() {
@@ -409,11 +510,26 @@ function renderDash() {
     return n + ((i.device_selector && i.device_selector.member_snapshot) || []).length;
   }, 0);
   var active = S.runs.filter(function (r) { return !r.closed; });
+  // 副文本要能回答"这个数字里有没有需要我处理的"：只写"在途 2 · 已关闭 2"
+  // 看不出有没有卡住的单，所以补上"待审批"和"降级"这两个要人动手的数。
+  var pending = S.runs.filter(function (r) {
+    return !r.closed && (r.approval_state === "PENDING" || r.approval_state === "WAIT_CONFIRM");
+  }).length;
+  var degraded = S.runs.filter(function (r) {
+    return r.status === "DEGRADED" || r.status === "ABORTED";
+  }).length;
   var h = '<div class="kpi-grid">' +
-    kpi("OTA 实例", o.instances || 0, "锁定 " + locked + " · 成员 " + members + " 台", "box", "accent") +
-    kpi("版本档", o.archives || 0, "不可变发布", "layers", "") +
-    kpi("切换单", o.runs || 0, "在途 " + active.length + " · 已关闭 " + ((o.runs || 0) - active.length), "refresh", "warn") +
-    kpi("审计事件", o.audit_events || 0, o.chain_valid ? "哈希链有效" : "哈希链异常", "audit", o.chain_valid ? "ok" : "danger") +
+    kpi(term("instance", "OTA 实例"), o.instances || 0,
+        "锁定 " + locked + " · 成员 " + members + " 台", "box", "accent", false, "instances") +
+    kpi(term("archive", "版本档"), o.archives || 0, "已发布且不可变", "layers", "", false, "archives") +
+    kpi(term("run", "切换单"), o.runs || 0,
+        "在途 " + active.length +
+        (pending ? ' · <span class="need">待审批 ' + pending + "</span>" : "") +
+        (degraded ? ' · <span class="bad">降级 ' + degraded + "</span>" : ""), "refresh",
+        degraded ? "danger" : (pending ? "warn" : ""), false, "runs") +
+    kpi(term("audit_chain", "审计事件"), o.audit_events || 0,
+        o.chain_valid ? "哈希链有效" : '<span class="bad">哈希链异常</span>', "audit",
+        o.chain_valid ? "ok" : "danger", false, "audit") +
     "</div>";
 
   h += '<div class="card"><div class="card-head"><h2>最近切换单</h2>' +
@@ -492,12 +608,32 @@ function auditTimeline(limit) {
 }
 
 /* ---------- 切换单表格 ---------- */
+/* 进度百分比单独看没有信息量：97% 可能是"一台在等确认"，也可能是"两台失败"。
+   这行小字回答"剩下的在等什么"。 */
+function progressTip(s, waves) {
+  s = s || {};
+  var total = s.total || 0;
+  if (!total) return "没有设备任务";
+  var parts = [];
+  var names = { success: "成功", rejected: "被拒", wait_confirm: "待确认",
+                cancelled: "已取消", running: "进行中", pending: "待下发",
+                failed: "失败", retrying: "重试中" };
+  Object.keys(names).forEach(function (k) {
+    if (s[k]) parts.push(names[k] + " " + s[k]);
+  });
+  // s.waves 是「已完成波次/总波次」，不是台数 —— 早先写成"已完成 N 台"，
+  // 那是把波次当设备数，比不显示更容易误导。
+  var wv = waves ? " · 波次 " + waves : "";
+  if (!parts.length) return "共 " + total + " 台" + wv;
+  return "共 " + total + " 台：" + parts.join(" · ") + wv;
+}
+
 function runTable(runs, compact) {
   if (!runs || !runs.length) {
     return '<div class="table-empty">暂无切换单' + (writable() ? "，可在实例页创建。" : "。") + "</div>";
   }
   var h = '<div class="table-wrap"><table class="run-table"><thead><tr><th>切换单</th><th>实例</th><th>版本</th>' +
-    (compact ? "" : "<th>灰度</th>") + "<th>进度</th><th>状态</th><th>审批</th>" +
+    (compact ? "" : "<th>" + term("rollout", "灰度") + "</th>") + "<th>进度</th><th>状态</th><th>审批</th>" +
     (compact ? "" : "<th>创建时间</th>") + '<th class="num">操作</th></tr></thead><tbody>';
   runs.forEach(function (r) {
     var s = r.summary || {};
@@ -511,10 +647,24 @@ function runTable(runs, compact) {
       (r.kind === "rollback" ? ' <span class="badge purple plain">回退</span>' : "") + "</td>" +
       '<td class="nowrap">' + esc(r.instance_id) + "</td>" +
       "<td class=\"nowrap\">" + esc(r.from_version) + ' <span class="faint">→</span> ' + esc(r.target_version) + "</td>" +
-      (compact ? "" : '<td class="nowrap">' + esc((ro.mode || "all") + (s.waves ? " · " + s.waves : "")) + "</td>") +
-      '<td><div class="progress-row"><div class="progress ' + pc + '"><i style="width:' + pct + '%"></i></div>' +
-      "<span>" + pct + "%</span></div></td>" +
-      '<td class="nowrap">' + badge(r.status) + (r.closed ? "" : ' <span class="badge info plain">在途</span>') + "</td>" +
+      // 原来这格显示 `all · 0/1`：模式是英文枚举、波次是 "已成功台数/总台数"，
+      // 两个值用 · 粘在一起，没有任何文字说明，看的人只能猜。现在拆成
+      // 「全量」+「0/1 台」，并给出卡在哪一步。
+      // 灰度列只放模式。波次原本也挤在这一格（两行），把进度列压到读不出说明文字 ——
+      // 而波次本来就是进度信息，挪到进度的小字里更合语义，也腾出了宽度。
+      (compact ? "" : '<td class="nowrap">' + enumBadge("rollout_mode", ro.mode || "all") + "</td>") +
+      '<td><div class="progress-row"><div class="progress ' + pc + '" role="progressbar" ' +
+      'aria-valuenow="' + pct + '" aria-valuemin="0" aria-valuemax="100" ' +
+      'title="' + esc(progressTip(s, s.waves)) + '"><i style="width:' + pct + '%"></i></div>' +
+      '<span title="' + esc(progressTip(s, s.waves)) + '">' + pct + "%</span></div>" +
+      '<div class="sub">' + esc(progressTip(s, s.waves)) + "</div></td>" +
+      // 「降级 + 在途」并排看着像自相矛盾：降级说的是已有设备失败，在途说的是整单还没结束。
+      // 这两句都得解释，否则用户不知道该不该动手。只有"要人处理"的状态才加副行，
+      // 成功的单不加，免得表格整体变高、反而更难扫。
+      '<td class="nowrap">' + badge(r.status) +
+      (r.closed ? "" : ' <span class="badge info plain" title="切换单还没结束，任务仍在推进；这里的状态是「到目前为止」的结果">在途</span>') +
+      (compact || !needsLook(r.status) ? "" : '<div class="sub">' + esc(statusHint(r.status)) + "</div>") +
+      "</td>" +
       '<td class="nowrap">' + badge(r.approval_state) + "</td>" +
       (compact ? "" : '<td class="nowrap"><span title="' + esc(fmtTime(r.created_at)) + '">' +
         esc(relTime(r.created_at)) + "</span></td>") +
@@ -545,14 +695,20 @@ function renderRunDrawer(r, tl) {
   var body = '<div class="drawer-section"><h3>概览</h3><dl class="kv-grid">' +
     "<dt>实例</dt><dd>" + esc(r.instance_id) + "</dd>" +
     "<dt>操作者</dt><dd>" + esc(r.operator) + "</dd>" +
-    "<dt>方向 / 类型</dt><dd>" + esc(r.direction) + " · " + esc(r.kind) + "</dd>" +
+    // 抽屉里原来直接打英文原值（upgrade / switch / manual_confirm），
+    // 这是"同一件事三个名字"最伤的一处：表格里已经是中文，点开详情反而看不懂了。
+    "<dt>方向 / 类型</dt><dd>" + enumBadge("direction", r.direction) + " · " +
+    enumBadge("kind", r.kind) + "</dd>" +
     "<dt>版本</dt><dd>" + esc(r.from_version) + " → " + esc(r.target_version) + "</dd>" +
     "<dt>目标哈希</dt><dd><span class=\"hash\">" + esc(r.target_hash) + "</span>" + copyBtn(r.target_hash || "") + "</dd>" +
-    "<dt>状态</dt><dd>" + badge(r.status) + " · " + (r.closed ? "已关闭" : "在途") + "</dd>" +
+    "<dt>状态</dt><dd>" + badge(r.status) + " · " + (r.closed ? "已关闭" : "在途") +
+    (statusHint(r.status) ? ' · <span class="faint">' + esc(statusHint(r.status)) + "</span>" : "") + "</dd>" +
     "<dt>审批</dt><dd>" + badge(r.approval_state) + " · 级别 " + esc(r.approval_level || 0) +
     (r.approver ? " · " + esc(r.approver) : "") + "</dd>" +
-    "<dt>灰度</dt><dd>" + esc((r.rollout || {}).mode || "all") +
-    " · 波次 " + esc(s.waves || "—") + " · 中止阈值 " + esc((r.rollout || {}).abort_threshold) + "</dd>" +
+    "<dt>" + term("rollout", "灰度") + "</dt><dd>" + enumBadge("rollout_mode", (r.rollout || {}).mode || "all") +
+    " · 已推进 " + esc(s.waves || "—") + " 个波次" +
+    ' · <span title="一批里失败的比例超过这个值，就不继续下一批了">' +
+    abortText((r.rollout || {}).abort_threshold) + "</span></dd>" +
     "<dt>创建时间</dt><dd>" + esc(fmtTime(r.created_at)) + "（" + esc(relTime(r.created_at)) + "）</dd>" +
     (r.rollback_of ? "<dt>回退来源</dt><dd>" + esc(r.rollback_of) + "</dd>" : "") +
     "</dl></div>";
@@ -564,17 +720,29 @@ function renderRunDrawer(r, tl) {
     '<div class="wave-strip">' + waveStrip(r) + "</div></div>";
 
   body += '<div class="drawer-section"><h3>设备任务</h3><div class="table-wrap"><table><thead><tr>' +
-    "<th>设备 / 任务</th><th>状态</th><th>阶段</th><th>进度</th><th>尝试</th><th>错误码</th><th>租约</th>" +
+    "<th>设备 / 任务</th><th>状态</th><th>阶段</th><th>进度</th>" +
+    "<th>尝试</th><th>错误码</th><th>" + term("lease", "租约") + "</th>" +
     "</tr></thead><tbody>";
   (r.tasks || []).forEach(function (t) {
     var p = t.state === "SUCCESS" ? 100 : (t.progress >= 0 ? Math.round(t.progress) : 0);
     var pc = t.state === "SUCCESS" ? "ok" : (t.state === "FAILED" || t.state === "REJECTED" ? "err"
       : (t.state === "WAIT_CONFIRM" || t.state === "RETRYING" ? "warn" : ""));
     body += "<tr><td><strong>" + esc(t.device_id) + "</strong><div class=\"sub mono\">" + esc(shortId(t.task_id)) + "</div></td>" +
-      "<td>" + badge(t.state) + "</td><td>" + esc(t.stage || "—") + "</td>" +
+      "<td>" + badge(t.state) + "</td>" +
+      // 阶段是脚本自报的，可能冒出约定外的新值；enumBadge 会把没词条的值高亮，提醒补 text.js
+      "<td>" + enumBadge("stage", t.stage) + "</td>" +
       '<td><div class="progress-row"><div class="progress ' + pc + '"><i style="width:' + p + '%"></i></div>' +
       "<span>" + p + "%</span></div></td>" +
-      '<td class="num">' + esc(t.attempts || 0) + "</td><td>" + (t.error_code ? esc(t.error_code) : "—") +
+      '<td class="num">' + esc(t.attempts || 0) + "</td>" +
+      // 错误码原来只显示原样字符串（PRECHECK_REJECTED），现场得回文档查。
+      // 后端已经带上归类后的中文说明、规范码与是否可重试，这里直接铺开：
+      // 中文说明在前，规范码在后，可重试的口径一并给出 —— 决定要不要动手就看这句。
+      '<td class="nowrap">' + (t.error_code
+        ? '<strong class="bad">' + esc(t.error_text || t.error_code) + "</strong>" +
+          '<div class="sub mono">' + esc(t.error_code_norm || t.error_code) +
+          (t.error_retryable === true ? " · 可重试" : t.error_retryable === false ? " · 需人工处理" : "") +
+          "</div>"
+        : "—") + "</td>" +
       "</td><td>" + (t.claimed_by ? esc(t.claimed_by) + '<div class="sub">' + esc(relTime(t.lease_until ? new Date(t.lease_until * 1000).toISOString() : "")) + "</div>" : "—") + "</td></tr>";
   });
   body += "</tbody></table></div></div>";
@@ -628,7 +796,7 @@ function waveStrip(r) {
     g.forEach(function (t) {
       var k = t.state === "SUCCESS" ? "ok" : (t.state === "FAILED" || t.state === "REJECTED" ? "err"
         : (t.state === "WAIT_CONFIRM" || t.state === "RETRYING" ? "warn" : (t.state === "RUNNING" ? "run" : "")));
-      h += '<i class="' + k + '" title="' + esc(t.device_id + " · " + t.state) + '"></i>';
+      h += '<i class="' + k + '" title="' + esc(t.device_id + " · " + enumT("task_state", t.state)) + '"></i>';
     });
     h += "</div></div>";
   });
@@ -689,7 +857,9 @@ function renderInstanceRows() {
     return;
   }
   var h = '<div class="card"><div class="card-body tight"><div class="table-wrap"><table class="inst-table"><thead><tr>' +
-    "<th>实例</th><th>类型模板</th><th>目标版本</th><th>成员</th><th>策略</th><th>状态</th>" +
+    "<th>" + term("instance", "实例") + "</th><th>" + term("type_template", "类型模板") + "</th>" +
+    "<th>" + term("archive", "目标版本") + "</th><th>成员</th>" +
+    "<th>策略</th><th>状态</th>" +
     '<th class="num">操作</th></tr></thead><tbody>';
   list.forEach(function (i) {
     var members = ((i.device_selector || {}).member_snapshot || []);
@@ -700,10 +870,22 @@ function renderInstanceRows() {
       '<td class="nowrap">' + esc(((i.target_version_ptr || {}).version) || "—") +
       '<div class="sub">' + esc(((i.target_version_ptr || {}).version_set) || "") + "</div></td>" +
       "<td>" + members.length + ' 台<div class="sub truncate" style="max-width:180px">' + esc(members.slice(0, 3).join(", ")) + (members.length > 3 ? "…" : "") + "</div></td>" +
-      '<td><span class="sub">超时 ' + esc(st.timeout_sec) + "s · 重试 " + esc(st.retry_count) + " · 并发 " +
-      esc(st.concurrency || "∞") + "</span><div class=\"sub\">" + (st.require_approval ? "需审批 L" + esc(st.approval_level || 1) : "免审批") +
-      " · " + esc(st.rollback_mode || "manual_confirm") + "</div></td>" +
-      "<td>" + (i.locked_by ? '<span class="badge warn">锁定</span><div class="sub mono">' + esc(shortId(i.locked_by)) + "</div>" : badge("SUCCESS", "可用")) + "</td>" +
+      '<td><span class="sub" title="设备无响应超过这个时长就判为失效，允许重试">超时 ' +
+      esc(st.timeout_sec) + "s</span> · " +
+      '<span class="sub" title="单台失败后自动重试几次；0 表示不自动重试">重试 ' +
+      esc(st.retry_count) + "</span> · " +
+      '<span class="sub" title="同时下发几台；∞ 表示全量并行">并发 ' +
+      esc(st.concurrency || "∞") + "</span>" +
+      '<div class="sub">' + (st.require_approval
+        ? "需审批 L" + esc(st.approval_level || 1) : "免审批") +
+      " · " + enumBadge("rollback_mode", st.rollback_mode || "manual_confirm") + "</div></td>" +
+      // 锁定要显示成"能被谁理解"的东西：原来是一串 RUN-2026...0003，看的人
+      // 只知道"被锁了"，不知道该去哪。这里点一下直接跳到那张切换单。
+      "<td>" + (i.locked_by
+        ? '<span class="badge warn">锁定中</span><div class="sub">由 <button class="link" ' +
+          'data-open-run="' + esc(i.locked_by) + '" title="点开这张切换单">' +
+          esc(shortId(i.locked_by)) + "</button> 占用</div>"
+        : badge("SUCCESS", "可用")) + "</td>" +
       '<td class="num"><div class="row-actions">' +
       '<button class="btn btn-sm" data-action="new-run" data-instance="' + esc(i.instance_id) + '"' + (i.locked_by || !writable() ? " disabled" : "") + ">建单</button>" +
       '<button class="btn btn-sm btn-ghost" data-action="edit-instance" data-id="' + esc(i.instance_id) + '"' + (i.locked_by || !writable() ? " disabled" : "") + ">编辑</button>" +
@@ -910,7 +1092,14 @@ function renderArchiveRows() {
     return (a.version_set_id + " " + a.version + " " + a.type_id).toLowerCase().indexOf(q) >= 0;
   });
   if (!list.length) {
-    $("arch-rows").innerHTML = emptyState("没有匹配的版本档", "版本档发布后不可变；同名同版本不同内容会被拒绝。");
+    $("arch-rows").innerHTML = S.archives.length
+      ? emptyState("没有匹配的版本档", "当前筛选条件下没有结果。",
+          '<div class="empty-action"><button class="btn btn-sm" data-action="reset-arch-filter">清空筛选</button></div>')
+      : emptyState("还没有已发布的版本档",
+          "版本档来自 config/manifests/ 下的 manifest 文件。发布后不可变；同版本改内容会被拒绝。",
+          '<div class="empty-action"><button class="btn btn-sm btn-primary" data-action="publish-version"' +
+          (writable() ? "" : " disabled") + ">发布版本档</button>" +
+          '<button class="btn btn-sm btn-ghost" data-action="go" data-tab="config">打开配置中心看 manifests</button></div>');
     return;
   }
   var groups = {};
@@ -920,17 +1109,27 @@ function renderArchiveRows() {
     var rows = groups[vs].slice().sort(function (a, b) { return String(b.version).localeCompare(String(a.version)); });
     h += '<div class="card"><div class="card-head"><h2>' + esc(vs) + "</h2><span class=\"sub\">" +
       rows.length + " 个版本</span></div><div class=\"card-body tight\"><div class=\"table-wrap\"><table><thead><tr>" +
-      "<th>版本</th><th>类型</th><th>兼容型号</th><th>安全版本</th><th>依赖</th><th>工件</th><th>哈希</th>" +
+      // 列头一律写明单位或含义：原来「安全版本」显示一个 12、「工件」显示一个 1，
+      // 两列都是裸数字，看的人不知道 12 是版本号还是补丁数，也不知道 1 是什么单位。
+      "<th>版本</th><th>类型</th><th>兼容型号</th>" +
+      '<th class="num" title="防回滚序号：升级时只能升不能降。它跟版本号无关，是单独一套单调递增的整数">防回滚</th>' +
+      "<th>依赖</th>" +
+      '<th class="num" title="这个版本包含几个文件（工件）">工件数</th><th>清单哈希</th>' +
       '<th class="num">操作</th></tr></thead><tbody>';
     rows.forEach(function (a) {
       var comp = (a.compatibility || {}).hardware_models || [];
+      var nArt = (a.artifact_list || []).length;
       h += '<tr class="clickable" data-open-arch="' + esc(a.version_set_id + "/" + a.version) + '">' +
-        "<td><strong>" + esc(a.version) + "</strong>" + (a.immutable ? ' <span class="badge plain">不可变</span>' : "") + "</td>" +
-        "<td>" + esc(a.type_id) + "</td>" +
+        // 「不可变」要说明为什么不可变，否则用户会以为是"暂时锁住了，等等能改"
+        "<td><strong>" + esc(a.version) + "</strong>" +
+        (a.immutable ? ' <span class="badge plain" title="已发布的版本档不能修改；要改只能发新版本号，' +
+          '这样任何一次升级都能追到当时到底装了什么">不可变</span>' : "") + "</td>" +
+        // type_id 是配置里定义的类型名（不是固定的后端枚举），保留原名但补一句它是哪来的
+        '<td><span title="类型模板的 ID，决定用哪套脚本和校验规则">' + esc(a.type_id) + "</span></td>" +
         '<td><span class="sub">' + esc(comp.slice(0, 3).join(", ") || "—") + "</span></td>" +
         '<td class="num">' + esc(a.security_version || 0) + "</td>" +
         '<td><span class="sub">' + esc((a.dependencies || []).join(", ") || "无") + "</span></td>" +
-        '<td class="num">' + ((a.artifact_list || []).length) + "</td>" +
+        "<td class=\"num\">" + (nArt || '<span class="faint">0</span>') + "</td>" +
         '<td><span class="hash" title="' + esc(a.manifest_hash) + '">' + esc(shortHash(a.manifest_hash)) + "</span></td>" +
         '<td class="num"><button class="btn btn-sm" data-action="open-arch" data-id="' + esc(a.version_set_id + "/" + a.version) + '">详情</button></td></tr>';
     });
@@ -947,8 +1146,10 @@ function openArchive(key) {
     "<dt>版本集</dt><dd>" + esc(a.version_set_id) + "</dd>" +
     "<dt>版本</dt><dd>" + esc(a.version) + "</dd>" +
     "<dt>类型</dt><dd>" + esc(a.type_id) + "</dd>" +
-    "<dt>不可变</dt><dd>" + (a.immutable ? "是" : "否") + "</dd>" +
-    "<dt>安全版本</dt><dd>" + esc(a.security_version || 0) + "</dd>" +
+    "<dt>不可变</dt><dd>" + (a.immutable
+      ? '是 <span class="faint">（发布后不可修改，要改只能发新版本号）</span>' : "否") + "</dd>" +
+    "<dt>防回滚序号</dt><dd>" + esc(a.security_version || 0) +
+    ' <span class="faint">（升级时只能升不能降，和版本号是两套编号）</span></dd>' +
     "<dt>清单哈希</dt><dd><span class=\"hash\">" + esc(a.manifest_hash) + "</span>" + copyBtn(a.manifest_hash || "") + "</dd>" +
     "<dt>发布时间</dt><dd>" + esc(fmtTime(a.published_at)) + "</dd>" +
     "</dl></div>";
@@ -1047,7 +1248,7 @@ function resolveVersionModal() {
       var a = await api(q);
       $("res-result").textContent = a
         ? "版本集: " + a.version_set_id + "\n版本: " + a.version + "\n类型: " + a.type_id +
-          "\n清单哈希: " + a.manifest_hash + "\n安全版本: " + a.security_version +
+          "\n清单哈希: " + a.manifest_hash + "\n防回滚序号: " + a.security_version +
           "\n兼容: " + ((a.compatibility || {}).hardware_models || []).join(", ")
         : "未找到匹配版本";
     } catch (e) { $("res-result").textContent = "解析失败: " + e.message; }
@@ -1121,8 +1322,17 @@ function renderRunRows() {
       .toLowerCase().indexOf(q) >= 0;
   }).slice().reverse();
   if (!list.length) {
-    $("run-rows").innerHTML = emptyState("没有匹配的切换单",
-      S.runs.length ? "调整筛选条件。" : "在实例页选择实例后创建切换单。");
+    // 两种"空"要给不同的出路：筛掉了 → 清条件；真没有 → 去建单。
+    // 只显示一句"暂无切换单"等于把用户丢在原地，他还得自己回去找入口。
+    $("run-rows").innerHTML = S.runs.length
+      ? emptyState("没有匹配的切换单", "当前筛选条件下没有结果。", 
+          '<div class="empty-action"><button class="btn btn-sm" data-action="reset-run-filter">清空筛选</button></div>')
+      : emptyState("还没有切换单",
+          "切换单是「一次升级」的记录：选实例、选目标版本、批准后执行。",
+          '<div class="empty-action">' +
+          '<button class="btn btn-sm" data-action="go" data-tab="instances">去实例页选一台</button>' +
+          (writable() ? '<button class="btn btn-sm btn-ghost" data-action="go" data-tab="archives">先确认版本已发布</button>' : "") +
+          "</div>");
     return;
   }
   $("run-rows").innerHTML = runTable(list, false);
@@ -1143,12 +1353,19 @@ function createRun(instId) {
     '<div class="hint">当前 ' + esc(current) + " · 版本集 " + esc(vs) + "</div></div>" +
     '<div class="field"><label>操作者</label><input class="input" id="cr-op" value="' + esc(operator()) + '"></div>' +
     '<div class="field"><label>灰度模式</label><select class="select" id="cr-mode">' +
+    // 原来 option 文字是 all / canary / staged 三个英文枚举，建单的人得先记住
+    // 它们分别是什么意思才能选。改成中文名 + 括号里保留英文（排查时还能对上）。
     ["all", "canary", "staged"].map(function (m) {
-      return '<option value="' + m + '"' + (st.default_rollout_mode === m ? " selected" : "") + ">" + m + "</option>";
-    }).join("") + "</select></div>" +
-    '<div class="field"><label>波次大小 / canary 数</label><input class="input" id="cr-batch" type="number" min="0" value="1"></div>' +
-    '<div class="field full"><label>中止阈值（失败率 0–1）</label><input class="input" id="cr-threshold" type="number" min="0" max="1" step="0.05" value="' +
-    esc((st.default_rollout_mode && st.default_rollout_mode !== "all") ? 0.2 : 0.1) + '"></div>' +
+      return '<option value="' + m + '"' + (st.default_rollout_mode === m ? " selected" : "") + ">" +
+        esc(enumT("rollout_mode", m)) + "（" + m + "）</option>";
+    }).join("") + "</select>" +
+    '<div class="hint">全量一次推完；金丝雀先挑几台；分批按波次推进</div></div>' +
+    '<div class="field"><label>每批台数</label><input class="input" id="cr-batch" type="number" min="0" value="1">' +
+    '<div class="hint">「全量」忽略此项；金丝雀填首批台数；分批填每批台数</div></div>' +
+    '<div class="field full"><label>失败率超过多少就停止推进</label>' +
+    '<input class="input" id="cr-threshold" type="number" min="0" max="1" step="0.05" value="' +
+    esc((st.default_rollout_mode && st.default_rollout_mode !== "all") ? 0.2 : 0.1) + '">' +
+    '<div class="hint">0.1 = 一批里失败超过 10% 就不继续下一批；填 1 表示不因失败率停止</div></div>' +
     "</div>" +
     '<label class="check" style="margin-top:4px"><input type="checkbox" id="cr-dry"> 仅创建不执行（创建后自动打开详情）</label>';
   openModal({
@@ -1481,6 +1698,50 @@ async function verifyAudit() {
   }
 }
 
+/* 审计摘要：把 payload 变成一句人话。
+   原来这里硬编码 6 个键（run_id/task_id/instance_id/status/error_code/reason），
+   而实测 42 条事件里出现过 38 个不同的键 —— archive_published 用的是
+   version/version_set，于是那一整行的「摘要」是空的，页面上看着像"没记录到东西"。
+   改成通用渲染：优先展示"针对谁 / 结果如何"，其余键按原名列在后面。
+   ID 类值走 shortId，中文状态走 statusLabel，避免摘要列里冒出英文枚举。 */
+function payloadSummary(p) {
+  var order = (T.PAYLOAD_ORDER || []);
+  var names = (T.PAYLOAD_KEY || {});
+  var keys = Object.keys(p || {});
+  var used = {};
+  var bits = [];
+  function fmt(k, v) {
+    if (v === null || v === undefined || v === "") return "";
+    if (typeof v === "object") {
+      // 对象（rollout / verification / devices）压成 JSON 会挤爆一行，取键值对更像人话
+      if (Array.isArray(v)) return v.length + " 项";
+      var sub = Object.keys(v).slice(0, 3).map(function (kk) { return kk + "=" + v[kk]; });
+      return sub.join(", ") + (Object.keys(v).length > 3 ? " …" : "");
+    }
+    if (/^(run_id|task_id)$/.test(k)) return shortId(String(v));
+    // 这几个键的取值是枚举，必须走中文名：statusLabel 只查状态类分组，
+    // 方向和类型要显式指定 ENUM 组，否则摘要里会冒出 "方向 upgrade"。
+    if (k === "status") return statusLabel(String(v));
+    if (k === "direction") return enumT("direction", v);
+    if (k === "kind") return enumT("kind", v);
+    return String(v);
+  }
+  order.forEach(function (k) {
+    if (!Object.prototype.hasOwnProperty.call(p, k)) return;
+    used[k] = 1;
+    var v = fmt(k, p[k]);
+    if (!v) return;
+    bits.push((names[k] || k) + " " + v);
+  });
+  keys.forEach(function (k) {
+    if (used[k]) return;
+    var v = fmt(k, p[k]);
+    if (!v) return;
+    bits.push((names[k] || k) + " " + v);
+  });
+  return bits.join(" · ");
+}
+
 function renderAuditRows() {
   var d = S.auditPageData;
   var box = $("audit-rows");
@@ -1494,18 +1755,13 @@ function renderAuditRows() {
     '<th>摘要</th><th>哈希</th></tr></thead><tbody>';
   evs.forEach(function (e) {
     var p = e.payload || {};
-    var bits = [];
-    if (p.run_id) bits.push("切换单 " + shortId(p.run_id));
-    if (p.task_id && p.task_id !== p.run_id) bits.push("任务 " + shortId(p.task_id));
-    if (p.instance_id) bits.push(p.instance_id);
-    if (p.status) bits.push(String(p.status));
-    if (p.error_code) bits.push(String(p.error_code));
-    if (p.reason) bits.push(String(p.reason));
+    var summary = payloadSummary(p);
     h += '<tr class="clickable" data-open-event="' + esc(e.event_id) + '">' +
       '<td class="nowrap"><span title="' + esc(fmtTime(e.timestamp)) + '">' + esc(fmtTime(e.timestamp)) + "</span></td>" +
       "<td>" + esc(eventLabel(e.event_type)) + '<div class="sub mono">' + esc(e.event_type) + "</div></td>" +
       "<td>" + esc(e.actor) + "</td>" +
-      '<td class="truncate" style="max-width:420px">' + esc(bits.join(" · ")) + "</td>" +
+      '<td class="truncate" style="max-width:420px" title="' + esc(summary) + '">' +
+      (summary || '<span class="faint">（这条事件没有附加字段）</span>') + "</td>" +
       '<td><span class="hash">' + esc(shortHash(e.hash)) + "</span></td></tr>";
   });
   h += "</tbody></table></div>";
@@ -2110,14 +2366,18 @@ function renderOps() {
   var disp = o.dispatchable || {};
   var kids = o.child_views || {};
   var h = '<div class="kpi-grid">' +
-    kpi("实例锁", Object.keys(locks).filter(function (k) { return locks[k]; }).length, "在途切换单占用", "shield", "") +
-    kpi("活动租约", leases.length, "执行器领取中", "clock", leases.length ? "warn" : "") +
-    kpi("可调度任务", Object.keys(disp).reduce(function (n, k) { return n + disp[k].length; }, 0), "当前波次内", "zap", "accent") +
+    kpi("实例锁",
+        Object.keys(locks).filter(function (k) { return locks[k]; }).length,
+        "在途切换单占用；锁住时不能改配置", "shield", "") +
+    kpi("活动租约", leases.length, "执行器领走还没干完的任务", "clock", leases.length ? "warn" : "") +
+    kpi("可调度任务", Object.keys(disp).reduce(function (n, k) { return n + disp[k].length; }, 0),
+        "已批准、轮到波次、并发没满", "zap", "accent") +
     // 这三格都是数字，前三个 KPI 也是数字；级联视图是状态词，必须用 text 变体，
     // 否则英文 UNKNOWN 会以 27px 数字字号铺满卡片，是整行里唯一一个非数字、
     // 也是唯一一个英文形状的格子，视觉上特别突兀。
-    kpi("级联视图", statusLabel(o.view_status), Object.keys(kids).length + " 个子节点",
-        "server", "text") +
+    kpi("级联视图", statusLabel(o.view_status),
+        Object.keys(kids).length ? Object.keys(kids).length + " 个子节点在上报"
+          : "还没有下级上报，单机部署时正常", "server", "text") +
     "</div>";
   h += '<div class="grid-2"><div class="card"><div class="card-head"><h2>实例锁</h2>' +
     '<div class="card-actions"><button class="btn btn-sm" data-action="tick"' + (writable() ? "" : " disabled") +
@@ -2136,17 +2396,28 @@ function renderOps() {
   }
   h += "</div></div>";
 
-  h += '<div class="card"><div class="card-head"><h2>任务租约</h2><span class="sub">SQLite CAS 租约</span></div>' +
+  h += '<div class="card"><div class="card-head"><h2>任务租约</h2>' +
+    '<span class="sub" title="执行器领取任务后独占它；到期没续期，别的执行器就可以接手">' +
+    "SQLite CAS 租约 · 到期未续则允许他人接手</span></div>" +
     '<div class="card-body tight">';
   if (!leases.length) {
-    h += '<div class="table-empty">无活动租约</div>';
+    h += '<div class="table-empty">无活动租约' +
+      (writable() ? "。有任务积压时会在这里出现。" : "。") + "</div>";
   } else {
-    h += '<div class="table-wrap"><table><thead><tr><th>任务</th><th>持有者</th><th>到期</th><th class="num">剩余</th></tr></thead><tbody>';
+    h += '<div class="table-wrap"><table><thead><tr><th>任务</th><th>持有者</th><th>到期</th>' +
+      '<th class="num" title="还剩多久这个执行器独占该任务">剩余</th></tr></thead><tbody>';
     leases.forEach(function (x) {
-      var left = Math.max(0, Math.round((x.until || 0) - Date.now() / 1000));
-      h += '<tr><td><span class="mono">' + esc(shortId(x.task_id)) + "</span></td><td>" + esc(x.owner || "—") +
+      // 原来只写 "0s"：0 秒到底是"刚好到期"还是"早该被接手了"，看不出来。
+      // 租约过期意味着任务卡在这里，必须明说并标红 —— 这是"卡住"的最常见原因。
+      var raw = (x.until || 0) - Date.now() / 1000;
+      var left = Math.max(0, Math.round(raw));
+      var expired = x.until && raw <= 0;
+      h += '<tr><td><span class="mono" title="' + esc(x.task_id) + '">' + esc(shortId(x.task_id)) + "</span></td><td>" +
+        esc(x.owner || "—") +
         '</td><td class="nowrap">' + esc(x.until ? fmtTime(new Date(x.until * 1000).toISOString()) : "—") +
-        '</td><td class="num">' + left + "s</td></tr>";
+        '</td><td class="num">' + (expired
+          ? '<span class="badge err" title="租约已过期，任务可被其它执行器接手；如果一直没人接手，说明执行器没在跑">已过期</span>'
+          : left + " 秒") + "</td></tr>";
     });
     h += "</tbody></table></div>";
   }
@@ -2156,25 +2427,44 @@ function renderOps() {
     '<span class="sub">审批通过 + 当前波次 + 并发限制</span></div><div class="card-body tight">';
   var dkeys = Object.keys(disp);
   if (!dkeys.length) {
-    h += '<div class="table-empty">当前没有可调度任务</div>';
+    h += '<div class="table-empty">当前没有可调度任务' +
+      '<div class="faint" style="margin-top:4px">任务要满足三个条件才会出现在这里：切换单已批准、轮到它所在的波次、并发没占满。</div></div>';
   } else {
-    h += '<div class="table-wrap"><table><thead><tr><th>切换单</th><th>实例</th><th class="num">可调度</th><th>任务</th></tr></thead><tbody>';
+    // 「可调度」原来是个裸数字 2，没有单位；「任务」列把 4 个 26 字符的任务 ID
+    // 挤成两行，而这一行的「切换单」列已经显示过 RUN-... 前缀 —— 重复的部分占了
+    // 大部分宽度。这里只留任务 ID 的末段（T1 / T2），完整 ID 进 title。
+    h += '<div class="table-wrap"><table><thead><tr><th>切换单</th><th>实例</th>' +
+      '<th class="num" title="这个切换单此刻能派给执行器的任务个数">待派任务</th>' +
+      "<th>任务</th></tr></thead><tbody>";
     dkeys.forEach(function (k) {
       var run = S.runs.filter(function (r) { return r.run_id === k; })[0] || {};
+      var seg = function (t) {
+        var s = String(t || "");
+        var i = s.lastIndexOf("-");
+        return i > 0 ? s.slice(i + 1) : s;
+      };
       h += '<tr><td><a href="#/runs" data-open-run="' + esc(k) + '" class="mono">' + esc(shortId(k)) + "</a></td><td>" +
-        esc(run.instance_id || "—") + '</td><td class="num">' + disp[k].length + "</td><td>" +
-        '<span class="sub mono">' + esc(disp[k].slice(0, 4).map(shortId).join(", ")) +
-        (disp[k].length > 4 ? " +" + (disp[k].length - 4) : "") + "</span></td></tr>";
+        esc(run.instance_id || "—") + '</td><td class="num">' + disp[k].length + " 个</td><td>" +
+        '<span class="mono" title="' + esc(disp[k].join("\n")) + '">' +
+        esc(disp[k].slice(0, 6).map(seg).join(", ")) +
+        (disp[k].length > 6 ? " 等 " + disp[k].length + " 个" : "") + "</span></td></tr>";
     });
     h += "</tbody></table></div>";
   }
   h += "</div></div>";
 
-  h += '<div class="card"><div class="card-head"><h2>子节点视图</h2><span class="sub">心跳过期会标记 stale</span></div>' +
+  h += '<div class="card"><div class="card-head"><h2>子节点视图</h2>' +
+    '<span class="sub" title="下级节点定期把汇总状态上报给上级；上级只展示、不重算。"' +
+    '心跳超过设置里的判死阈值就不再更新，标为「过期」">' +
+    "下级节点上报 · 心跳过期会标为「过期」</span></div>" +
     '<div class="card-body tight">';
   var nkeys = Object.keys(kids);
   if (!nkeys.length) {
-    h += '<div class="table-empty">暂无子节点上报</div>';
+    // 「暂无子节点上报」对单机部署是**正常状态**，不是故障 ——
+    // 不说明的话，现场会一直在找"为什么是空的"。
+    h += '<div class="table-empty">还没有下级节点上报' +
+      '<div class="faint" style="margin-top:4px">单机部署时这里是空的，属正常。' +
+      "只有多机级联部署（下级跑 ota daemon 并配置了上报目标）才会有数据。</div></div>";
   } else {
     h += '<div class="table-wrap"><table><thead><tr><th>节点</th><th>级别</th><th>状态</th><th>最后上报</th><th>心跳</th></tr></thead><tbody>';
     nkeys.forEach(function (n) {
@@ -2259,27 +2549,53 @@ function renderBundle() {
   var opts = S.instances.map(function (i) {
     return '<option value="' + esc(i.instance_id) + '">' + esc(i.instance_id) + "</option>";
   }).join("");
+  // 包名原来是**手打**的输入框，placeholder 写着"状态目录 bundles/ 下的文件名"——
+  // 等于要求用户先记住磁盘上有哪些包。后端本来就有 bundle/list，改成下拉 + 大小。
+  var packs = (S.bundles || []).map(function (x) {
+    return '<option value="' + esc(x.name) + '">' + esc(x.name) +
+      "（" + Math.max(1, Math.round((x.size || 0) / 1024)) + " KB）</option>";
+  }).join("");
   var h = '<div class="grid-2"><div class="card"><div class="card-head"><h2>创建迁移包</h2>' +
     '<span class="sub">打包定义，不打包现场事实</span></div><div class="card-body">' +
-    '<div class="field"><label>实例</label><select class="select" id="b-inst">' + (opts || '<option value="">无实例</option>') + "</select></div>" +
-    '<div class="field"><label>输出包名</label><input class="input" id="b-out" placeholder="inst-robot-mcu-v2.tar.gz"></div>' +
-    '<div class="field"><label>脚本根目录</label><input class="input" id="b-scripts" value="scripts" placeholder="scripts"></div>' +
-    '<div class="field"><label class="check"><input type="checkbox" id="b-arc"> 包含版本档</label>' +
-    '<label class="check" style="margin-top:4px"><input type="checkbox" id="b-mem"> 保留成员快照（标记待核对）</label></div>' +
+    '<div class="field"><label>实例</label><select class="select" id="b-inst">' +
+    (opts || '<option value="">无实例</option>') + "</select>" +
+    '<div class="hint">包内容取自这个实例：它的类型模板、脚本集、以及（可选）版本档</div></div>' +
+    '<div class="field"><label>输出包名</label>' +
+    '<input class="input" id="b-out" placeholder="留空则用 &lt;实例&gt;.tar.gz">' +
+    '<div class="hint">固定落在状态目录 bundles/ 下；同名会覆盖</div></div>' +
+    '<div class="field"><label>脚本根目录</label><input class="input" id="b-scripts" value="scripts" placeholder="scripts">' +
+    '<div class="hint">相对配置根目录；打包时按这里去找实例引用的脚本文件</div></div>' +
+    '<div class="field"><label class="check"><input type="checkbox" id="b-arc"> ' +
+    "包含版本档<span class=\"faint\">（连同固件包一起带走，包会大一些）</span></label>" +
+    '<label class="check" style="margin-top:4px"><input type="checkbox" id="b-mem"> ' +
+    "保留成员快照<span class=\"faint\">（带过去但标记为待核对，导入后要自己确认设备清单）</span></label></div>" +
     '<button class="btn btn-primary" data-action="bundle-create"' + (writable() ? "" : " disabled") + ">" +
     icon("package") + "创建包</button></div></div>" +
-    '<div class="card"><div class="card-head"><h2>检查 / 导入</h2><span class="sub">逐文件 SHA-256</span></div><div class="card-body">' +
-    '<div class="field"><label>包名</label><input class="input" id="b-path" placeholder="状态目录 bundles/ 下的文件名"></div>' +
+    '<div class="card"><div class="card-head"><h2>检查 / 导入</h2>' +
+    '<span class="sub">逐文件 SHA-256 校验，篡改即拒绝</span></div><div class="card-body">' +
+    '<div class="field"><label>要处理的包</label>' +
+    (packs
+      ? '<select class="select" id="b-path">' + packs + "</select>"
+      : '<input class="input" id="b-path" placeholder="还没有已创建的包，先在左边创建一个">') +
+    '<div class="hint">' + (packs ? "共 " + (S.bundles || []).length + " 个包" :
+      "bundle/list 为空：创建之后这里会自动出现") + "</div></div>" +
     '<div class="row" style="display:flex;gap:8px;flex-wrap:wrap">' +
-    '<button class="btn" data-action="bundle-inspect">查看</button>' +
-    '<button class="btn" data-action="bundle-verify">校验</button>' +
+    '<button class="btn" data-action="bundle-inspect">查看内容</button>' +
+    '<button class="btn" data-action="bundle-verify">校验完整性</button>' +
     '<button class="btn btn-primary" data-action="bundle-import"' + (writable() ? "" : " disabled") + '>导入</button></div>' +
-    '<p class="faint" style="font-size:11.5px;margin-top:10px">迁移包固定保存在状态目录 <span class="mono">bundles/</span> 下，只接受文件名。包内 manifest 逐文件哈希，pack/unpack 都校验；篡改即拒绝。导入默认清空成员快照，且只落地该实例用到的类型模板与版本档。</p>' +
+    // 三个按钮的差别要写出来：不写的话用户只会点最显眼的那个
+    '<p class="faint" style="font-size:11.5px;margin-top:10px">' +
+    "「查看内容」只读清单，不改任何东西；「校验完整性」会逐文件比对哈希，" +
+    "被改过就报出是哪个文件；「导入」才真正写配置。导入默认清空成员快照，" +
+    "且只落地该实例用到的类型模板与版本档。</p>" +
     '<div id="b-result" style="margin-top:14px"></div></div></div></div>' +
-    '<div class="card"><div class="card-head"><h2>迁移边界</h2></div><div class="card-body"><dl class="kv-grid">' +
+    '<div class="card"><div class="card-head"><h2>迁移边界</h2>' +
+    '<span class="sub">哪些东西过去了、哪些必须重新做</span></div><div class="card-body"><dl class="kv-grid">' +
     "<dt>包含</dt><dd>实例定义、类型模板、规则版本、脚本集、可选版本档</dd>" +
-    "<dt>不包含</dt><dd>切换单、实例锁、任务租约、审计链、设备实时状态</dd>" +
-    "<dt>导入后</dt><dd>需重新对齐成员与目标版本；审计从新节点本地重新累积</dd>" +
+    "<dt>不包含</dt><dd>切换单、实例锁、任务租约、审计链、设备实时状态 —— " +
+    "这些都是现场事实，搬到别的机器上没有意义</dd>" +
+    "<dt>导入后</dt><dd>需重新对齐成员与目标版本；审计从新节点本地重新累积，" +
+    "两边的审计链不会接上</dd>" +
     "</dl></div></div>";
   $("v-bundle").innerHTML = h;
   if (S.bundleResult) $("b-result").innerHTML = S.bundleResult;
@@ -2299,7 +2615,14 @@ async function bundleCreate() {
       scripts_root: $("b-scripts").value.trim(), with_archives: $("b-arc").checked,
       with_members: $("b-mem").checked, operator: operator()
     });
-    $("b-path").value = out;
+    // 刚创建的包要能立刻被选中：包名控件可能是下拉（有历史包时），
+    // 直接 .value = out 会因为选项不存在而被浏览器忽略，下面三个按钮就都点了没反应。
+    var pick = $("b-path");
+    if (pick && pick.tagName === "SELECT") {
+      var has = Array.prototype.some.call(pick.options, function (o) { return o.value === out; });
+      if (!has) pick.add(new Option(out + "（刚创建）", out));
+    }
+    if (pick) pick.value = out;
     toast("ok", "迁移包已创建", r.files + " 个文件 · " + shortHash(r.bundle_hash));
     renderBundleResult('<dl class="kv-grid">' +
       "<dt>实例</dt><dd>" + esc(r.instance_id) + "</dd>" +
@@ -2351,24 +2674,52 @@ async function bundleImport() {
 
 /* ---------- 模拟控制台 ---------- */
 function renderSimulation() {
-  var opts = S.catalog.map(function (c) {
-    return '<option value="' + esc(c.name) + '"' + (S.simScenario === c.name ? " selected" : "") + ">" +
-      esc(c.name) + " · " + esc(c.description) + "</option>";
+  // 场景名带内部模块前缀（extended. / multi. / feature.），直接摆出来用户只看到
+  // 一串英文。按前缀分组，每组一句人话；选项文字只用中文描述，英文名放 title。
+  var groups = {};
+  S.catalog.forEach(function (c) {
+    var g = T.simLabel ? T.simLabel(c.name, c.description).group : "";
+    (groups[g] = groups[g] || []).push(c);
+  });
+  var order = ["feature", "extended", "multi"];
+  var gkeys = Object.keys(groups).sort(function (a, b) {
+    var ia = order.indexOf(a), ib = order.indexOf(b);
+    return (ia < 0 ? 99 : ia) - (ib < 0 ? 99 : ib);
+  });
+  var opts = gkeys.map(function (g) {
+    var meta = (T.SIM_GROUP || {})[g] || { name: "其它", hint: "" };
+    var items = groups[g].map(function (c) {
+      return '<option value="' + esc(c.name) + '"' + (S.simScenario === c.name ? " selected" : "") +
+        ' title="' + esc(c.name + "\n共 " + (c.assertions || 0) + " 项检查") + '">' +
+        esc(c.description || c.name) + "</option>";
+    }).join("");
+    return '<optgroup label="' + esc(meta.name + (meta.hint ? " — " + meta.hint : "")) + '">' +
+      items + "</optgroup>";
   }).join("");
   var h = '<div class="card"><div class="card-head"><h2>模拟场景</h2><span class="sub">' +
     S.catalog.length + ' 个确定性场景 · 虚拟时钟</span></div><div class="card-body">' +
     '<div class="row" style="display:flex;gap:8px;flex-wrap:wrap;align-items:center">' +
-    '<select class="select" id="sim-scene" style="min-width:340px">' + (opts || '<option value="">无场景</option>') + "</select>" +
+    '<select class="select" id="sim-scene" style="min-width:340px">' +
+    (opts || '<option value="">无可用场景</option>') + "</select>" +
     '<button class="btn btn-primary" data-action="sim-run">' + icon("play") + "运行场景</button>" +
-    '<span class="faint" style="font-size:11.5px">结果来自生产执行器与确定性虚拟时钟</span></div>' +
-    '<div id="sim-result" style="margin-top:14px">' + (S.simResult || '<p class="faint" style="font-size:12px">选择场景后运行；脚本由业务实现，模拟即交付形态。</p>') + "</div></div></div>" +
+    '<span class="faint" style="font-size:11.5px">在临时沙箱里跑，不碰真实数据与设备</span></div>' +
+    '<div id="sim-result" style="margin-top:14px">' + (S.simResult ||
+      '<p class="faint" style="font-size:12px">' +
+      "选一个场景点「运行场景」：它会搭一套临时环境，把故障注入进去跑完整流程，" +
+      "然后检查该发生的有没有发生。结果不通过说明策略或脚本有问题，不是模拟器坏了。</p>") +
+    "</div></div></div>" +
     '<div class="card"><div class="card-head"><h2>运行历史</h2><span class="sub">本次会话</span></div><div class="card-body tight">';
   if (!S.simHistory.length) {
-    h += '<div class="table-empty">尚未运行场景</div>';
+    h += '<div class="table-empty">还没有跑过场景' +
+      '<div class="faint" style="margin-top:4px">改策略前先跑一遍相关场景，比在真机上试安全。运行记录只留在本次会话里。</div></div>';
   } else {
-    h += '<div class="table-wrap"><table><thead><tr><th>场景</th><th class="num">耗时</th><th class="num">预期断言</th><th>时间</th></tr></thead><tbody>';
+    h += '<div class="table-wrap"><table><thead><tr><th>场景</th><th class="num">耗时</th>' +
+      '<th class="num" title="这个场景内置了多少项自动检查；通过就是预期的现象都发生了">检查项</th>' +
+      "<th>时间</th></tr></thead><tbody>";
     S.simHistory.forEach(function (x) {
-      h += '<tr><td class="mono">' + esc(x.scenario) + '</td><td class="num">' + esc(x.elapsed) + "s</td>" +
+      var lb = T.simLabel ? T.simLabel(x.scenario, x.label).label : x.scenario;
+      h += '<tr><td>' + esc(lb) + '<div class="sub mono">' + esc(x.scenario) + "</div></td>" +
+        '<td class="num">' + esc(x.elapsed) + " 秒</td>" +
         '<td class="num">' + esc(x.assertions) + "</td><td>" + esc(fmtTime(x.at)) + "</td></tr>";
     });
     h += "</tbody></table></div>";
@@ -2380,18 +2731,25 @@ async function runSimulation() {
   var sel = $("sim-scene");
   if (!sel || !sel.value) { toast("err", "无可用场景", "请先确认模拟注册表"); return; }
   var name = sel.value;
+  var meta = S.catalog.filter(function (c) { return c.name === name; })[0] || {};
   S.simScenario = name;
   var box = $("sim-result");
-  box.innerHTML = '<p class="faint">正在运行 ' + esc(name) + "…</p>";
+  box.innerHTML = '<p class="faint">正在运行「' + esc(meta.description || name) + "」…</p>";
   try {
     var r = await api("simulation/run", { scenario: name });
-    S.simHistory.unshift({ scenario: r.scenario, elapsed: r.elapsed_sec, assertions: r.expected_assertions, at: r.ran_at || new Date().toISOString() });
+    S.simHistory.unshift({ scenario: r.scenario, label: r.description || meta.description,
+                           elapsed: r.elapsed_sec, assertions: r.expected_assertions,
+                           at: r.ran_at || new Date().toISOString() });
     S.simHistory = S.simHistory.slice(0, 12);
+    // 结果卡的主数字别再放英文场景名：用户刚选的是「审批门禁」，
+    // 跑完却看到一个 extended.approval，等于换了个名字问他同一个东西。
     S.simResult = '<div class="kpi-grid" style="margin-bottom:12px">' +
-      kpi("场景", r.scenario, r.description || "", "play", "accent", true) +
-      kpi("耗时", r.elapsed_sec + "s", "虚拟时钟 + 生产执行器", "clock", "") +
-      kpi("预期断言", r.expected_assertions, "确定性可复现", "shield", "ok") + "</div>" +
-      '<details><summary class="muted" style="cursor:pointer;font-size:12px">结构化结果</summary>' +
+      kpi("模拟场景", r.description || r.scenario,
+          r.scenario, "play", "accent", true) +
+      kpi("耗时", r.elapsed_sec + " 秒", "虚拟时钟，不等待真实超时", "clock", "") +
+      kpi("检查项", r.expected_assertions,
+          "这个场景内置的自动检查数；全过说明预期的现象都发生了", "shield", "ok") + "</div>" +
+      '<details><summary class="muted" style="cursor:pointer;font-size:12px">结构化结果（给排查用）</summary>' +
       '<pre class="code-block" style="margin-top:8px">' + esc(JSON.stringify(r.data, null, 2)) + "</pre></details>";
     box.innerHTML = S.simResult;
     toast("ok", "模拟完成", name + " · " + r.elapsed_sec + "s");
@@ -2405,13 +2763,17 @@ function renderSimulationHistoryOnly() {
   var h = '<div class="card"><div class="card-head"><h2>运行历史</h2><span class="sub">本次会话</span></div>' +
     '<div class="card-body tight">';
   if (!S.simHistory.length) {
-    h += '<div class="table-empty">尚未运行场景</div>';
+    h += '<div class="table-empty">还没有跑过场景' +
+      '<div class="faint" style="margin-top:4px">改策略前先跑一遍相关场景，比在真机上试安全。运行记录只留在本次会话里。</div></div>';
   } else {
     h += '<div class="table-wrap"><table><thead><tr><th>场景</th><th class="num">耗时</th>' +
-      '<th class="num">预期断言</th><th>时间</th></tr></thead><tbody>';
+      '<th class="num" title="这个场景内置了多少项自动检查；通过就是预期的现象都发生了">检查项</th>' +
+      "<th>时间</th></tr></thead><tbody>";
     S.simHistory.forEach(function (x) {
-      h += '<tr><td class="mono">' + esc(x.scenario) + '</td><td class="num">' + esc(x.elapsed) +
-        's</td><td class="num">' + esc(x.assertions) + "</td><td>" + esc(fmtTime(x.at)) + "</td></tr>";
+      var lb = T.simLabel ? T.simLabel(x.scenario, x.label).label : x.scenario;
+      h += '<tr><td>' + esc(lb) + '<div class="sub mono">' + esc(x.scenario) + "</div></td>" +
+        '<td class="num">' + esc(x.elapsed) + " 秒</td>" +
+        '<td class="num">' + esc(x.assertions) + "</td><td>" + esc(fmtTime(x.at)) + "</td></tr>";
     });
     h += "</tbody></table></div>";
   }
@@ -2587,6 +2949,53 @@ async function saveSettings() {
   } catch (e) { toast("err", "保存失败", e.message); }
 }
 
+/* 帮助面板：快捷键 + 术语表。
+   放在一个面板里而不是两处，是因为用户的心智是"我不懂这个系统"，
+   而不是"我要查快捷键"或"我要查术语" —— 分开他就得点两次、猜两次。 */
+function openHelp() {
+  var keys = [
+    ["/", "聚焦全局搜索"], ["R", "刷新数据"], ["Esc", "关闭弹窗 / 详情"],
+    ["?", "打开本帮助"], ["g 然后 d", "跳到仪表盘"], ["g 然后 i", "跳到实例"],
+    ["g 然后 a", "跳到版本档"], ["g 然后 r", "跳到切换单"], ["g 然后 u", "跳到审计"],
+    ["g 然后 c", "跳到配置中心"]
+  ];
+  var kt = keys.map(function (k) {
+    return "<tr><td><kbd>" + esc(k[0]) + "</kbd></td><td>" + esc(k[1]) + "</td></tr>";
+  }).join("");
+  var terms = Object.keys(T.TERMS || {}).map(function (k) {
+    var t = T.TERMS[k];
+    return '<div class="help-term"><h4>' + esc(t.name) + "</h4>" +
+      "<p>" + esc(t.what) + "</p>" +
+      '<p class="muted">' + esc(t.why) + "</p>" +
+      '<p class="faint">' + esc(t.rel || "") + "</p></div>";
+  }).join("");
+  var body = '<div class="help-grid">' +
+    '<div class="drawer-section"><h3>键盘快捷键</h3>' +
+    '<div class="table-wrap"><table><tbody>' + kt + "</tbody></table></div></div>" +
+    '<div class="drawer-section"><h3>术语表</h3>' +
+    '<p class="faint" style="margin-bottom:8px">界面里带下划线的词，鼠标停住也能看到同样的解释。</p>' +
+    terms + "</div></div>";
+  openModal({
+    title: "帮助与术语", body: body, wide: true,
+    foot: '<button class="btn" data-close="1">关闭</button>',
+    onOpen: function () {
+      $("modal-foot").querySelector("[data-close]").addEventListener("click", closeModal);
+    }
+  });
+}
+
+function toggleIntro(view) {
+  var box = document.querySelector('.view-intro[data-intro="' + view + '"]');
+  if (!box) return;
+  var off = !box.classList.contains("collapsed");
+  box.classList.toggle("collapsed", off);
+  localStorage.setItem("ota.intro." + view, off ? "off" : "on");
+  var btn = box.querySelector(".intro-toggle");
+  btn.textContent = off ? "?" : "×";
+  btn.setAttribute("aria-expanded", off ? "false" : "true");
+  btn.title = off ? "展开本页说明" : "收起本页说明";
+}
+
 /* ---------- 动作分发 ---------- */
 function handleAction(action, el) {
   var id = el.getAttribute("data-id") || "";
@@ -2621,6 +3030,7 @@ function handleAction(action, el) {
     case "delete-script-set":
       deleteScriptSet(el.getAttribute("data-set"), el.getAttribute("data-version")); break;
     case "delete-arch": deleteArchive(id); break;
+    case "toggle-intro": toggleIntro(el.getAttribute("data-view")); break;
     case "export-audit": exportAudit(); break;
     case "import-audit": importAudit(); break;
     case "reload-config": postSimple("config/reload", "配置重载"); break;
@@ -2644,6 +3054,10 @@ function handleAction(action, el) {
     case "bundle-import": bundleImport(); break;
     case "sim-run": runSimulation(); break;
     case "go": go(el.getAttribute("data-tab")); break;
+    case "reset-run-filter":
+      S.filters.run = ""; S.filters.runState = "all"; S.filters.runInstance = "";
+      renderRuns(); break;
+    case "reset-arch-filter": S.filters.arch = ""; renderArchives(); break;
     default: break;
   }
 }
@@ -2668,6 +3082,14 @@ function bind() {
   $("btn-theme").addEventListener("click", function () { setTheme(S.theme === "dark" ? "light" : "dark"); });
   $("btn-refresh").addEventListener("click", function () { refresh(); });
   $("btn-settings").addEventListener("click", function () { openSettings(); });
+  // 顶部与侧边各一个入口：设置藏在左下角时，很多人找不到；帮助同理。
+  // 同一件事两个入口不是冗余 —— 是承认"人会往不同地方找"。
+  ["btn-settings-top"].forEach(function (id) {
+    var b = $(id); if (b) b.addEventListener("click", function () { openSettings(); });
+  });
+  ["btn-help", "btn-help-top"].forEach(function (id) {
+    var b = $(id); if (b) b.addEventListener("click", openHelp);
+  });
   $("btn-drawer-close").addEventListener("click", closeDrawer);
   $("btn-modal-close").addEventListener("click", closeModal);
   $("btn-menu").addEventListener("click", function () {
@@ -2728,7 +3150,23 @@ function bind() {
       else document.querySelector(".app").classList.remove("nav-open");
     } else if ((e.key === "r" || e.key === "R") && !typing && !e.metaKey && !e.ctrlKey) {
       refresh();
+    } else if (e.key === "?" && !typing) {
+      // 快捷键要能被发现。只有 / 和 R 印在按钮角上，其余靠猜 —— 给一个 ? 面板，
+      // 顺便把术语表放进去，用户不必再回文档找。
+      e.preventDefault();
+      openHelp();
+    } else if (e.key === "g" && !typing && !e.metaKey && !e.ctrlKey) {
+      // g 前缀跳转（g d / g i / g r）：五秒内按第二个键
+      S.gPending = Date.now();
+      return;
+    } else if (S.gPending && Date.now() - S.gPending < 1500 && !typing) {
+      var jump = { d: "dash", i: "instances", a: "archives", r: "runs",
+                   u: "audit", c: "config", o: "ops", s: "system",
+                   b: "bundle", m: "simulation" }[e.key.toLowerCase()];
+      S.gPending = 0;
+      if (jump) { e.preventDefault(); go(jump); return; }
     }
+    S.gPending = 0;
   });
   window.addEventListener("hashchange", function () {
     var v = (location.hash || "").replace(/^#\/?/, "");

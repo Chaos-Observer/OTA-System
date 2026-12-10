@@ -2547,3 +2547,382 @@ if method == "POST":
   指不到就别放进界面。
 - **断言要能被证伪，也要能读懂。** 把删除条件抽成 `_del_ok` 变量后静态解析器认不出路由，
   说明"让断言可读"比省几行更重要 —— 最后重构成两个显式 `if len(parts) == N` 分支。
+
+## 40. v2.12.7 可用性：从"能做完"到"看得懂、点得动、改得动"
+
+用户这次的指令还是同一句：「还是可用性，可理解性，可维护性，可交互性，易用性太差了」。
+
+注意这个"还是"。第 36 章回答了"功能**有没有**入口"，第 37 章回答了"点进去**显示得
+对不对**"，第 39 章回答了"能不能在界面上**真的做完**一件事"。三层都答完了，用户的
+评价没有变化 —— 说明我一直在用**自己的验收标准**回答一个**别人的体验问题**。
+
+"能做完"是我验收的终点，却是用户使用的起点。一个人第一次打开这个控制台，他要的是：
+这页是干什么的、这些字什么意思、这个数字大还是小、出事了该点哪儿。这些在 39 章
+一条断言都没有 —— 我的断言全是"接口返回 200""表格有 N 行"。
+
+所以这一轮换了度量方式：**不看功能表，看"一个没见过这套系统的人能不能用"**。做法是
+把十个页面逐页截图、逐页数（`verify/_audit_ui.py`），先量化"这页有多少字是需要
+解释的、有多少按钮是能点的"，再一件件改。改的过程中又踩出了一串缺陷，其中三个是
+**我自己这一轮的改造引入的**。
+
+### 40.1 可交互性改造把可用性打坏了（KPI 卡突然全部居中）
+
+第一件事是把仪表盘的四张 KPI 卡从 `div` 改成 `button` —— 它们本来就能点，但只是挂了
+一个 `onclick`，键盘 Tab 不到、屏幕阅读器读不出"这是个按钮"。改成 `button` 是对的。
+
+改完截图一看：**四张卡的标签全跑到中间去了**，和页面上其它卡片左对齐的排版完全不一致。
+
+原因是浏览器给 `button` 的默认样式里有 `text-align: center` —— `div` 没有。这条规则
+不出现在任何一行我写的 CSS 里，所以"我只改了标签名"在心里是零风险操作，实际是**一次
+视觉回归**。
+
+```css
+.kpi {
+  /* KPI 卡可点之后标签从 div 变成了 button，浏览器给 button 的默认样式是
+     text-align: center —— 四张卡会突然全部居中，和页面上其它卡片左对齐不一致。
+     这里显式拉回左对齐，让「能点」不改变它的长相。 */
+  text-align: left; font: inherit; color: inherit; width: 100%;
+}
+```
+
+`font: inherit` 和 `color: inherit` 是同一类问题的另一半：`button` 还会把字体换成系统
+UI 字体、把颜色换成浏览器默认黑，不写 `inherit` 就是"能点了，但字变了"。
+
+教训很短但很硬：**可交互性、可用性、视觉一致性是三个独立维度，改一个必须重新看另外两个。**
+这类回归不会被任何单元测试抓到（它们不渲染），只能靠截图 —— 这也是为什么这一轮把
+逐页巡检固化成了断言（见 40.12）。
+
+### 40.2 `MSG is not defined`：页面不白屏、断言全绿的静默降级
+
+这一轮把文案从 `app.js` 抽到独立的 `text.js`。抽的过程中我做了一次编辑，把
+`var MSG = {` 这一行**连同上方的注释一起**吞掉了 —— 注释少了收尾的 `*/`。
+
+文件于是长这样：
+
+```javascript
+/* 常用提示语 …
+var needWritable: "当前是只读模式",
+```
+
+关键是**它不报语法错**。`/* … ` 一路吃到下一个 `*/` 为止，中间的 `var MSG = {` 与整张
+表都成了注释内容；即使残留的部分落在注释外面，`needWritable: "..."` 本身也是一个合法
+的**带标签语句**（label + 表达式语句）。于是 `node --check text.js` 通过，`import` 也不报。
+
+真实表现：
+
+| 现象 | 我当时的判断 |
+|---|---|
+| 十个页面的引导条全部消失 | "样式没生效？" |
+| 枚举全部退回英文原值 | "缓存没刷？" |
+| 页面不白屏，控制台只有**一行**红字 | 差点漏看 |
+| 单元测试全绿 | 因为没有任何测试**执行**过 text.js |
+
+`text.js` 的结构是 IIFE，`window.OTA_TEXT = {...}` 在**最末尾**赋值。中途抛
+`MSG is not defined`，赋值永远不执行，`app.js` 里 `window.OTA_TEXT` 就是 `undefined`，
+所有 `T.xxx` 的兜底分支生效 —— 于是"降级"而不是"崩溃"。
+
+**静默降级比崩溃更难查**：崩溃会白屏，白屏会立刻被报上来；降级只会让界面退回英文，
+而英文在开发者眼里是"正常的默认值"。
+
+修法不只是补回那一行，而是新增一组**会真的执行**它的断言
+（`tests/test_web_text.py::Loadable`）：
+
+```python
+def test_evaluates_without_throw(self):
+    node = shutil.which("node")
+    if not node:
+        self.skipTest("环境里没有 node，跳过执行校验（静态断言仍然有效）")
+    # 用 global 冒充 window：text.js 是 (function(global){...})(window) 形式，
+    # 不依赖 DOM，所以能在 node 里直接跑完 —— 这正是它"只放数据"的收益。
+    code = (
+        "global.window = global;\n"
+        "try { require(%r); } catch (e) { console.log('THROW:' + e.message); process.exit(1); }\n"
+        "var k = window.OTA_TEXT ? Object.keys(window.OTA_TEXT) : [];\n"
+        "console.log('KEYS:' + k.join(','));\n"
+        % js
+    )
+    r = subprocess.run([node, "-e", code], capture_output=True, text=True, timeout=60)
+    self.assertEqual(r.returncode, 0,
+                     "text.js 执行时抛异常，界面上会整体退回英文：\n%s\n%s"
+                     % (r.stdout, r.stderr))
+    for key in ("TERMS", "ENUM", "VIEW_INTRO", "MSG"):
+        self.assertIn(key, out, "OTA_TEXT 缺 %s" % key)
+```
+
+断言的是 `THROW:` 不出现、且 `OTA_TEXT` 的键齐全 —— 也就是"**执行完不抛**"，而不是
+"语法通过"。反向验证过：删掉 `var MSG = {` 后这组测试变红。
+
+这条和 39.3 的 `ignore_errors=True` 是同一类教训的第二次出现：
+**能通过检查的错误，比通不过的更危险。**
+
+### 40.3 一张状态表散在三处（`STATUS_LABEL` 合并）
+
+`app.js` 里有一张 `STATUS_LABEL`（约 20 个状态），`text.js` 的 `ENUM` 里又有几张重叠的
+表。加一个新状态要记着改两处，漏一处界面上就冒出英文 —— 上一轮 `manual_confirm`
+直接显示在实例页"策略"列，就是这么来的。
+
+合并后的查法是有顺序的（`text.js::statusLabel`）：
+
+```javascript
+statusLabel: function (v) {
+  var order = ["run_status", "task_state", "approval_state", "alert_level", "cascade_state"];
+  for (var i = 0; i < order.length; i++) {
+    var g = ENUM[order[i]] || {};
+    if (Object.prototype.hasOwnProperty.call(g, v)) return g[v];
+  }
+  return String(v == null ? "" : v);
+}
+```
+
+顺序不是随意的：`SUCCESS` / `RUNNING` 在 `run_status`（整张切换单）和 `task_state`
+（单台设备）里都有。同名值优先按**整单**解释，因为表格里那一列显示的就是整单状态；
+单台的那一列走的是 `task_state` 显式查询。
+
+**合并一张表，立刻让一条断言报红。** `test_every_badge_state_has_chinese_label` 解析的
+正是被删掉的 `app.js::STATUS_LABEL`。它在"重复表被消除"这件事上报错 —— 如果照它的
+提示改，唯一能让它变绿的办法是**把重复表加回去**。
+
+所以改的是断言：
+
+```python
+self.assertNotIn("var STATUS_LABEL", js)      # 防止有人为了变绿把重复表加回来
+```
+
+反向断言比正向断言更重要的一条实例：**断言要能阻止"用错误的方式让它变绿"。**
+
+### 40.4 审计摘要列整列空白：硬编码 6 个键 vs 实际 38 个键
+
+审计表的"摘要"列原来只认 6 个 payload 键（`run_id`/`instance_id`/`version`/…）。实测
+42 条事件里出现过 **38 个不同的键**：
+
+| 事件 | 实际键 | 旧摘要列显示 |
+|---|---|---|
+| `archive_published` | `version` / `version_set` | 半行 |
+| `wave_evaluated` | `wave` / `fail` / `rate` | **整行空白** |
+| `audit_rotated` | `segment` / `sealed_events` | **整行空白** |
+
+空白比不显示更糟：一列空白看起来像"这些事件没记录到内容"，而实际上记录得挺全 ——
+**界面在误导人去查一个不存在的缺陷**。
+
+改成通用渲染：`text.js` 里放 `PAYLOAD_KEY`（40 个常见键的中文名）+ `PAYLOAD_ORDER`
+（重要键排前面），`app.js` 的 `payloadSummary()` 先按 order 输出、再补未列出的键。
+
+```javascript
+function fmt(k, v) {
+  if (v === null || v === undefined || v === "") return "";
+  if (typeof v === "object") return Array.isArray(v) ? v.length + " 项" : /* 取前三个子键 */;
+  if (/^(run_id|task_id)$/.test(k)) return shortId(String(v));
+  if (k === "status") return statusLabel(String(v));
+  // statusLabel 只查状态类分组，方向和类型要显式指定 ENUM 组，
+  // 否则摘要里会冒出 "方向 upgrade"。
+  if (k === "direction") return enumT("direction", v);
+  if (k === "kind") return enumT("kind", v);
+  return String(v);
+}
+```
+
+改完实测 42/42 行有摘要、0 条含英文枚举。
+
+### 40.5 兜底文案会把缺陷盖住（占位符是非空字符串）
+
+给摘要列加兜底时我写了「（这条事件没有附加字段）」。这个兜底本身是对的：确实有事件
+不带 payload。
+
+但它让**第一条断言全绿**：
+
+```python
+empty = [r["ev"] for r in rows if not r["sum"].strip()]     # ← 永远为空
+```
+
+占位符是**非空字符串**，`not "".strip()` 恒假。也就是说，只要还有一行渲染不出来，
+兜底文案就会替它"填上"，断言看不出任何异常。
+
+这正是 40.2 的同构问题：**兜底越周到，缺陷越安静。** 修法是让断言明确**排除占位符**：
+
+```python
+PH = "这条事件没有附加字段"
+empty = [r["ev"] for r in rows if not r["sum"].strip() or PH in r["sum"]]
+```
+
+并反向验证：把 `payloadSummary` 降级回硬编码 6 键，断言报
+`6/42 行摘要为空或是占位符`。
+
+### 40.6 只扫当前页的断言，等于没扫
+
+同一组检查第一版只看了"当前所在页"，全绿。我把 `staged`（分批灰度）从 `text.js` 里
+删掉做反向验证 —— **还是全绿**。
+
+原因：演示数据里当前页（仪表盘）根本没有分批的单。断言"页面上没有未翻译的枚举"在
+一个没有该枚举的页面上恒真。
+
+这是最危险的一类断言：**它看起来覆盖了，其实只覆盖了恰好出现的样本。** 改成循环跑
+十个视图：
+
+```python
+for view in VIEWS:            # dash / instances / archives / runs / audit / …
+    self.hash_(view, 1.4)
+    ...逐页检查枚举、术语角标、引导条...
+```
+
+改完再删 `rollout_mode.all`，断言立刻报 `['dash:all', 'runs:all']`。
+
+### 40.7 数字要带语义，否则读出来是反的
+
+这一轮逐页看下来，有一批"数字是对的、意思是不对的"：
+
+| 位置 | 原来 | 问题 | 现在 |
+|---|---|---|---|
+| 中止阈值 | `1` | 看着像"非常严格"，实际是"**永不**因失败率中止" | `失败率不中止` / `失败率超 30% 就中止` / `一台失败就中止` |
+| 租约剩余 | `0s` | "刚好到期"还是"早该被接手了"？ | `已过期` 徽标 + title 说明没人接手意味着执行器没跑 |
+| 待派任务 | `2` | 没有单位 | `2 个` |
+| 防回滚 | `12` | 是版本号还是补丁数？ | 列头改「防回滚」，title 写"只能升不能降的单调序号" |
+| 工件 | `1` | 同上 | 列头改「工件数」 |
+| 运行状态 | `降级` + `在途` 并排 | 看着自相矛盾 | 加副行解释"降级说的是已有设备失败，在途说的是整单没结束" |
+
+`abortText` 的实现只有四行，但它把"数字 → 后果"这一步补上了：
+
+```javascript
+function abortText(v) {
+  var x = Number(v);
+  if (!isFinite(x) || x >= 1) return "失败率不中止";
+  if (x <= 0) return "一台失败就中止";
+  return "失败率超 " + Math.round(x * 100) + "% 就中止";
+}
+```
+
+`shortId` 也属于这一类，但错得更隐蔽：
+
+```javascript
+// RUN-20261210164156-0004-T2 这种 ID 里，真正能区分的是**末段**（-T2 / -0004）：
+// 前 15 个字符是所有同类 ID 共有的时间戳，截前面等于把区分度截掉了。
+if (v.length <= 26) return v;
+return v.slice(0, 12) + "…" + v.slice(-8);
+```
+
+原来截前 15 个字符，一列十个 ID 看起来**完全一样**（都是 `RUN-2026121016…`），
+用户无法用它对照两张表。
+
+### 40.8 内部前缀不该露出来（`extended.` / `multi.` / `feature.`）
+
+模拟场景下拉里原来是 `extended.network_partition`、`feature.lease_expiry` 这样的原样
+字符串 —— 前缀是代码里的模块划分，对现场零意义，还占了选项一半宽度。
+
+改成 `<optgroup>` 分组 + 只显示中文描述，分组标题带一句人话提示：
+
+```javascript
+var SIM_GROUP = {
+  extended: { name: "扩展场景", hint: "故障注入与规模压力：掉线、分区、时间戳异常" },
+  multi:    { name: "多实例",   hint: "多个实例同时推进时的互斥与级联" },
+  feature:  { name: "能力验证", hint: "版本集、通知、审批、租约、审计批次逐项验证" }
+};
+```
+
+顺带修了一句更糟的文案：模拟页引导语原来写「先跑「全部成功」场景」，而场景注册表里
+**根本没有这个名字**。让用户去找一个不存在的按钮，比不给建议更差。改成指向真实存在
+的分组：「先跑「能力验证」组确认链路通，再跑「扩展场景」里的故障注入」。
+
+### 40.9 让用户手打文件名，是最不友好的设计
+
+迁移包页的"包名"原来是个**文本输入框**，placeholder 写着「状态目录 `bundles/` 下的
+文件名」—— 等于要求用户先上机 `ls` 一遍，再回来手打。而上下文菜单里有三个按钮都依赖
+这个字段。
+
+后端本来就有 `bundle/list`，只是前端从没用过。改成下拉 + 大小：
+
+```javascript
+var packs = (S.bundles || []).map(function (x) {
+  return '<option value="' + esc(x.name) + '">' + esc(x.name) +
+    "（" + Math.max(1, Math.round((x.size || 0) / 1024)) + " KB）</option>";
+}).join("");
+```
+
+改下拉立刻带出一个新问题：刚创建完的包要能**立刻被选中**，但 `select.value = out` 对
+不存在的 option 会被浏览器**静默忽略** —— 于是下面三个按钮看起来"点了没反应"。
+
+```javascript
+if (pick && pick.tagName === "SELECT") {
+  var has = Array.prototype.some.call(pick.options, function (o) { return o.value === out; });
+  if (!has) pick.add(new Option(out + "（刚创建）", out));
+}
+if (pick) pick.value = out;
+```
+
+**控件从输入框换成下拉，会引入一类"赋值静默失败"的新缺陷** —— 这类问题只有真点一遍
+才看得见。
+
+### 40.10 让后端给出人话：错误码不该要求回文档查
+
+任务表里 `error_code` 存的是脚本身报的原样字符串（`PRECHECK_REJECTED`）。现场拿到
+这个值只能回文档查。
+
+`ota/errors.py` 里本来就有分类表，但 Web 接口没有用它。补在 `web.py` 的 `runs/<id>`：
+
+```python
+for t in d.get("tasks") or []:
+    code = (t.get("error_code") or "").strip()
+    if not code:
+        continue
+    try:
+        info = classify(code)
+        t["error_text"] = info.description
+        t["error_code_norm"] = info.code
+        t["error_retryable"] = info.retryable
+    except Exception:
+        t["error_text"] = ""
+```
+
+界面于是能显示「**设备不满足前置条件** / E1001 · 需人工处理」—— 第一行回答"出什么事
+了"，第二行回答"我能不能重试"。**要不要重试是现场第一个要判断的事**，原来完全没写。
+
+### 40.11 文案表本身成了被测对象（`text.js` 的 15 项断言）
+
+`text.js` 的注释里两次提到"缺一个都由 `tests/test_web_text.py` 报红"，而这个文件此前
+**并不存在**。这一轮补上，15 项分五组：
+
+| 组 | 项 | 抓什么 |
+|---|---|---|
+| `EnumCoverage` | 5 | 从 `models.py` 解析 `TaskState`/`RunStatus` 等真实枚举，反向比对 `ENUM` 是否齐全（不是手写清单） |
+| `ViewIntroCoverage` | 2 | 视图清单取自 `index.html` 的 `nav-item`，每个都要有引导条 |
+| `TermDictionary` | 2 | 每条术语要有 `name`/`what`/`why`；`app.js` 里 `term("xxx")` 用到的键必须存在 |
+| `Loadable` | 2 | **用真实 node 执行**（见 40.2） |
+| `LoadingOrder` | 3 | `text.js` 必须早于 `app.js`；`/text.js` 路由存在；`app.js` 有 `|| {}` 降级 |
+
+第一组同样不写死清单：枚举来源是 `models.py` 里的 `class TaskState` 定义，加一个状态
+而忘了加中文名，测试红。
+
+### 40.12 这一轮的验证
+
+| 项 | 数量 | 说明 |
+|---|---|---|
+| 单元测试 | 134（+15） | 新增 `tests/test_web_text.py`（5 组 15 项） |
+| 断言总数 | 744 | 不变（本轮没动 e2e） |
+| 浏览器巡检 | 23（+9） | `web_browser_check.py`：摘要列、术语角标、逐页枚举、引导条、帮助面板 |
+| 逐页量化 | 10 页 | `verify/_audit_ui.py`：字数、可点数、列数、是否折行 |
+
+`_audit_ui.py` 的十页 `helps` 计数（每页"有解释的东西"个数）在改造前后的对比：
+
+```
+bundle 5 · audit 5 · archives 9 · ops 11 · instances 12 · config 12
+simulation 17 · runs 24 · system 27 · dash 35
+```
+
+改造前这一列的多数页是 0～2。它只量化、不断言 —— **给人看趋势，不参与回归**，也不
+混进 `verify/` 的自动发现（下划线前缀）。
+
+同时把 `verify/README.md` 的陈旧计数全量对齐：它此前写着 `618 项断言 / 21 项单元测试 /
+25 个子命令`，实际是 744 / 134 / 26。**文档里的数字过期，比没有数字更误导** —— 它是
+"这套东西有多少验证"的唯一外部凭证。
+
+### 40.13 六条教训
+
+- **"能做完"是我的验收终点，是用户的起点。** 功能表全绿不代表有人用得下去；要按
+  "第一次打开的人看得懂吗"来测量。
+- **可交互性、可用性、视觉一致性是三个维度。** 把 `div` 换成 `button` 会在两处破坏
+  另外两个（`text-align: center`、字体/颜色不再继承），而任何单元测试都抓不到。
+- **能通过检查的错误，比通不过的更危险。** `node --check` 通过但执行时抛异常、
+  `rmtree(ignore_errors=True)` 假报成功、兜底占位符盖住空列 —— 同一个形状。
+- **断言要能阻止"用错误的方式让它变绿"。** 合并重复表后旧断言报红，正确做法是改断言
+  并加 `assertNotIn`，而不是把重复表加回去。
+- **只扫当前页等于没扫。** 断言必须在一个必然包含样本的集合上跑（这里：十个视图）。
+- **数字必须带语义。** `1`、`0s`、`12`、`2` 这些值单独看会读出相反的意思；"失败率不
+  中止"比 `1` 准确得多。

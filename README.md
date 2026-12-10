@@ -41,7 +41,7 @@ python -m ota.cli bundle verify --bundle bundle.tar.gz
 ## 验证
 
 ```bash
-python -m unittest discover -s tests -v   # 119 项单元测试
+python -m unittest discover -s tests -v   # 134 项单元测试
 
 # —— 设计与语义 ——
 python verify/ota_min.py            # 19 项：核心闭环
@@ -72,7 +72,7 @@ python verify/cli_smoke_e2e.py      # 41 项：26 个子命令冒烟（清单自
 python verify/multiprocess_e2e.py   # 17 项：三进程共享状态目录并发
 ```
 
-合计 **744 项断言 + 119 项单元测试**，全部以实测状态/审计事件为证据。
+合计 **744 项断言 + 134 项单元测试**，全部以实测状态/审计事件为证据。
 上方每行注释即为该项数，逐行相加可得 744，便于复核。
 
 除以上无头脚本外，还有一个**需要真浏览器**的可选检查（不计入 744 项）：
@@ -82,10 +82,22 @@ python -m ota.cli web --host 127.0.0.1 --port 18777 --state-root <已有状态�
 python verify/web_browser_check.py --base http://127.0.0.1:18777 [--with-selftest]
 ```
 
-它用 headless Chrome + CDP 真实渲染页面并断言「侧边栏与 KPI 同源、审计范围给出分母、
-事件类型全是中文、徽标没有裸英文枚举、十个视图无 undefined/NaN、控制台无异常」，
-截图落在 `.webdbg/shots/`。断言测接口返回什么，测不到「两处对同一事实给了不同答案」，
-后者只能截图看 —— v2.12.3/2.12.4 的六处缺陷全是这样找到的。
+它用 headless Chrome + CDP 真实渲染页面，目前 **23 项断言**：侧边栏与 KPI 同源、
+审计范围给出分母、事件类型全是中文、徽标没有裸英文枚举、审计摘要列无空行也无英文枚举、
+十个视图无 undefined/NaN、每个术语都有解释、页面上的枚举都有中文名、每页都有引导条、
+帮助面板能打开、控制台无异常。截图落在 `.webdbg/shots/`。
+
+断言测接口返回什么，测不到「两处对同一事实给了不同答案」—— 后者只能截图看。
+v2.12.3 / 2.12.4 / 2.12.7 的缺陷全是这样找到的。
+
+它有 `_` 前缀的同族脚本 `verify/_audit_ui.py`：只量化 + 留图（十个视图的字数、
+可点元素数、表格列数、有没有引导条），给趋势看，不做断言。
+
+> 全量扫 `verify/` 时要把 `web_browser_check.py` 排除：它需要一个**已经在跑**的
+> 服务，否则按约定返回 rc=2（"一项都没跑"），混在回归里会被误读成失败。
+> `python verify/[!_]*.py` 的自动发现会带上它，所以扫的时候这样写：
+> `for f in verify/[!_]*.py; do case $f in *web_browser_check*) continue;; esac; ...`
+> 其余脚本都是自建沙箱、不依赖外部服务。
 
 想直接看界面，起一个带演示数据的现场：
 

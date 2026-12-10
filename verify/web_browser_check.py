@@ -34,6 +34,7 @@ import argparse
 import base64
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -148,6 +149,20 @@ class Browser(object):
         if res.get("subtype") == "error":
             self.errors.append("eval: " + str(res.get("description", ""))[:300])
         return res.get("value")
+
+    def wait_for(self, expr, limit=8.0, step=0.15):
+        """等一个 JS 条件为真。
+
+        固定 sleep 是这类脚本最脆的地方：本机快时白等，机器忙时又不够。
+        切页之后审计页还要异步取数，写死 1.4 秒会时不时拿到空表，
+        然后 SKIP —— 看着像"产品没数据"，其实是脚本自己的时序问题。
+        """
+        t0 = time.time()
+        while time.time() - t0 < limit:
+            if self.js(expr):
+                return True
+            time.sleep(step)
+        return False
 
     def goto(self, url, wait=2.2):
         self.send("Page.navigate", url=url)
@@ -348,6 +363,55 @@ def check_page_clean(b, views=("dash", "inst", "arch", "runs", "audit", "config"
           "；".join(bad) if bad else "dash..sim")
 
 
+def check_audit_summary(b):
+    """审计「摘要」列必须真的能填充：不能整列空白，也不能冒出英文枚举。
+
+    这是本轮实测踩到的：摘要列硬编码了 6 个 payload 键，而现场 42 条事件里
+    出现过 38 个不同的键 —— `archive_published` 用 version/version_set，
+    `wave_evaluated` 用 wave/fail/rate，于是这些行的摘要列是**空白**。
+    空白比缺列更糟：看着像"这件事没被记录到"。
+
+    断言两个方向：
+      1. 填充率 —— 一条都没空
+      2. 无英文 —— 摘要里的 status/direction/kind 必须是中文
+         （踩过：`方向 upgrade`，因为 statusLabel 不查 direction 组）
+    """
+    b.hash_("audit", 1.4)
+    # 先等审计页自己把表格渲染出来（切页后是异步取数），否则勾选框还不存在，
+    # 会得到"审计表没有数据行"的 SKIP —— 那是自己的时序问题，不是产品缺陷。
+    ok = b.wait_for("document.querySelectorAll('#audit-rows tbody tr').length > 0", 8)
+    if not ok:
+        skip("审计摘要列能填充（无空行）", "审计表 8 秒内没有渲染出数据行")
+        return
+    b.js("var c=document.getElementById('audit-scope');if(c&&!c.checked)c.click();")
+    time.sleep(1.8)
+    rows = b.js("""(function(){
+      return Array.from(document.querySelectorAll('#audit-rows tbody tr')).map(function(tr){
+        var td=tr.children;
+        var ev=((td[1]||{}).innerText||'').split(String.fromCharCode(10))[0];
+        return {ev:ev,
+                sum:(td[3]||{}).innerText||''};});})()""") or []
+    if not rows:
+        skip("审计摘要列能填充（无空行）", "审计表没有数据行")
+        return
+    # 注意占位文字也算"空"：改造后我确实给了「（这条事件没有附加字段）」的兜底，
+    # 所以第一版断言用 `not sum.strip()` 判断时会全绿 —— 占位符是非空字符串。
+    # 那等于"用兜底文案掩盖了漏字段"，比空白更难看出来。这里明确排除占位符。
+    PH = "这条事件没有附加字段"
+    empty = [r["ev"] for r in rows if not r["sum"].strip() or PH in r["sum"]]
+    check(not empty, "审计摘要列能填充（无空行）",
+          "%d/%d 行摘要为空或是占位符，例如：%s" % (len(empty), len(rows), empty[:4]) if empty
+          else "%d 行都有摘要" % len(rows))
+    # 摘要里的英文枚举：这三个词只会来自未翻译的枚举
+    raw = [r["sum"] for r in rows
+           if re.search(r"\b(upgrade|downgrade|switch|manual_confirm|APPROVED|PENDING|"
+                        r"SUCCESS|DEGRADED|ABORTED|staged|canary)\b", r["sum"])]
+    check(not raw, "审计摘要里没有英文枚举",
+          "这些摘要含英文枚举：%s" % [x[:80] for x in raw[:3]] if raw else "0 条")
+    b.js("var c=document.getElementById('audit-scope');if(c&&c.checked)c.click();")
+    time.sleep(1.0)
+
+
 def check_console(b):
     uniq = []
     for e in b.errors:
@@ -390,6 +454,74 @@ def check_selftest(b):
     check("自检通过" not in body["title"], "标题不对业务状态下结论", repr(body["title"]))
     b.js("var c=document.querySelector('#modal-foot [data-close]');if(c)c.click()")
     time.sleep(0.5)
+
+
+def check_understandability(b):
+    """可理解性三件事：术语有解释、枚举全中文、每页有引导条。
+
+    这三样是 v2.12.7 为响应「可用性、可理解性、可维护性、可交互性、易用性太差」
+    加的，而原有 14 项检查一项都没覆盖它们 —— 加功能不加检查，下一轮重构时
+    就没人知道它们被破坏了。
+
+    **必须逐页扫**：第一版只看了"当前页"，结果把 `staged` 从 text.js 里删掉之后
+    仍然全绿 —— 因为仪表盘上根本没有分批的单。那种"看起来覆盖了、其实没覆盖"的
+    检查比没有更危险，会让人误以为改坏了会被发现。所以这里用一个循环跑十页。
+    """
+    views = ("dash", "instances", "archives", "runs", "audit", "config",
+             "ops", "system", "bundle", "simulation")
+    terms_total = 0
+    no_tip, no_why, raw, missing, no_next = [], [], [], [], []
+    for v in views:
+        b.hash_(v, 0.55)
+        info = b.js("""(function(){
+          var r={terms:[],raw:[],intro:null};
+          var on=document.querySelector('.view.on');
+          if(on){
+            on.querySelectorAll('.term').forEach(function(n){
+              r.terms.push({t:(n.textContent||'').trim(), title:n.getAttribute('title')||''});});
+            on.querySelectorAll('.enum-raw').forEach(function(n){
+              r.raw.push((n.textContent||'').trim());});
+            var e=on.querySelector('.view-intro');
+            if(e){var t=e.innerText||'';r.intro={len:t.length,hasNext:/下一步|第一次用/.test(t)};}
+          }
+          return r;})()""") or {}
+        for x in info.get("terms") or []:
+            terms_total += 1
+            if len(x["title"]) < 20:
+                no_tip.append(v + ":" + x["t"])
+            elif "为什么" not in x["title"]:
+                no_why.append(v + ":" + x["t"])
+        raw += [(v + ":" + x) for x in (info.get("raw") or [])]
+        it = info.get("intro")
+        if not it:
+            missing.append(v + ": 没有引导条")
+        elif it.get("len", 0) < 20:
+            missing.append(v + ": 引导条过短")
+        elif not it.get("hasNext"):
+            no_next.append(v)
+
+    check(terms_total > 0, "十页共出现术语角标", "%d 个" % terms_total)
+    check(not no_tip, "每个术语都带解释",
+          "这些角标没有 title：%s" % no_tip[:5] if no_tip else
+          "%d 个角标都有解释" % terms_total)
+    check(not no_why, "术语解释回答了「为什么」",
+          "这些只说了是什么：%s" % no_why[:5] if no_why else "")
+    check(not raw, "十页上的枚举都有中文名",
+          "这些值没翻译（text.js 的 ENUM 缺词条）：%s" % sorted(set(raw))[:8] if raw
+          else "0 个未翻译值")
+    check(not missing, "十个视图都有引导条", "；".join(missing) if missing else "dash..simulation")
+    check(not no_next, "引导条都写了下一步", "；".join(no_next) if no_next else "")
+
+    # 帮助面板要能打开，且包含快捷键与术语表（用户不必回文档找）
+    b.js("var x=document.getElementById('btn-help-top')||document.getElementById('btn-help');"
+         "if(x)x.click();")
+    time.sleep(0.6)
+    help_txt = b.js("""(function(){var m=document.getElementById('modal');
+      if(!m||m.hidden) return '';return m.innerText||'';})()""") or ""
+    check("术语" in help_txt and len(help_txt) > 200, "帮助面板能打开且含术语表",
+          "%d 字" % len(help_txt))
+    b.js("var c=document.querySelector('#modal-foot [data-close]');if(c)c.click();")
+    time.sleep(0.3)
 
 
 def main(argv=None):
@@ -449,6 +581,14 @@ def main(argv=None):
         check_page_clean(b)
         b.hash_("ops")
         b.shot("04-ops.png")
+
+        print("[4a] 审计摘要列的可读性")
+        check_audit_summary(b)
+
+        print("[4b] 可理解性：术语解释 / 枚举中文 / 每页引导")
+        b.hash_("dash")
+        check_understandability(b)
+        b.shot("04b-intro.png")
 
         if args.with_selftest:
             print("[5] 自检弹窗的契约/业务状态分列")

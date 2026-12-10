@@ -363,7 +363,7 @@ class NavCounts(unittest.TestCase):
         self.assertIn("S.runs.length", expr,
                       "侧边栏计数应取 S.runs.length: %s" % expr)
         # KPI 主数字必须是全部单量，否则上面这条的对照关系就不成立了
-        self.assertIn("kpi(\"切换单\", o.runs", js,
+        self.assertIn('kpi(term("run", "切换单"), o.runs', js,
                       "KPI「切换单」主数字改了口径，请同步侧边栏与此断言")
 
     def test_every_nav_item_with_count_has_a_source(self):
@@ -408,6 +408,27 @@ class SelftestBadge(unittest.TestCase):
         self.assertIn("回传状态", body, "业务状态要单独成列并标明含义")
 
 
+def _enum_keys(txt, group):
+    """从 text.js 里取出 ENUM.<group> 的键集合。
+
+    手写解析而不用正则：这条断言上一版就是被 `\\w+` 的多层转义坑过的，
+    可读性也差。ENUM 的分组都是纯平的 "键: \"值\"" 映射，按冒号切足够。
+    """
+    i = txt.find(group + ":")
+    if i < 0:
+        return None
+    i = txt.index("{", i) + 1
+    j = txt.index("}", i)
+    keys = set()
+    for part in txt[i:j].split(","):
+        k = part.split(":")[0].strip()
+        # 值两端是双引号，个别分组的键后面紧跟换行缩进，都要剥掉
+        k = k.strip("'\"")
+        if k:
+            keys.add(k)
+    return keys
+
+
 class BadgeLabels(unittest.TestCase):
     """状态徽标必须显示中文，且覆盖 BADGE 里的每个枚举。
 
@@ -420,16 +441,30 @@ class BadgeLabels(unittest.TestCase):
     """
 
     def test_every_badge_state_has_chinese_label(self):
+        """徽标用到的每个英文枚举，都必须在 text.js 的 ENUM 里有中文名。
+
+        这条断言原来解析 app.js 里的 STATUS_LABEL。那张表和 text.js 的 ENUM
+        三处重叠（加一个状态要记得改两张表，漏一边界面就冒英文），已合并进
+        text.js，所以断言也跟着换源 —— 否则它会在「重复表被合并」这件事上报红，
+        反过来逼人把重复表加回去。
+        """
         js = _read(ROOT, "ota", "web", "app.js")
+        txt = _read(ROOT, "ota", "web", "text.js")
         badge = re.search(r"var BADGE = \{([\s\S]*?)\n\};", js)
-        status = re.search(r"var STATUS_LABEL = \{([\s\S]*?)\n\};", js)
         self.assertIsNotNone(badge, "BADGE 解析失败")
-        self.assertIsNotNone(status, "STATUS_LABEL 解析失败")
-        states = set(re.findall(r"(\w+):", badge.group(1)))
-        labels = set(re.findall(r"(\w+):", status.group(1)))
+        self.assertNotIn("var STATUS_LABEL", js,
+                         "STATUS_LABEL 已合并进 text.js，不要再在 app.js 里另起一张表")
+        states = set(k for k in (ln.split(":")[0].strip() for ln in
+                                 badge.group(1).replace("\n", ",").split(",")) if k)
         self.assertGreater(len(states), 10, "状态枚举解析失败: %d" % len(states))
+        labels = set()
+        for group in ("run_status", "task_state", "approval_state",
+                      "alert_level", "cascade_state"):
+            keys = _enum_keys(txt, group)
+            self.assertIsNotNone(keys, "text.js 的 ENUM 里找不到 %s" % group)
+            labels |= keys
         missing = sorted(states - labels)
-        self.assertEqual(missing, [], "这些状态会以英文显示，请补 STATUS_LABEL: %s" % missing)
+        self.assertEqual(missing, [], "这些状态会以英文显示，请补 text.js 的 ENUM: %s" % missing)
 
     def test_badge_uses_status_label_by_default(self):
         js = _read(ROOT, "ota", "web", "app.js")

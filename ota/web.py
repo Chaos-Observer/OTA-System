@@ -60,13 +60,14 @@ def safe_int(value: Any, what: str, default: int = 0,
 from .auditor import as_dict
 from .config_api import ConfigApiError, _atomic_write_text
 from .engine import Framework
+from .errors import classify
 from .models import Rollout
 from .script_contract import ENTRYPOINTS
 from . import settings as ota_settings
 from .storage import Store
 
 WEB_ROOT = os.path.dirname(os.path.abspath(__file__))
-WEB_UI_VERSION = "2.12.6"
+WEB_UI_VERSION = "2.12.7"
 
 
 # 配置落盘统一走 config_api._atomic_write_text（写临时文件 + 原子替换）。
@@ -307,6 +308,8 @@ class OtaHandler(BaseHTTPRequestHandler):
                 self._static("index.html")
             elif method == "GET" and path == "/app.js":
                 self._static("app.js")
+            elif method == "GET" and path == "/text.js":
+                self._static("text.js")
             elif method == "GET" and path == "/style.css":
                 self._static("style.css")
             elif method == "GET" and path == "/favicon.ico":
@@ -391,7 +394,24 @@ class OtaHandler(BaseHTTPRequestHandler):
                 run = fw.get_run(parts[1])
                 if not run:
                     raise ApiError(404, "切换单不存在")
-                return plain(run)
+                d = plain(run)
+                # 错误码补一句人话。task.error_code 存的是脚本身报的原样值
+                # （PRECHECK_REJECTED 这类自由字符串），现场拿到只能回文档查。
+                # ota/errors.py 里本来就有归类表，这里顺手带上中文说明与是否可重试，
+                # 前端就不必自己再维护一张映射。
+                for t in d.get("tasks") or []:
+                    code = (t.get("error_code") or "").strip()
+                    if not code:
+                        continue
+                    try:
+                        info = classify(code)
+                        t["error_text"] = info.description
+                        t["error_code_norm"] = info.code
+                        t["error_retryable"] = info.retryable
+                        t["error_severity"] = info.severity
+                    except Exception:
+                        t["error_text"] = ""
+                return d
             if len(parts) == 3 and parts[0] == "runs" and parts[2] == "timeline":
                 run = fw.get_run(parts[1])
                 if not run:
