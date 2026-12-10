@@ -47,6 +47,8 @@ var EVENT_LABEL = {
   config_reloaded: "配置重载", config_saved: "配置保存",
   child_status_reported: "子节点上报", child_view_stale: "子节点过期",
   child_view_recovered: "子节点恢复", rollback_confirmed: "确认回退",
+  // 自动回退（v2.12.7 让 rollback_mode=auto 真的生效后新增的两类事件）
+  auto_rollback_started: "自动回退已发起", auto_rollback_failed: "自动回退未发起",
   wave_evaluated: "波次评估", result_rejected_no_precheck: "无前置校验回传被拒",
   instance_config_saved: "实例配置保存", instance_config_deleted: "实例配置删除",
   abort_requested: "请求中止", audit_batch_uploaded: "审计批次导入",

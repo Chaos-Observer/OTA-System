@@ -587,6 +587,10 @@ class Framework:
         self._close_if_done(run)
         self._refresh_summary(run)
         self.store.save_run(run)
+        # 必须在 save_run 之后：自动回退要建新单，而建单会做设备互斥检查。
+        # 若在关闭状态落库之前调用，新单会撞上"D2 仍属于未关闭单"——即
+        # 被退的那张单自己。实测撞过这个坑。
+        self._maybe_auto_rollback(run)
 
     def _evaluate_waves(self, run: Run) -> None:
         """当前波次全部终态时评估失败率；超阈值中止，未启动任务转 CANCELLED。
@@ -682,6 +686,58 @@ class Framework:
         self.store.save_instance(inst)
         self._audit("instance_unlocked", "framework",
                     {"instance_id": inst.instance_id, "run_id": run.run_id})
+
+    def _maybe_auto_rollback(self, run: Run) -> None:
+        """按实例策略 rollback_mode 决定失败后是否自动回退。
+
+        为什么必须有这一段
+        ------------------
+        `Strategy.rollback_mode` 从 v1.1 就在模型里、在实例 yaml 里、在界面的
+        「回退模式」下拉里（manual_confirm / auto），**但没有任何代码读它** ——
+        选 auto 什么都不会发生，出事时照样得人守着点。这与 v2.12.6 修的
+        settings「写进去没人读」是同一个形态，只是发生在核心链路上，而且失效的是
+        一条安全策略。实测定点：`grep -rn rollback_mode ota/` 只命中 models.py。
+
+        只在 DEGRADED 触发，不在 ABORTED 触发
+        -------------------------------------
+        DEGRADED 是"跑完了但没全成功"，语义正是该退回去；ABORTED 是"停下来"
+        （人工中止或失败率超阈），此时自动退回去会违背发出中止的人的本意 ——
+        中止常常正是为了"别再动它"。
+
+        回退单自身失败不再回退（kind == rollback 直接返回），否则会无限递归。
+        """
+        if not run.closed or run.status != RunStatus.DEGRADED:
+            return          # 只处理"已关闭且部分失败"的单
+        inst = self.store.load_instance(run.instance_id)
+        if inst is None:
+            return
+        if (inst.strategy.rollback_mode or "").lower() != "auto":
+            return
+        if run.kind == "rollback":
+            return
+        if not run.from_version or run.from_version == run.target_version:
+            # 同版本重刷没有可退的版本，退回去是空转单。
+            return
+        # 幂等靠 store 反查而不是进程内标记：多进程可能同时关闭同一单，
+        # 只有落库的 rollback_of 才是共享事实。
+        for r in self.store.list_runs():
+            if r.rollback_of == run.run_id:
+                return
+        try:
+            new_run = self._create_run_in_tx(
+                instance_id=run.instance_id, operator="framework(auto-rollback)",
+                target_version=run.from_version, kind="rollback",
+                rollback_of=run.run_id, from_version_override=run.target_version)
+        except Exception as e:
+            # 回退档已被回收、实例被别的单锁住等。**自动回退失败不许破坏关闭流程**
+            # —— 关闭已经发生，这里只留一条可查的审计让人接手。
+            self._audit("auto_rollback_failed", "framework", {
+                "run_id": run.run_id, "reason": str(e)[:200]})
+            return
+        self._audit("auto_rollback_started", "framework", {
+            "from_run": run.run_id, "to_run": new_run.run_id,
+            "from_version": run.target_version,
+            "target_version": run.from_version})
 
     def _refresh_summary(self, run: Run) -> None:
         count = lambda st: sum(1 for t in run.tasks if t.state == st)
