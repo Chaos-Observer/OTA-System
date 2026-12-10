@@ -2500,8 +2500,9 @@ function renderSettings(d) {
   h += '<div class="drawer-section"><h3>部署参数（需重启，界面上不可改）</h3>' +
     '<p class="faint" style="font-size:11.5px;margin-bottom:8px">' +
     "这些值在进程启动时定死，运行期改只会出现「界面显示 L2、实际按 L1 跑」这种假象，" +
-    "所以只显示怎么改。</p><div class=\"table-wrap\"><table><thead><tr>" +
-    "<th>项</th><th>当前值</th><th>怎么改</th></tr></thead><tbody>";
+    "所以只显示怎么改。</p><div class=\"table-wrap\"><table class=\"set-table\">" +
+    '<colgroup><col class="c-key"><col class="c-val"><col class="c-how"></colgroup>' +
+    "<thead><tr><th>项</th><th>当前值</th><th>怎么改</th></tr></thead><tbody>";
   (d.readonly || []).forEach(function (r) {
     h += "<tr><td>" + esc(r.key) + '</td><td><span class="hash">' + esc(r.value === "" ? "（空）" : r.value) +
       "</span></td><td><span class=\"sub\">" + esc(r.how) + "</span></td></tr>";

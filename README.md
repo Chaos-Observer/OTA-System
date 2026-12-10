@@ -41,7 +41,7 @@ python -m ota.cli bundle verify --bundle bundle.tar.gz
 ## 验证
 
 ```bash
-python -m unittest discover -s tests -v   # 118 项单元测试
+python -m unittest discover -s tests -v   # 119 项单元测试
 
 # —— 设计与语义 ——
 python verify/ota_min.py            # 19 项：核心闭环
@@ -72,7 +72,7 @@ python verify/cli_smoke_e2e.py      # 41 项：26 个子命令冒烟（清单自
 python verify/multiprocess_e2e.py   # 17 项：三进程共享状态目录并发
 ```
 
-合计 **744 项断言 + 118 项单元测试**，全部以实测状态/审计事件为证据。
+合计 **744 项断言 + 119 项单元测试**，全部以实测状态/审计事件为证据。
 上方每行注释即为该项数，逐行相加可得 744，便于复核。
 
 除以上无头脚本外，还有一个**需要真浏览器**的可选检查（不计入 744 项）：

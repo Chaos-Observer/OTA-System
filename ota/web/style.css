@@ -262,6 +262,14 @@ svg { width: 18px; height: 18px; fill: none; stroke: currentColor; stroke-width:
 .stack { display: flex; flex-direction: column; gap: 16px; }
 .stack > .card { margin-bottom: 0; }
 table.run-table, table.inst-table { min-width: 760px; }
+/* 设置页的部署参数表：三列宽度固定，否则「怎么改」那一列会被自动布局挤到
+   一列字符宽，`ota web --config-root <目录>` 断成四五行，看着像排版坏了。 */
+table.set-table { table-layout: fixed; }
+table.set-table col.c-key { width: 17%; }
+table.set-table col.c-val { width: 46%; }
+table.set-table col.c-how { width: 37%; }
+table.set-table tbody td { vertical-align: top; }
+table.set-table td .hash, table.set-table td .sub { word-break: break-all; }
 .drawer-body table.run-table { min-width: 0; }
 table { width: 100%; border-collapse: collapse; font-size: 12.5px; }
 thead th {

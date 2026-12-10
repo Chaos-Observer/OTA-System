@@ -696,6 +696,24 @@ class FrontendApiRoutes(unittest.TestCase):
         self.assertIn("os.path.isdir(d)", blk, "删完必须复核目录确实不存在")
         self.assertIn("referenced_by", blk, "被实例引用时必须给出引用清单")
 
+    def test_settings_readonly_table_has_fixed_layout(self):
+        """设置页的部署参数表必须用 table-layout: fixed。
+
+        起因（v2.12.6）：这张表三列靠自动布局，「怎么改」那列只有一两个字符宽，
+        `ota web --config-root <目录>` 被断成四五行的同时把行高撑到 90px，
+        整页看着像排版坏了 —— 而接口层一切正常，任何断言都发现不了。
+        只靠截图才能看到的问题，用一条"必须挂这个 class"的静态断言兜住：
+        删掉 class 就红，不用等人再截一次图。
+        """
+        js = _read(ROOT, "ota", "web", "app.js")
+        css = _read(ROOT, "ota", "web", "style.css")
+        # app.js 里这段在双引号字符串里，所以 class 名是带反斜杠转义的形态；
+        # 断言只看 class 名本身，不绑定引号风格 —— 否则换个引号就误报。
+        self.assertIn('set-table', js, "部署参数表没有挂 set-table")
+        self.assertIn('<col class="c-key">', js, "没有列宽定义")
+        self.assertIn("table.set-table { table-layout: fixed; }", css,
+                      "set-table 没有固定布局，列宽会被内容挤塌")
+
     def test_script_set_delete_has_ui_entry(self):
         """后端有的删除能力，界面上必须有入口 —— 反向也要对齐。"""
         js = _read(ROOT, "ota", "web", "app.js")
